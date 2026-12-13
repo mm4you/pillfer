@@ -1,0 +1,14 @@
+[package]
+name = "island-platform"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+island-core.workspace = true
+island-render.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true
+windows.workspace = true
+windows-core.workspace = true

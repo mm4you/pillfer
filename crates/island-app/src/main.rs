@@ -1,0 +1,46 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use anyhow::Result;
+use island_core::{Config, IslandEvent};
+use single_instance::SingleInstance;
+use std::fs::{self, OpenOptions};
+use std::sync::Mutex;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+
+fn init_logging() {
+    let dir = Config::app_dir();
+    let _ = fs::create_dir_all(&dir);
+    let log_path = dir.join("pillfer.log");
+    if let Ok(file) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(Mutex::new(file))
+            .with_ansi(false)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt().try_init();
+    }
+}
+
+fn main() -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    init_logging();
+
+    let instance = SingleInstance::new("pillfer-single-instance")?;
+    if !instance.is_single() {
+        tracing::info!("Another Pillfer instance is already running; exiting");
+        return Ok(());
+    }
+
+    tracing::info!("Starting Pillfer v{}", env!("CARGO_PKG_VERSION"));
+    let config = Config::load();
+    let (event_tx, event_rx) = crossbeam_channel::unbounded::<IslandEvent>();
+    let providers = island_providers::start_all_providers(config.hook_port, event_tx);
+
+    island_platform::run_island_loop(config, event_rx, providers.cmd_tx)?;
+    Ok(())
+}

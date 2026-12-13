@@ -1,0 +1,769 @@
+use anyhow::Result;
+use island_core::{Config, OVERSCAN_PX, STAGE_H, STAGE_W};
+use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_SAMPLER_DESC, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT,
+    ID3D11Buffer, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, PeekMessageW,
+    SPI_GETDESKWALLPAPER, SystemParametersInfoW, TranslateMessage, MSG, PM_REMOVE,
+    WS_CHILD, WS_EX_LAYERED, WS_POPUP, WS_VISIBLE,
+};
+use windows_core::{GUID, PCSTR, s, w};
+
+pub const BACKDROP_W: u32 = ((STAGE_W + OVERSCAN_PX * 2.0) as u32) / 2; // 412
+pub const BACKDROP_H: u32 = ((STAGE_H + OVERSCAN_PX * 2.0) as u32) / 2; // 202
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MagImageHeader {
+    width: u32,
+    height: u32,
+    format: GUID,
+    stride: u32,
+    offset: u32,
+    cb_size: usize,
+}
+
+type FnMagInitialize = unsafe extern "system" fn() -> i32;
+type FnMagUninitialize = unsafe extern "system" fn() -> i32;
+type FnMagSetWindowSource = unsafe extern "system" fn(HWND, RECT) -> i32;
+type FnMagSetWindowFilterList = unsafe extern "system" fn(HWND, u32, i32, *const HWND) -> i32;
+type MagScalingCallback = unsafe extern "system" fn(
+    HWND,
+    *mut c_void,
+    MagImageHeader,
+    *mut c_void,
+    MagImageHeader,
+    RECT,
+    RECT,
+    isize,
+) -> i32;
+type FnMagSetImageScalingCallback = unsafe extern "system" fn(HWND, Option<MagScalingCallback>) -> i32;
+
+const MW_FILTERMODE_EXCLUDE: u32 = 0;
+
+struct MagApi {
+    mag_init: FnMagInitialize,
+    _mag_uninit: FnMagUninitialize,
+    mag_set_source: FnMagSetWindowSource,
+    mag_set_filter: FnMagSetWindowFilterList,
+    mag_set_callback: FnMagSetImageScalingCallback,
+}
+
+unsafe fn load_mag_api() -> Option<MagApi> {
+    let module = unsafe { LoadLibraryW(w!("Magnification.dll")) }.ok()?;
+    macro_rules! load_fn {
+        ($name:expr, $ty:ty) => {{
+            let proc = unsafe { GetProcAddress(module, $name) }?;
+            unsafe { std::mem::transmute::<_, $ty>(proc) }
+        }};
+    }
+    Some(MagApi {
+        mag_init: load_fn!(s!("MagInitialize"), FnMagInitialize),
+        _mag_uninit: load_fn!(s!("MagUninitialize"), FnMagUninitialize),
+        mag_set_source: load_fn!(s!("MagSetWindowSource"), FnMagSetWindowSource),
+        mag_set_filter: load_fn!(s!("MagSetWindowFilterList"), FnMagSetWindowFilterList),
+        mag_set_callback: load_fn!(s!("MagSetImageScalingCallback"), FnMagSetImageScalingCallback),
+    })
+}
+
+struct MagCallbackScratch {
+    want_w: u32,
+    want_h: u32,
+    got: bool,
+    downsampled: Vec<u8>,
+}
+
+static MAG_SCRATCH: OnceLock<Mutex<MagCallbackScratch>> = OnceLock::new();
+
+fn mag_scratch() -> &'static Mutex<MagCallbackScratch> {
+    MAG_SCRATCH.get_or_init(|| {
+        Mutex::new(MagCallbackScratch {
+            want_w: 0,
+            want_h: 0,
+            got: false,
+            downsampled: vec![0u8; (BACKDROP_W * BACKDROP_H * 4) as usize],
+        })
+    })
+}
+
+unsafe extern "system" fn on_mag_image(
+    _hwnd: HWND,
+    srcdata: *mut c_void,
+    srcheader: MagImageHeader,
+    _destdata: *mut c_void,
+    _destheader: MagImageHeader,
+    _unclipped: RECT,
+    _clipped: RECT,
+    _dirty: isize,
+) -> i32 {
+    if srcdata.is_null() || srcheader.width == 0 || srcheader.height == 0 {
+        return 1;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        let Ok(mut scratch) = mag_scratch().try_lock() else {
+            return;
+        };
+        let cw = srcheader.width.min(scratch.want_w).max(1) as usize;
+        let ch = srcheader.height.min(scratch.want_h).max(1) as usize;
+        let stride = srcheader.stride as usize;
+        let base = unsafe { (srcdata as *const u8).add(srcheader.offset as usize) };
+        let needed_bytes = (ch.saturating_sub(1)) * stride + cw * 4;
+        if srcheader.cb_size > 0 && srcheader.offset as usize + needed_bytes > srcheader.cb_size {
+            return;
+        }
+        let dst_w = BACKDROP_W as usize;
+        let dst_h = BACKDROP_H as usize;
+        if scratch.downsampled.len() != dst_w * dst_h * 4 {
+            scratch.downsampled.resize(dst_w * dst_h * 4, 255);
+        }
+        let sx = cw as f32 / dst_w as f32;
+        let sy = ch as f32 / dst_h as f32;
+        for y in 0..dst_h {
+            let y0 = ((y as f32 * sy) as usize).min(ch - 1);
+            let y1 = (((y + 1) as f32 * sy) as usize).clamp(y0 + 1, ch);
+            for x in 0..dst_w {
+                let x0 = ((x as f32 * sx) as usize).min(cw - 1);
+                let x1 = (((x + 1) as f32 * sx) as usize).clamp(x0 + 1, cw);
+                let (mut b, mut g, mut r, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for yy in y0..y1 {
+                    let row = unsafe { base.add(yy * stride) };
+                    for xx in x0..x1 {
+                        let px = unsafe { std::slice::from_raw_parts(row.add(xx * 4), 4) };
+                        b += px[0] as u32;
+                        g += px[1] as u32;
+                        r += px[2] as u32;
+                        n += 1;
+                    }
+                }
+                let o = (y * dst_w + x) * 4;
+                let n = n.max(1);
+                scratch.downsampled[o] = (b / n) as u8;
+                scratch.downsampled[o + 1] = (g / n) as u8;
+                scratch.downsampled[o + 2] = (r / n) as u8;
+                scratch.downsampled[o + 3] = 255;
+            }
+        }
+        scratch.got = true;
+    });
+    1
+}
+
+#[derive(Clone)]
+pub struct SharedBackdropRect {
+    pub left: Arc<AtomicIsize>,
+    pub top: Arc<AtomicIsize>,
+    pub width: Arc<AtomicU32>,
+    pub height: Arc<AtomicU32>,
+    pub enabled: Arc<AtomicBool>,
+    pub parked: Arc<AtomicBool>,
+}
+
+pub struct BackdropCaptureThread {
+    latest_bgra: Arc<Mutex<(u64, Vec<u8>)>>,
+    rect: SharedBackdropRect,
+    stop: Arc<AtomicBool>,
+    mag_working: Arc<AtomicBool>,
+}
+
+impl BackdropCaptureThread {
+    fn pending_file() -> PathBuf {
+        Config::app_dir().join("magnifier.pending")
+    }
+
+    fn disabled_file() -> PathBuf {
+        Config::app_dir().join("magnifier.disabled")
+    }
+
+    pub fn mark_clean() {
+        let _ = fs::remove_file(Self::pending_file());
+    }
+
+    pub fn spawn(
+        island_hwnd: isize,
+        rect: SharedBackdropRect,
+        initial_fallback: Vec<u8>,
+    ) -> Self {
+        let latest_bgra = Arc::new(Mutex::new((1u64, initial_fallback)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mag_working = Arc::new(AtomicBool::new(false));
+
+        let can_try_mag = {
+            let pending = Self::pending_file();
+            let disabled = Self::disabled_file();
+            if pending.exists() {
+                let _ = fs::write(&disabled, "Disabled after unexpected termination inside Magnification.dll");
+                let _ = fs::remove_file(&pending);
+            }
+            if disabled.exists() {
+                tracing::warn!("Magnification.dll disabled by crash-guard file; using wallpaper fallback");
+                false
+            } else {
+                let _ = fs::create_dir_all(Config::app_dir());
+                let _ = fs::write(&pending, "active");
+                true
+            }
+        };
+
+        let out_buf = Arc::clone(&latest_bgra);
+        let rect_clone = rect.clone();
+        let stop_clone = Arc::clone(&stop);
+        let working_clone = Arc::clone(&mag_working);
+
+        if can_try_mag {
+            std::thread::Builder::new()
+                .name("aether-magnifier".into())
+                .spawn(move || {
+                    let Some(api) = (unsafe { load_mag_api() }) else {
+                        tracing::warn!("Could not load Magnification.dll; using wallpaper fallback");
+                        Self::mark_clean();
+                        return;
+                    };
+                    if unsafe { (api.mag_init)() } == 0 {
+                        tracing::warn!("MagInitialize failed; using wallpaper fallback");
+                        Self::mark_clean();
+                        return;
+                    }
+
+                    let mut host_hwnd = HWND::default();
+                    let mut mag_hwnd = HWND::default();
+                    let mut mag_w: i32 = 0;
+                    let mut mag_h: i32 = 0;
+                    let mut good_grabs: u32 = 0;
+                    let exclude_hwnd = HWND(island_hwnd as *mut c_void);
+
+                    while !stop_clone.load(Ordering::Relaxed) {
+                        // Pump any STA messages required by Magnification
+                        let mut msg = MSG::default();
+                        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                            unsafe {
+                                let _ = TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+
+                        if !rect_clone.enabled.load(Ordering::Relaxed)
+                            || rect_clone.parked.load(Ordering::Relaxed)
+                        {
+                            std::thread::sleep(Duration::from_millis(80));
+                            continue;
+                        }
+
+                        let rw = rect_clone.width.load(Ordering::Relaxed).clamp(64, 3840) as i32;
+                        let rh = rect_clone.height.load(Ordering::Relaxed).clamp(64, 2160) as i32;
+                        let rl = rect_clone.left.load(Ordering::Relaxed) as i32;
+                        let rt = rect_clone.top.load(Ordering::Relaxed) as i32;
+
+                        if mag_hwnd.0.is_null()
+                            || !unsafe { IsWindow(Some(mag_hwnd)) }.as_bool()
+                            || rw > mag_w
+                            || rh > mag_h
+                        {
+                            if !host_hwnd.0.is_null() {
+                                unsafe {
+                                    let _ = DestroyWindow(host_hwnd);
+                                }
+                            }
+                            mag_w = mag_w.max((rw + 31) / 32 * 32);
+                            mag_h = mag_h.max((rh + 31) / 32 * 32);
+
+                            let inst: HINSTANCE = unsafe { GetModuleHandleW(None) }
+                                .map(|m| HINSTANCE(m.0))
+                                .unwrap_or_default();
+                            host_hwnd = unsafe {
+                                CreateWindowExW(
+                                    WS_EX_LAYERED,
+                                    w!("Static"),
+                                    w!("AetherGlassHost"),
+                                    WS_POPUP,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    None,
+                                    None,
+                                    Some(inst),
+                                    None,
+                                )
+                            }
+                            .unwrap_or_default();
+                            if host_hwnd.0.is_null() {
+                                break;
+                            }
+                            mag_hwnd = unsafe {
+                                CreateWindowExW(
+                                    Default::default(),
+                                    w!("Magnifier"),
+                                    w!("AetherGlassMag"),
+                                    WS_CHILD | WS_VISIBLE,
+                                    0,
+                                    0,
+                                    mag_w,
+                                    mag_h,
+                                    Some(host_hwnd),
+                                    None,
+                                    Some(inst),
+                                    None,
+                                )
+                            }
+                            .unwrap_or_default();
+                            if mag_hwnd.0.is_null() {
+                                break;
+                            }
+                            if unsafe { (api.mag_set_callback)(mag_hwnd, Some(on_mag_image)) } == 0 {
+                                break;
+                            }
+                            if unsafe {
+                                (api.mag_set_filter)(
+                                    mag_hwnd,
+                                    MW_FILTERMODE_EXCLUDE,
+                                    1,
+                                    &exclude_hwnd,
+                                )
+                            } == 0
+                            {
+                                break;
+                            }
+                            tracing::info!(mag_w, mag_h, "Magnification backdrop capture initialized");
+                        }
+
+                        {
+                            let mut s = mag_scratch().lock().unwrap();
+                            s.want_w = rw as u32;
+                            s.want_h = rh as u32;
+                            s.got = false;
+                        }
+                        let src_rect = RECT {
+                            left: rl,
+                            top: rt,
+                            right: rl + rw,
+                            bottom: rt + rh,
+                        };
+                        let ok = unsafe { (api.mag_set_source)(mag_hwnd, src_rect) };
+                        if ok != 0 {
+                            let s = mag_scratch().lock().unwrap();
+                            if s.got {
+                                if let Ok(mut guard) = out_buf.lock() {
+                                    guard.0 += 1;
+                                    if guard.1.len() != s.downsampled.len() {
+                                        guard.1 = s.downsampled.clone();
+                                    } else {
+                                        guard.1.copy_from_slice(&s.downsampled);
+                                    }
+                                }
+                                working_clone.store(true, Ordering::Relaxed);
+                                good_grabs = good_grabs.saturating_add(1);
+                                if good_grabs == 15 {
+                                    Self::mark_clean();
+                                }
+                            }
+                        }
+
+                        std::thread::sleep(Duration::from_millis(42));
+                    }
+
+                    if !host_hwnd.0.is_null() {
+                        unsafe {
+                            let _ = DestroyWindow(host_hwnd);
+                        }
+                    }
+                    Self::mark_clean();
+                })
+                .ok();
+        }
+
+        Self {
+            latest_bgra,
+            rect,
+            stop,
+            mag_working,
+        }
+    }
+
+    pub fn is_live_working(&self) -> bool {
+        self.mag_working.load(Ordering::Relaxed) && self.rect.enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn try_read_latest(&self, last_rev: &mut u64, dst: &mut Vec<u8>) -> bool {
+        if let Ok(guard) = self.latest_bgra.try_lock() {
+            if guard.0 != *last_rev {
+                *last_rev = guard.0;
+                dst.resize(guard.1.len(), 255);
+                dst.copy_from_slice(&guard.1);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Drop for BackdropCaptureThread {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        Self::mark_clean();
+    }
+}
+
+#[repr(C, align(16))]
+struct BlurParams {
+    texel_dir: [f32; 4],
+}
+
+pub struct BackdropGpuPipeline {
+    vs_fullscreen: ID3D11VertexShader,
+    ps_blur: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    cb_blur: ID3D11Buffer,
+    tex_raw: ID3D11Texture2D,
+    srv_raw: ID3D11ShaderResourceView,
+    tex_temp: ID3D11Texture2D,
+    rtv_temp: ID3D11RenderTargetView,
+    srv_temp: ID3D11ShaderResourceView,
+    tex_clear: ID3D11Texture2D,
+    rtv_clear: ID3D11RenderTargetView,
+    pub srv_clear: ID3D11ShaderResourceView,
+    tex_frost: ID3D11Texture2D,
+    rtv_frost: ID3D11RenderTargetView,
+    pub srv_frost: ID3D11ShaderResourceView,
+    last_uploaded_rev: u64,
+    scratch_bgra: Vec<u8>,
+    last_wallpaper_check: Instant,
+}
+
+impl BackdropGpuPipeline {
+    pub fn new(device: &ID3D11Device, initial_bgra: &[u8]) -> Result<Self> {
+        let vs_blob = compile_shader(include_str!("shaders/fullscreen.hlsl"), "vs_5_0")?;
+        let ps_blob = compile_shader(include_str!("shaders/blur.hlsl"), "ps_5_0")?;
+
+        let mut vs_fullscreen = None;
+        let mut ps_blur = None;
+        unsafe {
+            let vs_bytes = std::slice::from_raw_parts(
+                vs_blob.GetBufferPointer() as *const u8,
+                vs_blob.GetBufferSize(),
+            );
+            device.CreateVertexShader(vs_bytes, None, Some(&mut vs_fullscreen))?;
+            let ps_bytes = std::slice::from_raw_parts(
+                ps_blob.GetBufferPointer() as *const u8,
+                ps_blob.GetBufferSize(),
+            );
+            device.CreatePixelShader(ps_bytes, None, Some(&mut ps_blur))?;
+        }
+        let vs_fullscreen = vs_fullscreen.ok_or_else(|| anyhow::anyhow!("VS create failed"))?;
+        let ps_blur = ps_blur.ok_or_else(|| anyhow::anyhow!("Blur PS create failed"))?;
+
+        let samp_desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        unsafe { device.CreateSamplerState(&samp_desc, Some(&mut sampler))? };
+        let sampler = sampler.ok_or_else(|| anyhow::anyhow!("Sampler create failed"))?;
+
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: std::mem::size_of::<BlurParams>() as u32,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            ..Default::default()
+        };
+        let mut cb_blur = None;
+        unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cb_blur))? };
+        let cb_blur = cb_blur.ok_or_else(|| anyhow::anyhow!("Blur CB create failed"))?;
+
+        let (tex_raw, _, srv_raw) = create_tex(device, false, Some(initial_bgra))?;
+        let (tex_temp, rtv_temp, srv_temp) = create_tex(device, true, None)?;
+        let (tex_clear, rtv_clear, srv_clear) = create_tex(device, true, None)?;
+        let (tex_frost, rtv_frost, srv_frost) = create_tex(device, true, None)?;
+
+        Ok(Self {
+            vs_fullscreen,
+            ps_blur,
+            sampler,
+            cb_blur,
+            tex_raw,
+            srv_raw,
+            tex_temp,
+            rtv_temp: rtv_temp.unwrap(),
+            srv_temp,
+            tex_clear,
+            rtv_clear: rtv_clear.unwrap(),
+            srv_clear,
+            tex_frost,
+            rtv_frost: rtv_frost.unwrap(),
+            srv_frost,
+            last_uploaded_rev: 0,
+            scratch_bgra: initial_bgra.to_vec(),
+            last_wallpaper_check: Instant::now(),
+        })
+    }
+
+    pub fn update_and_blur(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        capture: &BackdropCaptureThread,
+    ) {
+        let changed = capture.try_read_latest(&mut self.last_uploaded_rev, &mut self.scratch_bgra);
+        if !changed && self.last_uploaded_rev > 1 {
+            return;
+        }
+        if changed || self.last_uploaded_rev == 0 {
+            if self.last_uploaded_rev == 0 {
+                self.last_uploaded_rev = 1;
+            }
+            unsafe {
+                ctx.UpdateSubresource(
+                    &self.tex_raw,
+                    0,
+                    None,
+                    self.scratch_bgra.as_ptr() as *const c_void,
+                    BACKDROP_W * 4,
+                    0,
+                );
+            }
+        }
+
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: BACKDROP_W as f32,
+            Height: BACKDROP_H as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        unsafe {
+            ctx.RSSetViewports(Some(&[vp]));
+            ctx.IASetInputLayout(None);
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.vs_fullscreen, None);
+            ctx.PSSetShader(&self.ps_blur, None);
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb_blur.clone())]));
+        }
+
+        // 1) Light pass -> srv_clear (keeps refracted edge crisp)
+        self.run_blur_pass(ctx, &self.srv_raw.clone(), &self.rtv_temp.clone(), [1.0 / BACKDROP_W as f32, 0.0, 0.7, 0.0]);
+        self.run_blur_pass(ctx, &self.srv_temp.clone(), &self.rtv_clear.clone(), [0.0, 1.0 / BACKDROP_H as f32, 0.7, 0.0]);
+
+        // 2) Multi-pass frost -> srv_frost (silky Apple interior)
+        self.run_blur_pass(ctx, &self.srv_clear.clone(), &self.rtv_temp.clone(), [1.0 / BACKDROP_W as f32, 0.0, 2.2, 0.0]);
+        self.run_blur_pass(ctx, &self.srv_temp.clone(), &self.rtv_frost.clone(), [0.0, 1.0 / BACKDROP_H as f32, 2.2, 0.0]);
+        self.run_blur_pass(ctx, &self.srv_frost.clone(), &self.rtv_temp.clone(), [1.0 / BACKDROP_W as f32, 0.0, 3.6, 0.0]);
+        self.run_blur_pass(ctx, &self.srv_temp.clone(), &self.rtv_frost.clone(), [0.0, 1.0 / BACKDROP_H as f32, 3.6, 0.0]);
+
+        unsafe {
+            let empty: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            ctx.PSSetShaderResources(0, Some(&empty));
+            ctx.OMSetRenderTargets(None, None);
+        }
+        let _ = self.last_wallpaper_check;
+        let _ = (&self.tex_temp, &self.tex_clear, &self.tex_frost);
+    }
+
+    fn run_blur_pass(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        src: &ID3D11ShaderResourceView,
+        dst: &ID3D11RenderTargetView,
+        texel_dir: [f32; 4],
+    ) {
+        let params = BlurParams { texel_dir };
+        unsafe {
+            ctx.OMSetRenderTargets(None, None);
+            let empty: [Option<ID3D11ShaderResourceView>; 1] = [None];
+            ctx.PSSetShaderResources(0, Some(&empty));
+            ctx.UpdateSubresource(&self.cb_blur, 0, None, &params as *const _ as *const c_void, 0, 0);
+            ctx.OMSetRenderTargets(Some(&[Some(dst.clone())]), None);
+            ctx.PSSetShaderResources(0, Some(&[Some(src.clone())]));
+            ctx.Draw(3, 0);
+        }
+    }
+}
+
+fn create_tex(
+    device: &ID3D11Device,
+    render_target: bool,
+    initial: Option<&[u8]>,
+) -> Result<(
+    ID3D11Texture2D,
+    Option<ID3D11RenderTargetView>,
+    ID3D11ShaderResourceView,
+)> {
+    let bind = if render_target {
+        (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32
+    } else {
+        D3D11_BIND_SHADER_RESOURCE.0 as u32
+    };
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: BACKDROP_W,
+        Height: BACKDROP_H,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind,
+        ..Default::default()
+    };
+    let init_data = initial.map(|bytes| D3D11_SUBRESOURCE_DATA {
+        pSysMem: bytes.as_ptr() as *const c_void,
+        SysMemPitch: BACKDROP_W * 4,
+        SysMemSlicePitch: 0,
+    });
+    let mut tex = None;
+    unsafe {
+        device.CreateTexture2D(
+            &desc,
+            init_data.as_ref().map(|d| d as *const D3D11_SUBRESOURCE_DATA),
+            Some(&mut tex),
+        )?;
+    }
+    let tex = tex.ok_or_else(|| anyhow::anyhow!("CreateTexture2D failed"))?;
+
+    let mut srv = None;
+    unsafe { device.CreateShaderResourceView(&tex, None, Some(&mut srv))? };
+    let srv = srv.ok_or_else(|| anyhow::anyhow!("CreateShaderResourceView failed"))?;
+
+    let rtv = if render_target {
+        let mut r = None;
+        unsafe { device.CreateRenderTargetView(&tex, None, Some(&mut r))? };
+        Some(r.ok_or_else(|| anyhow::anyhow!("CreateRenderTargetView failed"))?)
+    } else {
+        None
+    };
+
+    let _ = (D3D11_USAGE_IMMUTABLE, WPARAM(0), LPARAM(0));
+    Ok((tex, rtv, srv))
+}
+
+pub fn compile_shader(source: &str, target: &str) -> Result<windows::Win32::Graphics::Direct3D::ID3DBlob> {
+    let mut target_nul = target.as_bytes().to_vec();
+    target_nul.push(0);
+    let mut code = None;
+    let mut err = None;
+    let hr = unsafe {
+        D3DCompile(
+            source.as_ptr() as *const c_void,
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            s!("main"),
+            PCSTR(target_nul.as_ptr()),
+            0,
+            0,
+            &mut code,
+            Some(&mut err),
+        )
+    };
+    if let Err(e) = hr {
+        let msg = err
+            .map(|b| unsafe {
+                std::str::from_utf8(std::slice::from_raw_parts(
+                    b.GetBufferPointer() as *const u8,
+                    b.GetBufferSize(),
+                ))
+                .unwrap_or("unknown hlsl error")
+                .to_string()
+            })
+            .unwrap_or_else(|| e.to_string());
+        anyhow::bail!("HLSL compile error ({target}): {msg}");
+    }
+    code.ok_or_else(|| anyhow::anyhow!("D3DCompile succeeded with empty blob"))
+}
+
+/// Loads Windows desktop wallpaper top-center band (with lush aurora gradient fallback).
+pub fn build_wallpaper_fallback(
+    mon_w: i32,
+    mon_h: i32,
+    stage_left_rel: i32,
+    stage_top_rel: i32,
+    stage_w_phys: i32,
+    stage_h_phys: i32,
+) -> Vec<u8> {
+    let mut buf = vec![0u8; (BACKDROP_W * BACKDROP_H * 4) as usize];
+    let mut path_buf = [0u16; 512];
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            path_buf.len() as u32,
+            Some(path_buf.as_mut_ptr() as *mut c_void),
+            Default::default(),
+        )
+    };
+    if ok.is_ok() {
+        let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if len > 0 {
+            let path = String::from_utf16_lossy(&path_buf[..len]);
+            if let Ok(img) = image::open(&path) {
+                let rgb = img.to_rgba8();
+                let (iw, ih) = rgb.dimensions();
+                if iw > 4 && ih > 4 && mon_w > 0 && mon_h > 0 {
+                    // Cover-fit wallpaper to monitor dimensions, then sample stage overscan rect
+                    let scale = (mon_w as f32 / iw as f32).max(mon_h as f32 / ih as f32);
+                    let scaled_w = iw as f32 * scale;
+                    let scaled_h = ih as f32 * scale;
+                    let off_x = (scaled_w - mon_w as f32) * 0.5;
+                    let off_y = (scaled_h - mon_h as f32) * 0.5;
+
+                    for y in 0..BACKDROP_H {
+                        let wy = stage_top_rel as f32 + (y as f32 / BACKDROP_H as f32) * stage_h_phys as f32;
+                        let sy = (((wy + off_y) / scale) as u32).min(ih - 1);
+                        for x in 0..BACKDROP_W {
+                            let wx = stage_left_rel as f32 + (x as f32 / BACKDROP_W as f32) * stage_w_phys as f32;
+                            let sx = (((wx + off_x) / scale) as u32).min(iw - 1);
+                            let px = rgb.get_pixel(sx, sy);
+                            let o = ((y * BACKDROP_W + x) * 4) as usize;
+                            buf[o] = px[2];
+                            buf[o + 1] = px[1];
+                            buf[o + 2] = px[0];
+                            buf[o + 3] = 255;
+                        }
+                    }
+                    return buf;
+                }
+            }
+        }
+    }
+
+    // Fallback: rich macOS/iOS-style vibrant dark aurora gradient
+    for y in 0..BACKDROP_H {
+        let fy = y as f32 / BACKDROP_H as f32;
+        for x in 0..BACKDROP_W {
+            let fx = x as f32 / BACKDROP_W as f32;
+            let wave = ((fx * 4.5 + fy * 1.8).sin() * 0.5 + 0.5) * 0.45;
+            let r = (24.0 + fx * 62.0 + wave * 75.0).clamp(0.0, 255.0) as u8;
+            let g = (48.0 + (1.0 - fy) * 72.0 + wave * 45.0).clamp(0.0, 255.0) as u8;
+            let b = (98.0 + (1.0 - fx) * 95.0 + fy * 30.0).clamp(0.0, 255.0) as u8;
+            let o = ((y * BACKDROP_W + x) * 4) as usize;
+            buf[o] = b;
+            buf[o + 1] = g;
+            buf[o + 2] = r;
+            buf[o + 3] = 255;
+        }
+    }
+    buf
+}

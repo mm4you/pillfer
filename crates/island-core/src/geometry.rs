@@ -1,0 +1,217 @@
+use serde::{Deserialize, Serialize};
+
+/// Fixed logical stage dimensions (in DIPs). The OS HWND never resizes mid-animation.
+pub const STAGE_W: f32 = 760.0;
+pub const STAGE_H: f32 = 340.0;
+/// Overscan margin captured around the stage so rim refraction pulls real desktop pixels.
+pub const OVERSCAN_PX: f32 = 32.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PillLayout {
+    pub center_x: f32,
+    pub top_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub corner_radius: f32,
+    pub ear_radius: f32,
+    /// 0.0 = Floating Pill, 1.0 = MacBook Notch
+    pub notch_blend: f32,
+    pub bevel_px: f32,
+    /// Secondary metaball bubble (sub_radius <= 0 disables)
+    pub sub_center_x: f32,
+    pub sub_center_y: f32,
+    pub sub_radius: f32,
+    pub metaball_k: f32,
+    /// Top-bezel liquid meniscus bridge strength when dropping in/out (> 0 enables)
+    pub ceiling_meniscus_k: f32,
+}
+
+impl Default for PillLayout {
+    fn default() -> Self {
+        Self {
+            center_x: STAGE_W * 0.5,
+            top_y: 8.0,
+            width: 132.0,
+            height: 36.0,
+            corner_radius: 18.0,
+            ear_radius: 11.0,
+            notch_blend: 0.0,
+            bevel_px: 18.0,
+            sub_center_x: STAGE_W * 0.5 + 90.0,
+            sub_center_y: 26.0,
+            sub_radius: 0.0,
+            metaball_k: 18.0,
+            ceiling_meniscus_k: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HitZoneId {
+    IslandBody,
+    TabMedia,
+    TabMixer,
+    TabAgents,
+    TabSystem,
+    MediaPrev,
+    MediaToggle,
+    MediaNext,
+    MediaSeekBar,
+    MasterVolumeBar,
+    MasterMute,
+    AppVolumeBar(u32),
+    PermissionAllow,
+    PermissionDeny,
+    ToggleShape,
+    ToggleMaterial,
+    ToggleLiveCapture,
+    ToggleAutoHide,
+    CollapseButton,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HitZone {
+    pub id: HitZoneId,
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+
+impl HitZone {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.left && x <= self.right && y >= self.top && y <= self.bottom
+    }
+}
+
+#[inline]
+fn sd_round_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let rr = r.min(hx).min(hy).max(0.0);
+    let qx = px.abs() - hx + rr;
+    let qy = py.abs() - hy + rr;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rr
+}
+
+/// Top-docked MacBook-style notch with branchless C1-continuous concave ears flaring into y = top_y.
+/// Must stay mathematically identical to `sdMacBookNotchUnclipped` in `liquid_glass.hlsl`.
+#[inline]
+fn sd_macbook_notch(px: f32, py: f32, cx: f32, top_y: f32, w: f32, h: f32, r_bot: f32, r_ear: f32) -> f32 {
+    let hw = (w * 0.5).max(8.0);
+    let rb = r_bot.min(hw - 1.0).min(h - 2.0).max(2.0);
+    let re = r_ear.min(h * 0.42).max(0.0);
+
+    // Extend body upward above top_y by rb so vertical side walls stay straight up to y = top_y
+    let body_hh = (h + rb) * 0.5;
+    let body_cy = top_y + (h - rb) * 0.5;
+    let d_body = sd_round_box(px - cx, py - body_cy, hw, body_hh, rb);
+
+    let mut d_unclipped = d_body;
+    if re > 0.5 {
+        let dx = (px - cx).abs();
+        let dy = py - top_y;
+        let ex = dx - (hw + re);
+        let ey = dy - re;
+        let d_ear = ex.max(ey).max(re - (ex * ex + ey * ey).sqrt());
+        d_unclipped = d_unclipped.min(d_ear);
+    }
+    d_unclipped.max(top_y - py)
+}
+
+#[inline]
+fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
+    if k <= 0.001 {
+        return a.min(b);
+    }
+    let h = (k - (a - b).abs()).max(0.0) / k;
+    a.min(b) - h * h * k * 0.25
+}
+
+/// Analytical Signed Distance Function matching `liquid_glass.hlsl` in logical stage coordinates.
+/// Negative = inside glass; 0 = exact edge; positive = outside.
+pub fn sdf_island(px: f32, py: f32, layout: &PillLayout) -> f32 {
+    let hw = (layout.width * 0.5).max(4.0);
+    let hh = (layout.height * 0.5).max(4.0);
+    let cy = layout.top_y + hh;
+
+    let d_pill = sd_round_box(px - layout.center_x, py - cy, hw, hh, layout.corner_radius);
+    let d_main = if layout.notch_blend <= 0.001 {
+        d_pill
+    } else if layout.notch_blend >= 0.999 {
+        sd_macbook_notch(
+            px,
+            py,
+            layout.center_x,
+            layout.top_y,
+            layout.width,
+            layout.height,
+            layout.corner_radius,
+            layout.ear_radius,
+        )
+    } else {
+        let d_notch = sd_macbook_notch(
+            px,
+            py,
+            layout.center_x,
+            layout.top_y,
+            layout.width,
+            layout.height,
+            layout.corner_radius,
+            layout.ear_radius,
+        );
+        d_pill * (1.0 - layout.notch_blend) + d_notch * layout.notch_blend
+    };
+
+    let d_combined = if layout.sub_radius > 0.5 {
+        let dx = px - layout.sub_center_x;
+        let dy = py - layout.sub_center_y;
+        let d_sub = (dx * dx + dy * dy).sqrt() - layout.sub_radius;
+        smin_poly(d_main, d_sub, layout.metaball_k)
+    } else {
+        d_main
+    };
+
+    if layout.ceiling_meniscus_k > 0.1 {
+        let d_ceil = py.max(-6.0);
+        smin_poly(d_combined, d_ceil, layout.ceiling_meniscus_k).max(-py)
+    } else {
+        d_combined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sdf_pill_and_notch_inside_outside() {
+        let pill = PillLayout::default();
+        assert!(sdf_island(pill.center_x, pill.top_y + 18.0, &pill) < -10.0);
+        assert!(sdf_island(10.0, 10.0, &pill) > 50.0);
+
+        let notch = PillLayout {
+            top_y: 0.0,
+            notch_blend: 1.0,
+            ear_radius: 12.0,
+            ..pill
+        };
+        assert!(sdf_island(notch.center_x, 18.0, &notch) < -10.0);
+        // Above top edge must be outside
+        assert!(sdf_island(notch.center_x, -2.0, &notch) > 0.0);
+        // Inside concave ear flare near top corner
+        let ear_px = notch.center_x + notch.width * 0.5 + 3.0;
+        assert!(sdf_island(ear_px, 1.0, &notch) < 0.0);
+    }
+
+    #[test]
+    fn sdf_metaball_merges_when_close() {
+        let mut layout = PillLayout::default();
+        layout.sub_radius = 18.0;
+        layout.sub_center_x = layout.center_x + layout.width * 0.5 + 10.0;
+        layout.sub_center_y = layout.top_y + 18.0;
+        layout.metaball_k = 20.0;
+        // Center of secondary orb is inside
+        assert!(sdf_island(layout.sub_center_x, layout.sub_center_y, &layout) < -10.0);
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "island-providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+hex.workspace = true
+hmac.workspace = true
+image.workspace = true
+island-core.workspace = true
+reqwest.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tiny_http.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+windows.workspace = true
+windows-core.workspace = true
+winreg.workspace = true
