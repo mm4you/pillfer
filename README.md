@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/pillfer-logo.png" alt="Pillfer Logo" width="420" />
+</p>
+
 # Pillfer
 
 > **A native Rust Dynamic Island overlay for Windows 10/11 featuring real-time GPU Liquid Glass refraction, 240 Hz Apple-grade spring physics, 1:1 SDF click-through, and intelligent tab-strip auto-dodge.**
@@ -137,6 +141,17 @@ auto_hide_when_idle = true
 follow_mouse_monitor = false
 hook_port = 47329
 ```
+
+---
+
+## Roadmap (`v0.2`+)
+
+Planned modular capabilities while preserving Pillfer's ~6.5 MiB single-EXE native Rust footprint:
+
+- **Productivity & Quick Drop**: Drag-and-drop **File Shelf** (hold & drop files between windows), lightweight **Clipboard History** (recent text/image snippets), and inline **Pomodoro / Focus Timer** on the compact pill.
+- **Windows Utilities**: **Region Screenshot + Windows Native OCR** (`Windows.Media.Ocr`), **Bluetooth Device Battery** (headsets/mice/controllers), display brightness control (DDC/CI / WMI), and a Tray **Run at Startup** toggle.
+- **Power User & AI Coding**: Keyboard **Command Palette** (`Alt+Space` launcher & calculator) and expanded multi-session AI context/quota progress rings.
+- **Liquid Glass V0.2 Polish**: Spring-driven **JellySlider** (fluid thumb + lifted value drop), subtle cursor **Magnetic Reach** along the pill edge, and optional spinning vinyl album art.
 
 ---
 
