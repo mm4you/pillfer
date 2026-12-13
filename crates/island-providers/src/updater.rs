@@ -7,12 +7,12 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command},
     sync::{
         Arc,
         atomic::{AtomicU8, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const API: &str = "https://api.github.com/repos/mm4you/pillfer/releases";
@@ -27,22 +27,89 @@ pub struct InstalledUpdate {
     backup: PathBuf,
 }
 
+const UPDATE_ATTEMPT: &str = "PILLFER_UPDATE_ATTEMPT";
+
 impl InstalledUpdate {
     pub fn restart(self) -> Result<()> {
-        self.restart_with(|exe| Command::new(exe).spawn().map(|_| ()))
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let attempt = format!("{}-{seed}", std::process::id());
+        let ready = ready_path(&self.exe, &attempt);
+        let child = Command::new(&self.exe)
+            .env(UPDATE_ATTEMPT, &attempt)
+            .spawn();
+        self.finish_restart(child, &ready, Duration::from_secs(15))
     }
 
-    fn restart_with(self, launch: impl FnOnce(&Path) -> std::io::Result<()>) -> Result<()> {
-        if let Err(error) = launch(&self.exe) {
-            fs::rename(&self.backup, &self.exe).with_context(|| {
-                format!(
-                    "Restart failed ({error}); previous binary: {}",
+    fn finish_restart(
+        self,
+        child: std::io::Result<Child>,
+        ready: &Path,
+        deadline: Duration,
+    ) -> Result<()> {
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => return self.restore(error.into()),
+        };
+        let start = Instant::now();
+        loop {
+            if ready.is_file() {
+                let _ = fs::remove_file(ready);
+                return Ok(());
+            }
+            if let Some(status) = child.try_wait()? {
+                // The child may have acknowledged immediately before exiting.
+                if ready.is_file() {
+                    let _ = fs::remove_file(ready);
+                    return Ok(());
+                }
+                return self.restore(anyhow::anyhow!(
+                    "Updated Pillfer exited before drawing ({status})"
+                ));
+            }
+            if start.elapsed() >= deadline {
+                tracing::warn!(
+                    "Updated Pillfer has not drawn yet; retaining backup at {}",
                     self.backup.display()
-                )
-            })?;
-            return Err(error).context("Restart failed; restored the previous executable");
+                );
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        Ok(())
+    }
+
+    fn restore(self, error: anyhow::Error) -> Result<()> {
+        fs::rename(&self.backup, &self.exe).with_context(|| {
+            format!(
+                "Restart failed ({error}); previous binary: {}",
+                self.backup.display()
+            )
+        })?;
+        Err(error).context("Restart failed; restored the previous executable")
+    }
+}
+
+fn ready_path(exe: &Path, attempt: &str) -> PathBuf {
+    exe.with_extension(format!("exe.{attempt}.ready"))
+}
+
+pub fn acknowledge_update_startup() {
+    let Ok(attempt) = std::env::var(UPDATE_ATTEMPT) else {
+        return;
+    };
+    let Some((parent, stamp)) = attempt.split_once('-') else {
+        return;
+    };
+    if parent.parse::<u32>().is_err() || stamp.parse::<u128>().is_err() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Err(error) = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(ready_path(&exe, &attempt))
+        {
+            tracing::warn!("Could not acknowledge update startup: {error}");
+        }
     }
 }
 
@@ -427,7 +494,22 @@ mod tests {
             assert!(replace_executable(&exe, b"another").is_err());
             assert!(
                 update
-                    .restart_with(|_| Err(std::io::Error::other("simulated failure")))
+                    .finish_restart(
+                        Err(std::io::Error::other("simulated failure")),
+                        &dir.join("launch.ready"),
+                        Duration::ZERO
+                    )
+                    .is_err()
+            );
+            assert_eq!(fs::read(&exe)?, b"original");
+
+            let update = replace_executable(&exe, b"replacement")?;
+            let child = Command::new(std::env::var_os("ComSpec").context("cmd unavailable")?)
+                .args(["/d", "/q", "/c", "exit 12"])
+                .spawn();
+            assert!(
+                update
+                    .finish_restart(child, &dir.join("exit.ready"), Duration::from_secs(5))
                     .is_err()
             );
             assert_eq!(fs::read(&exe)?, b"original");

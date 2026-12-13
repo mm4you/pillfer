@@ -383,6 +383,7 @@ pub fn run_island_loop(
     let mut prev_lbutton_down = false;
     let mut is_parked = false;
     let mut frames = FrameState::default();
+    let mut first_frame = true;
     let trace_frames = std::env::var_os("PILLFER_TRACE_FRAMES").is_some();
     let mut frame_sample = Instant::now();
     let mut presentations = 0u32;
@@ -2048,6 +2049,9 @@ pub fn run_island_loop(
             if matches!(result, Ok(true)) {
                 std::mem::swap(&mut hit_zones, &mut frame_zones);
                 frames.presented(visible, active_motion);
+                if std::mem::take(&mut first_frame) {
+                    island_providers::updater::acknowledge_update_startup();
+                }
                 presentations = presentations.saturating_add(1);
                 if notes_open {
                     let zone = hit_zones.iter().find(|z| visible && z.id == HitZoneId::NoteInput);
