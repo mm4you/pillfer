@@ -9,10 +9,14 @@ pub enum IslandEvent {
     SpectrumUpdated([f32; 24]),
     MasterAudioUpdated { volume: f32, muted: bool },
     AudioSessionsUpdated(AudioState),
+    OutputsUpdated(Vec<crate::audio_output::AudioOutput>),
+    MicUpdated { muted: Option<bool>, feedback: bool },
+    OutputSwitched(Result<String, ()>),
     PrivacyUpdated(PrivacyState),
     BatteryUpdated(BatteryState),
     BrightnessUpdated(BrightnessState),
     ClipboardUpdated(Vec<ClipEntry>),
+    ClipboardWritten(bool),
     OcrCompleted(String),
     Toast { title: String, body: String },
     AgentsUpdated(Vec<AgentSession>),
@@ -20,17 +24,33 @@ pub enum IslandEvent {
     PermissionCleared(String),
 }
 
+/// The most demanding consumer currently visible on the overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProviderActivity {
+    Parked,
+    #[default]
+    Idle,
+    Active,
+    Spectrum,
+    Mixer,
+}
+
 #[derive(Debug, Clone)]
 pub enum IslandCommand {
+    SetActivity(ProviderActivity),
     MediaToggle,
     MediaNext,
     MediaPrev,
     MediaSeekMs(i64),
+    SetAudioOutput(String),
     SetMasterVolume(f32),
     ToggleMasterMute,
+    ToggleMic,
+    SetMicMuted(bool),
     SetAppVolume { pid: u32, volume: f32 },
     SetBrightness(u8),
     CopyText(String),
+    CopyImage(std::sync::Arc<crate::ClipImage>),
     CopyFiles(Vec<String>),
     RunOcrRect { x: i32, y: i32, w: i32, h: i32 },
     SetStartup(bool),

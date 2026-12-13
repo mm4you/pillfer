@@ -1,9 +1,7 @@
 use crate::lyrics::fetch_synced_lyrics;
 use crossbeam_channel::{Receiver, Sender};
 use island_core::{IslandCommand, IslandEvent, MediaState};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
@@ -16,7 +14,6 @@ pub fn spawn_media_worker(
     event_tx: Sender<IslandEvent>,
     cmd_rx: Receiver<IslandCommand>,
     rt: tokio::runtime::Handle,
-    is_playing_flag: Arc<AtomicBool>,
 ) {
     std::thread::Builder::new()
         .name("aether-smtc".into())
@@ -35,10 +32,13 @@ pub fn spawn_media_worker(
                 }
             };
 
-            let dirty = Arc::new(AtomicBool::new(true));
-            let dirty_cur = Arc::clone(&dirty);
+            // Coalesce WinRT callbacks; neither commands nor playback changes need polling.
+            let (dirty, refresh) = crossbeam_channel::bounded(1);
+            let _ = dirty.try_send(());
+            let (lyrics_tx, lyrics_rx) = crossbeam_channel::unbounded::<(u64, Vec<island_core::LyricLine>)>();
+            let dirty_cur = dirty.clone();
             let _cur_tok = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
-                dirty_cur.store(true, Ordering::Release);
+                let _ = dirty_cur.try_send(());
                 Ok(())
             }));
 
@@ -49,110 +49,105 @@ pub fn spawn_media_worker(
             let mut current_state = MediaState::default();
 
             loop {
-                // Drain incoming media commands promptly
-                while let Ok(cmd) = cmd_rx.try_recv() {
-                    if let Ok(sess) = manager.GetCurrentSession() {
-                        match cmd {
-                            IslandCommand::MediaToggle => {
-                                let _ = sess.TryTogglePlayPauseAsync();
+                crossbeam_channel::select! {
+                    recv(lyrics_rx) -> result => {
+                        if let Ok((rev, lyrics)) = result {
+                            if rev == art_rev && current_state.active {
+                                current_state.lyrics = lyrics;
+                                let _ = event_tx.send(IslandEvent::MediaUpdated(current_state.clone()));
                             }
-                            IslandCommand::MediaNext => {
-                                let _ = sess.TrySkipNextAsync();
-                            }
-                            IslandCommand::MediaPrev => {
-                                let _ = sess.TrySkipPreviousAsync();
-                            }
-                            IslandCommand::MediaSeekMs(ms) => {
-                                let ticks = ms.max(0) * 10_000;
-                                let _ = sess.TryChangePlaybackPositionAsync(ticks);
-                            }
-                            _ => {}
                         }
-                        dirty.store(true, Ordering::Release);
+                        continue;
+                    }
+                    recv(refresh) -> _ => {}
+                    recv(cmd_rx) -> result => {
+                        let Ok(cmd) = result else { return };
+                        if let Ok(sess) = manager.GetCurrentSession() {
+                            match cmd {
+                                IslandCommand::MediaToggle => {
+                                    let _ = sess.TryTogglePlayPauseAsync();
+                                }
+                                IslandCommand::MediaNext => {
+                                    let _ = sess.TrySkipNextAsync();
+                                }
+                                IslandCommand::MediaPrev => {
+                                    let _ = sess.TrySkipPreviousAsync();
+                                }
+                                IslandCommand::MediaSeekMs(ms) => {
+                                    let ticks = ms.max(0) * 10_000;
+                                    let _ = sess.TryChangePlaybackPositionAsync(ticks);
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
 
-                if dirty.swap(false, Ordering::AcqRel) {
-                    if let Some((sess, id)) = pick_best_session(&manager) {
-                        if id != hooked_session_id {
-                            hooked_session_id = id.clone();
-                            let d1 = Arc::clone(&dirty);
-                            let _ = sess.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-                                d1.store(true, Ordering::Release);
+                if let Some((sess, id)) = pick_best_session(&manager) {
+                    if id != hooked_session_id {
+                        hooked_session_id = id.clone();
+                        let d1 = dirty.clone();
+                        let _ = sess.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                            let _ = d1.try_send(());
+                            Ok(())
+                        }));
+                        let d2 = dirty.clone();
+                        let _ = sess.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                            let _ = d2.try_send(());
+                            Ok(())
+                        }));
+                        let d3 = dirty.clone();
+                        let _ = sess.TimelinePropertiesChanged(&TypedEventHandler::new(
+                            move |_, _| {
+                                let _ = d3.try_send(());
                                 Ok(())
-                            }));
-                            let d2 = Arc::clone(&dirty);
-                            let _ = sess.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-                                d2.store(true, Ordering::Release);
-                                Ok(())
-                            }));
-                            let d3 = Arc::clone(&dirty);
-                            let _ = sess.TimelinePropertiesChanged(&TypedEventHandler::new(
-                                move |_, _| {
-                                    d3.store(true, Ordering::Release);
-                                    Ok(())
-                                },
-                            ));
-                        }
-
-                        if let Some(mut next) = read_session_state(&sess, &id) {
-                            let track_key = format!("{}|{}|{}", next.title, next.artist, next.album);
-                            if track_key != last_track_key {
-                                last_track_key = track_key.clone();
-                                cached_art = read_thumbnail_rgba(&sess);
-                                art_rev = art_rev.wrapping_add(1);
-
-                                // Fetch synced lyrics asynchronously
-                                let t = next.title.clone();
-                                let a = next.artist.clone();
-                                let d = next.duration_ms;
-                                let tx_lrc = event_tx.clone();
-                                let state_snapshot = next.clone();
-                                let art_copy = cached_art.clone();
-                                let rev_copy = art_rev;
-                                rt.spawn(async move {
-                                    let lrc = fetch_synced_lyrics(&t, &a, d).await;
-                                    if !lrc.is_empty() {
-                                        let mut updated = state_snapshot;
-                                        if let Some((rgba, w, h, acc)) = art_copy {
-                                            updated.artwork_rgba = Some(rgba);
-                                            updated.artwork_w = w;
-                                            updated.artwork_h = h;
-                                            updated.accent_rgb = acc;
-                                            updated.artwork_rev = rev_copy;
-                                        }
-                                        updated.lyrics = lrc;
-                                        let _ = tx_lrc.send(IslandEvent::MediaUpdated(updated));
-                                    }
-                                });
-                            } else {
-                                next.lyrics = current_state.lyrics.clone();
-                            }
-
-                            if let Some((rgba, w, h, acc)) = &cached_art {
-                                next.artwork_rgba = Some(rgba.clone());
-                                next.artwork_w = *w;
-                                next.artwork_h = *h;
-                                next.accent_rgb = *acc;
-                                next.artwork_rev = art_rev;
-                            } else {
-                                next.accent_rgb = [0.38, 0.72, 1.0];
-                            }
-                            is_playing_flag.store(next.playing, Ordering::Relaxed);
-                            current_state = next.clone();
-                            let _ = event_tx.send(IslandEvent::MediaUpdated(next));
-                        }
-                    } else {
-                        hooked_session_id.clear();
-                        last_track_key.clear();
-                        cached_art = None;
-                        is_playing_flag.store(false, Ordering::Relaxed);
-                        current_state = MediaState::default();
-                        let _ = event_tx.send(IslandEvent::MediaUpdated(MediaState::default()));
+                            },
+                        ));
                     }
+
+                    if let Some(mut next) = read_session_state(&sess, &id) {
+                        let track_key = format!("{}|{}|{}", next.title, next.artist, next.album);
+                        if track_key != last_track_key {
+                            last_track_key = track_key.clone();
+                            cached_art = read_thumbnail_rgba(&sess);
+                            art_rev = art_rev.wrapping_add(1);
+
+                            // Fetch synced lyrics asynchronously
+                            let t = next.title.clone();
+                            let a = next.artist.clone();
+                            let d = next.duration_ms;
+                            let tx = lyrics_tx.clone();
+                            let rev = art_rev;
+                            rt.spawn(async move {
+                                let lrc = fetch_synced_lyrics(&t, &a, d).await;
+                                if !lrc.is_empty() {
+                                    let _ = tx.send((rev, lrc));
+                                }
+                            });
+                        } else {
+                            next.lyrics = current_state.lyrics.clone();
+                        }
+
+                        if let Some((rgba, w, h, acc)) = &cached_art {
+                            next.artwork_rgba = Some(rgba.clone());
+                            next.artwork_w = *w;
+                            next.artwork_h = *h;
+                            next.accent_rgb = *acc;
+                            next.artwork_rev = art_rev;
+                        } else {
+                            next.accent_rgb = [0.38, 0.72, 1.0];
+                        }
+                        current_state = next.clone();
+                        let _ = event_tx.send(IslandEvent::MediaUpdated(next));
+                    }
+                } else {
+                    hooked_session_id.clear();
+                    last_track_key.clear();
+                    cached_art = None;
+                    current_state = MediaState::default();
+                    let _ = event_tx.send(IslandEvent::MediaUpdated(MediaState::default()));
                 }
 
-                std::thread::sleep(Duration::from_millis(80));
             }
         })
         .ok();

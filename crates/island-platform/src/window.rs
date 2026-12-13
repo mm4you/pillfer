@@ -1,26 +1,31 @@
+use crate::monitors;
 use crate::fullscreen::{ensure_topmost, is_foreground_fullscreen};
 use crate::region_picker::spawn_region_picker;
 use crate::tab_guard::{TabGuard, has_top_bar_window_under};
 use crate::tray::{TrayAction, TrayController};
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender};
+use island_core::ProviderActivity;
 use island_core::{
     AgentKind, AgentState, AudioState, BatteryState, BrightnessState, BuiltinCmd, ClipEntry,
     Config, ExpandedTab, HitZone, HitZoneId, IslandCommand, IslandEvent, IslandMode, MaterialMode,
     MediaState, PaletteAction, PaletteIndex, PaletteState, PendingPermission, PillLayout,
-    PomodoroState, PrivacyState, STAGE_H, STAGE_W, ShapeMode, ShelfItem, Spring, ToastState,
-    ToolsSubTab, sdf_island,
+    PomodoroState, PrivacyState, STAGE_H, STAGE_W, ShapeMode, Spring, ToastState,
+    ToolPage, ToolsSubTab, sdf_island,
 };
 use island_render::Renderer;
 use island_render::ui_pass::UiSnapshot;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use crate::drop_target;
+use island_core::notification::Banner;
+use island_providers::notifications::{Subscription, Update};
+use island_core::shelf::{Shelf, SuctionAnimState};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    HBRUSH,
     ScreenToClient,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -31,7 +36,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, UnregisterHotKey, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_RETURN,
     VK_SPACE, VK_UP,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE,
     GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT,
@@ -48,11 +53,18 @@ use windows_core::{HSTRING, w};
 
 const HOTKEY_PALETTE_ID: i32 = 1;
 const HOTKEY_OCR_ID: i32 = 2;
+const HOTKEY_PIN_ID: i32 = 3;
+const HOTKEY_MIC_ID: i32 = 4;
+const HOTKEY_NOTES_ID: i32 = 5;
 
 #[derive(Debug, Clone, Copy)]
 enum KeyAction {
     Char(char),
     Backspace,
+    Left,
+    Right,
+    Delete,
+    Paste,
     Up,
     Down,
     Enter,
@@ -75,10 +87,14 @@ struct WindowBridgeState {
     mouse_down: bool,
     over_interactive_widget: bool,
     pending_wheel_steps: i32,
+    wheel_remainder: i32,
     pending_reposition: bool,
     keyboard_capture_active: bool,
+    high_surrogate: Option<u16>,
     pending_keys: Vec<KeyAction>,
     pending_drops: Vec<String>,
+    probe_drop: bool,
+    press_origin: Option<(f32, f32)>,
     pending_hotkeys: Vec<i32>,
 }
 
@@ -100,10 +116,14 @@ impl WindowBridgeState {
             mouse_down: false,
             over_interactive_widget: false,
             pending_wheel_steps: 0,
+            wheel_remainder: 0,
             pending_reposition: false,
             keyboard_capture_active: false,
+            high_surrogate: None,
             pending_keys: Vec::new(),
             pending_drops: Vec::new(),
+            probe_drop: false,
+            press_origin: None,
             pending_hotkeys: Vec::new(),
         }
     }
@@ -114,6 +134,7 @@ pub fn run_island_loop(
     event_rx: Receiver<IslandEvent>,
     cmd_tx: Sender<IslandCommand>,
 ) -> Result<()> {
+    let ole = drop_target::Apartment::init().ok();
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
     let class_name = w!("PillferOverlayClass");
 
@@ -130,7 +151,11 @@ pub fn run_island_loop(
         RegisterClassW(&wc);
     }
 
-    let (_mon_rect, init_left, init_top, init_dpi) = compute_stage_placement(None);
+    let mut displays = monitors::enumerate()?;
+    let mut current_display = monitors::initial(&displays, &config);
+    let mut follow = monitors::Follow::default();
+    let init_dpi = displays[current_display].scale();
+    let (init_left, init_top) = displays[current_display].origin(STAGE_W, init_dpi);
     let phys_w = (STAGE_W * init_dpi).round() as i32;
     let phys_h = (STAGE_H * init_dpi).round() as i32;
 
@@ -153,7 +178,9 @@ pub fn run_island_loop(
     let mut is_clickthrough = true;
 
     // Recompute using actual per-window DPI after creation
-    let (mut mon_rect, stage_left, stage_top, dpi_scale) = compute_stage_placement(Some(hwnd));
+    let mut mon_rect = displays[current_display].rect;
+    let dpi_scale = window_scale(hwnd, init_dpi);
+    let (stage_left, stage_top) = displays[current_display].origin(STAGE_W, dpi_scale);
     let phys_w = (STAGE_W * dpi_scale).round() as i32;
     let phys_h = (STAGE_H * dpi_scale).round() as i32;
     unsafe {
@@ -170,8 +197,12 @@ pub fn run_island_loop(
     }
 
     let mut bridge = Box::new(WindowBridgeState::new(dpi_scale, stage_left, stage_top));
+    let registration = ole.as_ref().and_then(|_| drop_target::Registration::new(hwnd).ok());
     unsafe {
-        DragAcceptFiles(hwnd, true);
+        if registration.is_none() {
+            tracing::warn!("OLE unavailable, using WM_DROPFILES");
+            DragAcceptFiles(hwnd, true);
+        }
         let _ = RegisterHotKey(Some(hwnd), HOTKEY_PALETTE_ID, MOD_ALT, VK_SPACE.0 as u32);
         let _ = RegisterHotKey(
             Some(hwnd),
@@ -179,6 +210,18 @@ pub fn run_island_loop(
             MOD_CONTROL | MOD_SHIFT,
             b'O' as u32,
         );
+        if config.notes_hotkey && !set_shortcut(hwnd, HOTKEY_NOTES_ID, b'N', true) {
+            config.notes_hotkey = false;
+            tracing::warn!("Ctrl+Shift+N unavailable");
+        }
+        if config.mic_hotkey && !set_shortcut(hwnd, HOTKEY_MIC_ID, b'M', true) {
+            config.mic_hotkey = false;
+            tracing::warn!("Ctrl+Shift+M unavailable");
+        }
+        if config.pin_hotkey && !set_shortcut(hwnd, HOTKEY_PIN_ID, b'T', true) {
+            config.pin_hotkey = false;
+            tracing::warn!("Ctrl+Shift+T unavailable");
+        }
         SetWindowLongPtrW(
             hwnd,
             GWLP_USERDATA,
@@ -200,7 +243,9 @@ pub fn run_island_loop(
         config.live_backdrop_capture,
     )?;
 
-    let tray = TrayController::new(&config)?;
+    let ui_language = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
+    let mut locale = island_core::i18n::Locale::load(&config.language, ui_language);
+    let mut tray = TrayController::new(&config, &locale, &displays)?;
     let mut active_drag_zone: Option<HitZone> = None;
 
     // Application state (env overrides let preview captures inspect Expanded/Notch/Tools without mutating config)
@@ -224,24 +269,35 @@ pub fn run_island_loop(
         ExpandedTab::Media
     };
     let mut tools_sub = ToolsSubTab::Shelf;
+    let mut notes = island_core::notes::Notes::load(Config::app_dir().join("notes.md"));
+    let mut shelf_page = ToolPage::default();
+    let mut clips_page = ToolPage::default();
     let mut media = MediaState::default();
     let mut audio = AudioState::default();
+    let mut outputs = island_core::audio_output::OutputPanel::default();
+    let mut mic_muted = None;
+    let mut caffeine = island_providers::system::Caffeine::default();
     let mut privacy = PrivacyState::default();
     let mut battery = BatteryState::default();
     let mut brightness = BrightnessState::default();
     let mut agents = AgentState::default();
-    let mut shelf: Vec<ShelfItem> = Vec::new();
-    let mut next_shelf_id = 1u64;
+    let mut shelf = Shelf::restore(config.remember_shelf);
+    let mut suction: Option<SuctionAnimState> = None;
+    let mut shelf_changed = false;
+    let mut persisted = config.remember_shelf;
+    let mut shelf_drag: Option<(u64, f32, f32)> = None;
     let mut clips: Vec<ClipEntry> = Vec::new();
     let mut pomodoro = PomodoroState::new(config.pomodoro_minutes);
-    let palette_index = PaletteIndex::build();
+    let mut palette_index = PaletteIndex::build(&locale);
     let mut palette = PaletteState {
         query: String::new(),
-        results: palette_index.search(""),
+        results: palette_index.search("", &locale),
         selected: 0,
     };
     let mut toast: Option<ToastState> = None;
-    let mut hit_zones: Vec<HitZone> = Vec::new();
+    let mut copy_feedback = None;
+    let mut pressed_zone = None;
+    let mut hit_zones: Vec<HitZone> = Vec::with_capacity(32);
     let (ocr_tx, ocr_rx) = crossbeam_channel::unbounded::<(i32, i32, i32, i32)>();
     let (file_pick_tx, file_pick_rx) = crossbeam_channel::unbounded::<Vec<String>>();
 
@@ -280,6 +336,9 @@ pub fn run_island_loop(
     let mut sp_drop = Spring::new(0.0, 290.0, 18.5);
 
     let start_instant = Instant::now();
+    let mut banner = Banner::default();
+    let mut subscription: Option<Subscription> = None;
+    let mut start_listener = config.live_notifications.then_some(false);
     let welcome_until = Instant::now() + Duration::from_secs(4);
     let mut last_hover_at: Option<Instant> = None;
     let mut last_frame = Instant::now();
@@ -288,7 +347,17 @@ pub fn run_island_loop(
     let mut last_vol_hud_at: Option<Instant> = None;
     let mut prev_lbutton_down = false;
     let mut is_parked = false;
-    let mut frames_since_idle = 0u32;
+    let mut frames = FrameState::default();
+    let trace_frames = std::env::var_os("PILLFER_TRACE_FRAMES").is_some();
+    let mut frame_sample = Instant::now();
+    let mut presentations = 0u32;
+    let mut activity = ProviderActivity::Idle;
+    let mut update_activity = |next| {
+        if activity != next {
+            activity = next;
+            let _ = cmd_tx.send(IslandCommand::SetActivity(next));
+        }
+    };
     let mut tab_guard = TabGuard::new();
     let mut last_fg_check = Instant::now() - Duration::from_secs(1);
     let mut window_under_top = false;
@@ -308,8 +377,26 @@ pub fn run_island_loop(
             }
         }
 
+        let mut dirty = bridge.pending_reposition
+            || !bridge.pending_clicks.is_empty()
+            || !bridge.pending_keys.is_empty()
+            || !bridge.pending_hotkeys.is_empty()
+            || bridge.pending_wheel_steps != 0
+            || bridge.pending_drag_pos.is_some()
+            || active_drag_zone.is_some();
+        let mut refreshed_outputs = None;
         // 2. Drain provider events
         while let Ok(ev) = event_rx.try_recv() {
+            dirty |= match &ev {
+                IslandEvent::SpectrumUpdated(_) => media.playing,
+                IslandEvent::AudioSessionsUpdated(_) => {
+                    mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer
+                }
+                IslandEvent::ClipboardUpdated(_) | IslandEvent::BrightnessUpdated(_) => {
+                    mode == IslandMode::Expanded
+                }
+                _ => true,
+            };
             match ev {
                 IslandEvent::MediaUpdated(m) => {
                     media = m;
@@ -326,6 +413,31 @@ pub fn run_island_loop(
                     audio = a;
                     audio.spectrum = prev_spec;
                 }
+                IslandEvent::OutputsUpdated(devices) => refreshed_outputs = Some(devices),
+                IslandEvent::OutputSwitched(result) => {
+                    outputs.switching = false;
+                    let ok = result.is_ok();
+                    let body = result.unwrap_or_else(|_| locale.t("audio_retry").into());
+                    let title = locale.t(if ok { "audio_changed" } else { "audio_failed" });
+                    let until_sec = start_instant.elapsed().as_secs_f32() + 2.6;
+                    outputs.feedback = Some((ok, format!("{title} · {body}"), until_sec));
+                    toast = Some(ToastState { title: title.into(), body, until_sec });
+                }
+                IslandEvent::MicUpdated { muted, feedback } => {
+                    mic_muted = muted;
+                    if feedback {
+                        let key = match muted {
+                            Some(true) => "mic_muted",
+                            Some(false) => "mic_on",
+                            None => "mic_error",
+                        };
+                        toast = Some(ToastState {
+                            title: locale.t(key).into(),
+                            body: locale.t("default_mic").into(),
+                            until_sec: start_instant.elapsed().as_secs_f32() + 2.0,
+                        });
+                    }
+                }
                 IslandEvent::PrivacyUpdated(p) => {
                     privacy = p;
                 }
@@ -337,6 +449,16 @@ pub fn run_island_loop(
                 }
                 IslandEvent::ClipboardUpdated(c) => {
                     clips = c;
+                    clips_page = ToolPage::default();
+                }
+                IslandEvent::ClipboardWritten(ok) => {
+                    let now = start_instant.elapsed().as_secs_f32();
+                    copy_feedback = Some((ok, now + 1.8));
+                    toast = Some(ToastState {
+                        title: locale.t(if ok { "copied" } else { "copy_error" }).into(),
+                        body: locale.t(if ok { "paste_hint" } else { "retry" }).into(),
+                        until_sec: now + 1.8,
+                    });
                 }
                 IslandEvent::OcrCompleted(_txt) => {}
                 IslandEvent::Toast { title, body } => {
@@ -370,43 +492,39 @@ pub fn run_island_loop(
         while let Ok((x, y, w, h)) = ocr_rx.try_recv() {
             let _ = cmd_tx.send(IslandCommand::RunOcrRect { x, y, w, h });
         }
-        let mut all_new_files: Vec<String> = bridge.pending_drops.drain(..).collect();
+        let preview = registration.as_ref().map(|r| r.preview()).unwrap_or_default();
+        let drop_ready = preview.count > 0;
+        let to_stage = |[x, y]: [i32; 2]| [
+            (x - bridge.stage_left) as f32 / bridge.dpi_scale,
+            (y - bridge.stage_top) as f32 / bridge.dpi_scale,
+        ];
+        let drop_cursor = to_stage(preview.screen);
+        let mut origin = None;
+        let mut all_new_files = std::mem::take(&mut bridge.pending_drops);
+        if let Some(reg) = &registration {
+            for batch in reg.drops.try_iter() {
+                origin = Some(to_stage(batch.screen));
+                all_new_files.extend(batch.paths);
+            }
+        }
         while let Ok(picked) = file_pick_rx.try_recv() {
             all_new_files.extend(picked);
         }
         if !all_new_files.is_empty() {
-            let mut added = 0usize;
-            for p in all_new_files {
-                if shelf.iter().any(|s| s.path.eq_ignore_ascii_case(&p)) {
-                    continue;
-                }
-                let path_obj = Path::new(&p);
-                let name = path_obj
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&p)
-                    .to_string();
-                let size_bytes = std::fs::metadata(path_obj).map(|m| m.len()).unwrap_or(0);
-                shelf.insert(
-                    0,
-                    ShelfItem {
-                        id: next_shelf_id,
-                        path: p,
-                        name,
-                        size_bytes,
-                    },
-                );
-                next_shelf_id += 1;
-                added += 1;
-            }
-            shelf.truncate(12);
+            let added = shelf.add(all_new_files);
             if added > 0 {
+                shelf_changed = true;
+                if let Some(point) = origin {
+                    suction = Some(SuctionAnimState::new(point, added));
+                }
+                shelf_page = ToolPage::default();
+                dirty = true;
                 mode = IslandMode::Expanded;
                 tab = ExpandedTab::Tools;
                 tools_sub = ToolsSubTab::Shelf;
                 toast = Some(ToastState {
-                    title: "File Shelf".into(),
-                    body: format!("Stashed {added} file(s)"),
+                    title: locale.t("shelf").into(),
+                    body: locale.format("stashed", &[("count", &added.to_string())]),
                     until_sec: start_instant.elapsed().as_secs_f32() + 2.8,
                 });
             }
@@ -418,11 +536,31 @@ pub fn run_island_loop(
                     tab = ExpandedTab::Tools;
                     tools_sub = ToolsSubTab::Palette;
                     palette.query.clear();
-                    palette.results = palette_index.search("");
+                    palette.results = palette_index.search("", &locale);
                     palette.selected = 0;
                     unsafe {
                         let _ = SetForegroundWindow(hwnd);
                     }
+                }
+                HOTKEY_NOTES_ID => {
+                    mode = IslandMode::Expanded;
+                    tab = ExpandedTab::Tools;
+                    tools_sub = ToolsSubTab::Notes;
+                    unsafe { let _ = SetForegroundWindow(hwnd); }
+                }
+                HOTKEY_MIC_ID => {
+                    let _ = cmd_tx.send(IslandCommand::ToggleMic);
+                }
+                HOTKEY_PIN_ID => {
+                    let (title, body) = match crate::fullscreen::toggle_foreground_pin(hwnd) {
+                        Some((true, name)) => ("window_pinned", name),
+                        Some((false, name)) => ("window_unpinned", name),
+                        None => ("window_pin_failed", locale.t("retry").into()),
+                    };
+                    toast = Some(ToastState {
+                        title: locale.t(title).into(), body,
+                        until_sec: start_instant.elapsed().as_secs_f32() + 2.5,
+                    });
                 }
                 HOTKEY_OCR_ID => {
                     spawn_region_picker(ocr_tx.clone());
@@ -432,14 +570,18 @@ pub fn run_island_loop(
         }
 
         // 3. Handle Tray actions
+        let mut change_caffeine = caffeine.expired(Instant::now()).then_some(None);
+        let mut next_language = None;
+        let mut select_display = None;
         while let Some(action) = tray.poll_action() {
+            dirty = true;
             match action {
                 TrayAction::OpenPalette => {
                     mode = IslandMode::Expanded;
                     tab = ExpandedTab::Tools;
                     tools_sub = ToolsSubTab::Palette;
                     palette.query.clear();
-                    palette.results = palette_index.search("");
+                    palette.results = palette_index.search("", &locale);
                     palette.selected = 0;
                     unsafe {
                         let _ = SetForegroundWindow(hwnd);
@@ -448,53 +590,94 @@ pub fn run_island_loop(
                 TrayAction::TriggerOcr => {
                     spawn_region_picker(ocr_tx.clone());
                 }
-                TrayAction::ToggleShape => {
-                    config.shape_mode = match config.shape_mode {
-                        ShapeMode::FloatingPill => ShapeMode::MacBookNotch,
-                        ShapeMode::MacBookNotch => ShapeMode::FloatingPill,
-                    };
+                TrayAction::Language(code) => next_language = Some(code),
+                TrayAction::Shape(value) => {
+                    config.shape_mode = value;
                     let _ = config.save();
-                    tray.sync_labels(&config);
+                    tray.sync_labels(&config, &displays);
                 }
-                TrayAction::ToggleMaterial => {
-                    config.material_mode = match config.material_mode {
-                        MaterialMode::LiquidGlass => MaterialMode::Obsidian,
-                        MaterialMode::Obsidian => MaterialMode::LiquidGlass,
-                    };
+                TrayAction::Material(value) => {
+                    config.material_mode = value;
                     let _ = config.save();
-                    tray.sync_labels(&config);
+                    tray.sync_labels(&config, &displays);
                 }
                 TrayAction::ToggleVinyl => {
                     config.vinyl_artwork = !config.vinyl_artwork;
                     let _ = config.save();
-                    tray.sync_labels(&config);
+                    tray.sync_labels(&config, &displays);
                 }
-                TrayAction::ToggleLiveCapture => {
-                    config.live_backdrop_capture = !config.live_backdrop_capture;
+                TrayAction::LiveCapture(value) => {
+                    config.live_backdrop_capture = value;
                     renderer.set_live_capture(config.live_backdrop_capture);
                     let _ = config.save();
-                    tray.sync_labels(&config);
+                    tray.sync_labels(&config, &displays);
                 }
                 TrayAction::ToggleAutoHide => {
                     config.auto_hide_when_idle = !config.auto_hide_when_idle;
                     let _ = config.save();
-                    tray.sync_labels(&config);
+                    tray.sync_labels(&config, &displays);
                 }
                 TrayAction::ToggleTabDodge => {
                     config.cursor_yield = !config.cursor_yield;
                     let _ = config.save();
-                    tray.sync_labels(&config);
+                    tray.sync_labels(&config, &displays);
                 }
                 TrayAction::ToggleFullscreenHide => {
                     config.hide_in_fullscreen = !config.hide_in_fullscreen;
                     let _ = config.save();
-                    tray.sync_labels(&config);
+                    tray.sync_labels(&config, &displays);
+                }
+                TrayAction::FollowMouse | TrayAction::PinMonitor(_) => {
+                    if let TrayAction::PinMonitor(i) = action {
+                        let Some(display) = displays.get(i) else { continue };
+                        config.preferred_monitor.clone_from(&display.name);
+                        config.follow_mouse_monitor = false;
+                    } else {
+                        config.follow_mouse_monitor = !config.follow_mouse_monitor;
+                    }
+                    follow = monitors::Follow::default();
+                    select_display = Some(monitors::initial(&displays, &config));
+                    let _ = config.save();
+                    tray.sync_labels(&config, &displays);
+                }
+                TrayAction::Caffeine(value) => change_caffeine = Some(value),
+                TrayAction::ToggleNotesHotkey | TrayAction::ToggleMicHotkey | TrayAction::TogglePinHotkey => {
+                    let (id, key, option) = if action == TrayAction::ToggleNotesHotkey {
+                        (HOTKEY_NOTES_ID, b'N', &mut config.notes_hotkey)
+                    } else if action == TrayAction::ToggleMicHotkey {
+                        (HOTKEY_MIC_ID, b'M', &mut config.mic_hotkey)
+                    } else {
+                        (HOTKEY_PIN_ID, b'T', &mut config.pin_hotkey)
+                    };
+                    if set_shortcut(hwnd, id, key, !*option) {
+                        *option = !*option;
+                        let _ = config.save();
+                    } else {
+                        toast = Some(ToastState {
+                            title: locale.t("key_unavailable").into(),
+                            body: format!("Ctrl+Shift+{}", key as char),
+                            until_sec: start_instant.elapsed().as_secs_f32() + 3.0,
+                        });
+                    }
+                    tray.sync_labels(&config, &displays);
+                }
+                TrayAction::ToggleNotifications => {
+                    if subscription.is_some() || config.live_notifications {
+                        subscription = None;
+                        start_listener = None;
+                        banner = Banner::default();
+                        config.live_notifications = false;
+                        let _ = config.save();
+                        tray.sync_labels(&config, &displays);
+                    } else {
+                        start_listener = Some(true);
+                    }
                 }
                 TrayAction::ToggleStartup => {
                     config.run_at_startup = !config.run_at_startup;
                     let _ = cmd_tx.send(IslandCommand::SetStartup(config.run_at_startup));
                     let _ = config.save();
-                    tray.sync_labels(&config);
+                    tray.sync_labels(&config, &displays);
                 }
                 TrayAction::DemoSplit => {
                     agents.demo_split_active = !agents.demo_split_active;
@@ -523,44 +706,135 @@ pub fn run_island_loop(
             }
         }
 
-        // 4. Handle DPI / Display reposition
-        if bridge.pending_reposition {
-            bridge.pending_reposition = false;
-            let (mr, sl, st, dpi) = compute_stage_placement(Some(hwnd));
-            mon_rect = mr;
-            bridge.stage_left = sl;
-            bridge.stage_top = st;
-            bridge.dpi_scale = dpi;
-            let pw = (STAGE_W * dpi).round() as i32;
-            let ph = (STAGE_H * dpi).round() as i32;
-            unsafe {
-                let _ = SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    sl,
-                    st,
-                    pw,
-                    ph,
-                    SWP_NOACTIVATE | SWP_NOZORDER,
-                );
+        let mut access_error = None;
+        if let Some(request) = start_listener.take() {
+            match Subscription::start(&config, request) {
+                Ok(handle) => subscription = Some(handle),
+                Err(_) => access_error = Some("notice_package"),
             }
-            let _ = renderer.update_stage_screen_rect(sl, st, dpi);
+        }
+        if let Some(sub) = &subscription {
+            for update in sub.events.try_iter() {
+                dirty = true;
+                match update {
+                    Update::Ready => {
+                        if !config.live_notifications {
+                            config.live_notifications = true;
+                            let _ = config.save();
+                            tray.sync_labels(&config, &displays);
+                        }
+                    }
+                    Update::Denied => access_error = Some("notice_permission"),
+                    Update::Unavailable => access_error = Some("notice_package"),
+                    Update::Show(notice) if !is_parked => banner.push(notice),
+                    Update::Show(_) => {}
+                    Update::Removed(id) => { banner.dismiss(id); }
+                }
+            }
+        }
+        if let Some(key) = access_error {
+            subscription = None;
+            banner = Banner::default();
+            config.live_notifications = false;
+            let _ = config.save();
+            tray.sync_labels(&config, &displays);
+            toast = Some(ToastState {
+                title: locale.t("notices").into(),
+                body: locale.t(key).into(),
+                until_sec: start_instant.elapsed().as_secs_f32() + 7.0,
+            });
         }
 
-        // 5. Handle Mouse Wheel Volume
+        // A display change invalidates the previous HMONITOR handles and menu indices.
+        let refresh = std::mem::take(&mut bridge.pending_reposition);
+        if refresh {
+            if let Ok(updated) = monitors::enumerate() {
+                tray.rebuild(&config, &locale, &updated)?;
+                displays = updated;
+                select_display = Some(monitors::initial(&displays, &config));
+                follow = monitors::Follow::default();
+            }
+        } else if select_display.is_none() && config.follow_mouse_monitor && displays.len() > 1 {
+            // Keep the current hit target stable while dragging inside the island.
+            let target = if bridge.mouse_down { None } else { monitors::cursor(&displays) };
+            select_display = follow.poll(current_display, target, Instant::now());
+        }
+        if let Some(index) = select_display {
+            let display = &displays[index];
+            let moved = mon_rect != display.rect;
+            current_display = index;
+            if moved || refresh {
+                mon_rect = display.rect;
+                let predicted = display.scale();
+                position_stage(hwnd, display, predicted)?;
+                // After crossing a DPI boundary the window has its final effective DPI.
+                let dpi = window_scale(hwnd, predicted);
+                if dpi != predicted {
+                    position_stage(hwnd, display, dpi)?;
+                }
+                let (sl, st) = display.origin(STAGE_W, dpi);
+                bridge.stage_left = sl;
+                bridge.stage_top = st;
+                bridge.dpi_scale = dpi;
+                renderer.update_stage_screen_rect(sl, st, dpi)?;
+                dirty = true;
+                if moved {
+                    bridge.hovered = false;
+                    sp_drop = Spring::new(0.0, 290.0, 18.5);
+                    last_fg_check = Instant::now() - Duration::from_secs(1);
+                    last_fs_check = last_fg_check;
+                }
+            }
+        }
+
+        // Scrolling a tool should never change the system volume.
         if bridge.pending_wheel_steps != 0 {
             let steps = std::mem::take(&mut bridge.pending_wheel_steps);
-            let next_vol = (audio.master_volume + steps as f32 * 0.05).clamp(0.0, 1.0);
-            audio.master_volume = next_vol;
-            let _ = cmd_tx.send(IslandCommand::SetMasterVolume(next_vol));
-            last_vol_hud_at = Some(Instant::now());
+            if mode == IslandMode::Expanded && tab == ExpandedTab::Tools {
+                match tools_sub {
+                    ToolsSubTab::Notes => notes.page.advance(-steps, notes.rows.len()),
+                    ToolsSubTab::Shelf => shelf_page.advance(-steps, shelf.items.len()),
+                    ToolsSubTab::Clips => clips_page.advance(-steps, clips.len()),
+                    ToolsSubTab::Palette => {
+                        palette.selected = palette.selected.saturating_add_signed(-steps as isize)
+                            .min(palette.results.len().saturating_sub(1));
+                    }
+                    ToolsSubTab::Focus => {}
+                }
+            } else {
+                let next_vol = (audio.master_volume + steps as f32 * 0.05).clamp(0.0, 1.0);
+                audio.master_volume = next_vol;
+                let _ = cmd_tx.send(IslandCommand::SetMasterVolume(next_vol));
+                last_vol_hud_at = Some(Instant::now());
+            }
         }
 
         // 6. Handle live slider drag-scrubbing and Clicks on HitZones
+        if let Some((x, y)) = bridge.press_origin.take() {
+            pressed_zone = hit_zones.iter().rev().find(|z| z.contains(x, y)).map(|z| z.id);
+            shelf_drag = pressed_zone.and_then(|pressed| {
+                if let HitZoneId::ShelfRow(id) = pressed { Some((id, x, y)) } else { None }
+            });
+        }
         if !bridge.mouse_down {
+            shelf_drag = None;
             active_drag_zone = None;
         }
-        if let Some((dx, _dy)) = bridge.pending_drag_pos.take() {
+        if let Some((dx, dy)) = bridge.pending_drag_pos.take() {
+            if let (Some((id, x, y)), Some(reg)) = (shelf_drag, &registration) {
+                if (dx - x).hypot(dy - y) >= 5.0 {
+                    shelf_drag = None;
+                    bridge.mouse_down = false;
+                    let paths = shelf.paths_for(id);
+                    if !paths.is_empty() {
+                        if let Err(err) = reg.export(&paths) {
+                            tracing::warn!("File drag failed: {err}");
+                        }
+                    }
+                    bridge.pending_clicks.clear();
+                    continue;
+                }
+            }
             if active_drag_zone.is_none() {
                 active_drag_zone = hit_zones
                     .iter()
@@ -605,6 +879,7 @@ pub fn run_island_loop(
 
         let clicks: Vec<(f32, f32)> = bridge.pending_clicks.drain(..).collect();
         for (cx, cy) in clicks {
+            let pressed = pressed_zone.take();
             let hit = hit_zones
                 .iter()
                 .rev()
@@ -612,6 +887,18 @@ pub fn run_island_loop(
                 .copied();
             if let Some(zone) = hit {
                 match zone.id {
+                    HitZoneId::DismissNotification(id) => { banner.dismiss(id); }
+                    HitZoneId::OpenNotification(id) => {
+                        if let Some(notice) = banner.dismiss(id) {
+                            if open_sender(&notice.app_id).is_err() {
+                                toast = Some(ToastState {
+                                    title: notice.app,
+                                    body: locale.t("notice_launch_failed").into(),
+                                    until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
+                                });
+                            }
+                        }
+                    }
                     HitZoneId::IslandBody => {
                         if mode != IslandMode::Expanded {
                             mode = IslandMode::Expanded;
@@ -628,7 +915,40 @@ pub fn run_island_loop(
                     HitZoneId::TabMixer => tab = ExpandedTab::AudioMixer,
                     HitZoneId::TabAgents => tab = ExpandedTab::Agents,
                     HitZoneId::TabSystem => tab = ExpandedTab::System,
-                    HitZoneId::ToolsSubShelf => tools_sub = ToolsSubTab::Shelf,
+                    HitZoneId::ToolsPage(delta) => match tools_sub {
+                        ToolsSubTab::Notes => notes.page.advance(delta, notes.rows.len()),
+                        ToolsSubTab::Shelf => shelf_page.advance(delta, shelf.items.len()),
+                        ToolsSubTab::Clips => clips_page.advance(delta, clips.len()),
+                        _ => {}
+                    },
+                    HitZoneId::ToolsSubNotes | HitZoneId::NoteInput => {
+                        mode = IslandMode::Expanded;
+                        tab = ExpandedTab::Tools;
+                        tools_sub = ToolsSubTab::Notes;
+                        unsafe { let _ = SetForegroundWindow(hwnd); }
+                    }
+                    HitZoneId::NoteType => notes.todo = !notes.todo,
+                    HitZoneId::NoteSave => notes.commit(),
+                    HitZoneId::NoteEdit(i) => {
+                        notes.edit(i);
+                        unsafe { let _ = SetForegroundWindow(hwnd); }
+                    }
+                    HitZoneId::NoteCheck(i) => notes.check(i),
+                    HitZoneId::NotePin(i) => notes.pin(i),
+                    HitZoneId::NoteCopy(i) => {
+                        if let Some(row) = notes.rows.get(i) {
+                            let _ = cmd_tx.send(IslandCommand::CopyText(row.text.clone()));
+                        }
+                    }
+                    HitZoneId::NoteDelete(i) => {
+                        if pressed == Some(zone.id) { notes.remove(i); }
+                    }
+                    HitZoneId::NoteUndo => notes.undo(),
+                    HitZoneId::ToolsSubShelf => {
+                        mode = IslandMode::Expanded;
+                        tab = ExpandedTab::Tools;
+                        tools_sub = ToolsSubTab::Shelf;
+                    }
                     HitZoneId::ToolsSubClips => tools_sub = ToolsSubTab::Clips,
                     HitZoneId::ToolsSubFocus => tools_sub = ToolsSubTab::Focus,
                     HitZoneId::ToolsSubPalette => {
@@ -651,13 +971,17 @@ pub fn run_island_loop(
                     HitZoneId::ShelfAddFile => {
                         spawn_file_picker(file_pick_tx.clone());
                     }
+                    HitZoneId::ShelfRow(id) => shelf.toggle(id),
+                    HitZoneId::ShelfRemember => {
+                        config.remember_shelf = !config.remember_shelf;
+                        let _ = config.save();
+                        shelf_changed = true;
+                    }
                     HitZoneId::ShelfCopyFile(id) => {
-                        if let Some(item) = shelf.iter().find(|s| s.id == id) {
-                            let _ = cmd_tx.send(IslandCommand::CopyFiles(vec![item.path.clone()]));
-                        }
+                        let _ = cmd_tx.send(IslandCommand::CopyFiles(shelf.paths_for(id)));
                     }
                     HitZoneId::ShelfOpen(id) => {
-                        if let Some(item) = shelf.iter().find(|s| s.id == id) {
+                        if let Some(item) = shelf.items.iter().find(|s| s.id == id) {
                             let p = HSTRING::from(item.path.clone());
                             unsafe {
                                 ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
@@ -665,18 +989,22 @@ pub fn run_island_loop(
                         }
                     }
                     HitZoneId::ShelfRemove(id) => {
-                        shelf.retain(|s| s.id != id);
+                        shelf.items.retain(|s| s.id != id);
+                        shelf.selected.retain(|v| *v != id);
+                        shelf_changed = true;
+                        shelf_page.advance(0, shelf.items.len());
                     }
                     HitZoneId::ShelfClear => {
-                        shelf.clear();
+                        shelf.items.clear();
+                        shelf.selected.clear();
+                        shelf_changed = true;
+                        shelf_page = ToolPage::default();
                     }
                     HitZoneId::ClipCopy(id) => {
                         if let Some(c) = clips.iter().find(|c| c.id == id) {
-                            let _ = cmd_tx.send(IslandCommand::CopyText(c.full_text.clone()));
-                            toast = Some(ToastState {
-                                title: "Copied".into(),
-                                body: c.preview.clone(),
-                                until_sec: start_instant.elapsed().as_secs_f32() + 2.2,
+                            let _ = cmd_tx.send(match &c.image {
+                                Some(image) => IslandCommand::CopyImage(image.clone()),
+                                None => IslandCommand::CopyText(c.full_text.clone()),
                             });
                         }
                     }
@@ -686,15 +1014,13 @@ pub fn run_island_loop(
                                 entry.action,
                                 &cmd_tx,
                                 &mut config,
-                                &tray,
+                                &tray, &displays,
                                 &mut mode,
                                 &mut tab,
                                 &mut tools_sub,
                                 &mut pomodoro,
                                 &media,
                                 &ocr_tx,
-                                &mut toast,
-                                start_instant.elapsed().as_secs_f32(),
                             );
                         }
                     }
@@ -717,6 +1043,35 @@ pub fn run_island_loop(
                         let frac = ((cx - zone.left) / (zone.right - zone.left).max(1.0)).clamp(0.0, 1.0);
                         let target_ms = (media.duration_ms as f32 * frac) as i64;
                         let _ = cmd_tx.send(IslandCommand::MediaSeekMs(target_ms));
+                    }
+                    HitZoneId::NextOutputs => outputs.next_page(),
+                    HitZoneId::ChooseOutput(index) => {
+                        if !outputs.switching {
+                            if let Some(device) = outputs.devices.get(index) {
+                                outputs.feedback = None;
+                                outputs.switching = cmd_tx.send(IslandCommand::SetAudioOutput(device.id.clone())).is_ok();
+                            }
+                        }
+                    }
+                    HitZoneId::MicMute(state) => {
+                        if pressed != Some(zone.id) { continue; }
+                        if let Some(muted) = state {
+                            let _ = cmd_tx.send(IslandCommand::SetMicMuted(!muted));
+                        } else {
+                            toast = Some(ToastState {
+                                title: locale.t("mic_error").into(),
+                                body: locale.t("default_mic").into(),
+                                until_sec: start_instant.elapsed().as_secs_f32() + 2.0,
+                            });
+                        }
+                    }
+                    HitZoneId::Caffeine => {
+                        if pressed != Some(zone.id) { continue; }
+                        change_caffeine = Some(caffeine.minutes().is_none().then_some(0));
+                    }
+                    HitZoneId::CaffeineDuration(min) => {
+                        if pressed != Some(zone.id) { continue; }
+                        change_caffeine = Some(Some(min));
                     }
                     HitZoneId::MasterMute => {
                         let _ = cmd_tx.send(IslandCommand::ToggleMasterMute);
@@ -755,7 +1110,7 @@ pub fn run_island_loop(
                             ShapeMode::MacBookNotch => ShapeMode::FloatingPill,
                         };
                         let _ = config.save();
-                        tray.sync_labels(&config);
+                        tray.sync_labels(&config, &displays);
                     }
                     HitZoneId::ToggleMaterial => {
                         config.material_mode = match config.material_mode {
@@ -763,51 +1118,139 @@ pub fn run_island_loop(
                             MaterialMode::Obsidian => MaterialMode::LiquidGlass,
                         };
                         let _ = config.save();
-                        tray.sync_labels(&config);
+                        tray.sync_labels(&config, &displays);
                     }
                     HitZoneId::ToggleLiveCapture => {
                         config.live_backdrop_capture = !config.live_backdrop_capture;
                         renderer.set_live_capture(config.live_backdrop_capture);
                         let _ = config.save();
-                        tray.sync_labels(&config);
+                        tray.sync_labels(&config, &displays);
                     }
                     HitZoneId::ToggleAutoHide => {
                         config.auto_hide_when_idle = !config.auto_hide_when_idle;
                         let _ = config.save();
-                        tray.sync_labels(&config);
+                        tray.sync_labels(&config, &displays);
                     }
                     HitZoneId::ToggleVinyl => {
                         config.vinyl_artwork = !config.vinyl_artwork;
                         let _ = config.save();
-                        tray.sync_labels(&config);
+                        tray.sync_labels(&config, &displays);
+                    }
+                    HitZoneId::CycleLanguage => {
+                        next_language = Some(match config.language.as_str() {
+                            "auto" => "vi",
+                            "vi" => "en",
+                            _ => "auto",
+                        });
                     }
                     HitZoneId::ToggleStartup => {
                         config.run_at_startup = !config.run_at_startup;
                         let _ = cmd_tx.send(IslandCommand::SetStartup(config.run_at_startup));
                         let _ = config.save();
-                        tray.sync_labels(&config);
+                        tray.sync_labels(&config, &displays);
                     }
                 }
             }
         }
 
-        // 6b. Handle Palette keyboard events
+        // Resolve clicks against the list that was actually presented before hot-plug updates.
+        if let Some(devices) = refreshed_outputs {
+            outputs.update(devices);
+        }
+        if shelf_changed {
+            shelf_changed = false;
+            if persisted || config.remember_shelf {
+                match shelf.persist(config.remember_shelf) {
+                    Ok(()) => persisted = config.remember_shelf,
+                    Err(err) => {
+                        tracing::warn!("Saving file shelf failed: {err}");
+                        config.remember_shelf = persisted;
+                        let _ = config.save();
+                    }
+                }
+            }
+        }
+        if let Some(minutes) = change_caffeine {
+            dirty = true;
+            let key = if !caffeine.set(minutes) {
+                "awake_error"
+            } else {
+                match minutes {
+                    None => "off",
+                    Some(30) => "awake_30",
+                    Some(60) => "awake_60",
+                    Some(120) => "awake_120",
+                    _ => "awake_until",
+                }
+            };
+            tray.set_caffeine(caffeine.minutes());
+            toast = Some(ToastState {
+                title: locale.t("awake").into(),
+                body: locale.t(key).into(),
+                until_sec: start_instant.elapsed().as_secs_f32() + 2.0,
+            });
+        }
+        if let Some(code) = next_language {
+            config.language = code.to_owned();
+            locale = island_core::i18n::Locale::load(code, ui_language);
+            palette_index = PaletteIndex::build(&locale);
+            palette.results = palette_index.search(&palette.query, &locale);
+            palette.selected = 0;
+            renderer.clear_text_cache();
+            if let Err(err) = tray.rebuild(&config, &locale, &displays) {
+                tracing::warn!("Tray language update failed: {err}");
+            }
+            let _ = config.save();
+        }
+
+        // 6b. Only the active text tool receives keyboard events.
         bridge.keyboard_capture_active =
-            mode == IslandMode::Expanded && tab == ExpandedTab::Tools && tools_sub == ToolsSubTab::Palette;
+            mode == IslandMode::Expanded && tab == ExpandedTab::Tools && matches!(tools_sub, ToolsSubTab::Palette | ToolsSubTab::Notes);
         let keys: Vec<KeyAction> = bridge.pending_keys.drain(..).collect();
         for ka in keys {
             if !bridge.keyboard_capture_active {
                 continue;
             }
+            if tools_sub == ToolsSubTab::Notes {
+                match ka {
+                    KeyAction::Char(ch) => notes.insert(ch),
+                    KeyAction::Backspace => notes.backspace(),
+                    KeyAction::Delete => notes.delete_char(),
+                    KeyAction::Left => notes.left(),
+                    KeyAction::Right => notes.right(),
+                    KeyAction::Up => notes.page.advance(-1, notes.rows.len()),
+                    KeyAction::Down => notes.page.advance(1, notes.rows.len()),
+                    KeyAction::Paste => {
+                        if let Some(text) = island_providers::clipboard::paste_text() {
+                            for ch in text.split_whitespace().collect::<Vec<_>>().join(" ").chars() {
+                                notes.insert(ch);
+                                if notes.at_limit() { break; }
+                            }
+                        }
+                    }
+                    KeyAction::Enter => notes.commit(),
+                    KeyAction::Escape if notes.editing.is_some() || !notes.draft.is_empty() => notes.cancel(),
+                    KeyAction::Escape => mode = if media.active { IslandMode::Compact } else { IslandMode::Idle },
+                }
+                continue;
+            }
             match ka {
+                KeyAction::Left | KeyAction::Right | KeyAction::Delete => {}
+                KeyAction::Paste => {
+                    if let Some(text) = island_providers::clipboard::paste_text() {
+                        palette.query.extend(text.chars().filter(|c| !c.is_control()).take(512));
+                        palette.results = palette_index.search(&palette.query, &locale);
+                        palette.selected = 0;
+                    }
+                }
                 KeyAction::Char(ch) => {
                     palette.query.push(ch);
-                    palette.results = palette_index.search(&palette.query);
+                    palette.results = palette_index.search(&palette.query, &locale);
                     palette.selected = 0;
                 }
                 KeyAction::Backspace => {
                     palette.query.pop();
-                    palette.results = palette_index.search(&palette.query);
+                    palette.results = palette_index.search(&palette.query, &locale);
                     palette.selected = 0;
                 }
                 KeyAction::Up => {
@@ -823,15 +1266,13 @@ pub fn run_island_loop(
                             entry.action,
                             &cmd_tx,
                             &mut config,
-                            &tray,
+                            &tray, &displays,
                             &mut mode,
                             &mut tab,
                             &mut tools_sub,
                             &mut pomodoro,
                             &media,
                             &ocr_tx,
-                            &mut toast,
-                            start_instant.elapsed().as_secs_f32(),
                         );
                     }
                 }
@@ -869,19 +1310,26 @@ pub fn run_island_loop(
             };
         }
 
+        if mode != IslandMode::Expanded || tab != ExpandedTab::Tools || tools_sub != ToolsSubTab::Notes {
+            if !notes.draft.is_empty() || notes.editing.is_some() { notes.commit(); }
+        }
+        notes.flush();
+
         // 8. Fullscreen detector & Topmost upkeep
         if last_fs_check.elapsed() >= Duration::from_millis(400) {
             last_fs_check = Instant::now();
             let should_park = config.hide_in_fullscreen && is_foreground_fullscreen(hwnd);
             if should_park && !is_parked {
                 is_parked = true;
-                renderer.set_parked(true);
+                banner = Banner::default();
+                update_activity(ProviderActivity::Parked);
+                renderer.update_capture(false, false);
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
             } else if !should_park && is_parked {
                 is_parked = false;
-                renderer.set_parked(false);
+                dirty = true;
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -923,6 +1371,12 @@ pub fn run_island_loop(
         let lbutton_down_now = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
         let alt_down_now = (unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
         let now_sec = start_instant.elapsed().as_secs_f32();
+        // Only OLE can confirm CF_HDROP. Briefly expose the narrow top strip
+        // during an external drag, then pass rejected formats through until release.
+        bridge.probe_drop = registration.as_ref().is_some_and(|r| r.can_probe(lbutton_down_now))
+            && !bridge.mouse_down && has_cur
+            && ((lx_cur - STAGE_W * 0.5).abs() < 116.0 && (0.0..=42.0).contains(&ly_cur)
+                || inside_island_now);
         let tab_dodge_active = has_cur
             && tab_guard.step(
                 now_sec,
@@ -932,7 +1386,7 @@ pub fn run_island_loop(
                 bridge.layout.width * 0.5,
                 inside_island_now,
                 mode == IslandMode::Expanded,
-                config.cursor_yield,
+                TabGuard::enabled_for_drag(config.cursor_yield, preview.count),
                 window_under_top,
                 lbutton_down_now,
                 alt_down_now,
@@ -950,12 +1404,18 @@ pub fn run_island_loop(
 
         let vol_hud_on = last_vol_hud_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
         let now_toast_active = toast.as_ref().is_some_and(|t| now_sec < t.until_sec);
-        let base_should_show = !config.auto_hide_when_idle
+        let show_notice = mode != IslandMode::Expanded && !drop_ready && suction.is_none();
+        banner.tick(last_frame.elapsed().as_secs_f32().min(0.1),
+            !show_notice || bridge.hovered || tab_dodge_active || sp_drop.value < 0.9);
+        let notice = banner.active.as_ref().filter(|_| show_notice);
+        let base_should_show = notice.is_some() || drop_ready || suction.is_some() || !config.auto_hide_when_idle
             || mode == IslandMode::Expanded
             || media.active
             || pomodoro.running
             || now_toast_active
             || agents.has_live_activity()
+            || notes.pinned().is_some()
+            || caffeine.minutes().is_some()
             || privacy.mic_active
             || privacy.cam_active
             || vol_hud_on
@@ -967,12 +1427,18 @@ pub fn run_island_loop(
 
         // 10. Update Spring Targets
         let is_notch = config.shape_mode == ShapeMode::MacBookNotch;
-        let has_split = !is_notch && mode != IslandMode::Expanded && agents.has_live_activity();
+        let has_split = notice.is_none() && !drop_ready && !is_notch && mode != IslandMode::Expanded && agents.has_live_activity();
 
         let (t_w, t_h, t_r, t_top) = match mode {
             IslandMode::Expanded => (
                 if is_notch { 404.0 } else { 392.0 },
-                if is_notch { 178.0 } else { 174.0 },
+                (if is_notch { 178.0 } else { 174.0 })
+                    + match tab {
+                        ExpandedTab::AudioMixer => 50.0,
+                        ExpandedTab::System => 34.0,
+                        ExpandedTab::Tools if tools_sub == ToolsSubTab::Notes => 42.0,
+                        _ => 0.0,
+                    },
                 if is_notch { 18.0 } else { 28.0 },
                 if is_notch { 0.0 } else { 6.0 },
             ),
@@ -1017,6 +1483,19 @@ pub fn run_island_loop(
             ),
         };
 
+        let (t_w, t_h, t_r) = if drop_ready {
+            (244.0, 46.0, if is_notch { 13.0 } else { 23.0 })
+        } else if notice.is_some() {
+            (356.0, 75.0, if is_notch { 15.0 } else { 23.0 })
+        } else if mode != IslandMode::Expanded {
+            let shelf_width = if shelf.items.is_empty() { 0.0 } else { 38.0 };
+            let mic_width = if privacy.mic_active || mic_muted == Some(true) { 46.0 } else { 0.0 };
+            let cup_width = if caffeine.minutes().is_some() { 28.0 } else { 0.0 };
+            let pin_width = if notes.pinned().is_some() { 132.0 } else { 0.0 };
+            (t_w + shelf_width + mic_width + cup_width + pin_width, t_h, t_r)
+        } else {
+            (t_w, t_h, t_r)
+        };
         if (sp_width.target - t_w).abs() > 0.5 {
             if t_w > sp_width.value {
                 sp_width.set_preset(340.0, 27.0);
@@ -1062,14 +1541,17 @@ pub fn run_island_loop(
 
         if pomodoro.tick(dt) {
             toast = Some(ToastState {
-                title: "Focus Done!".into(),
-                body: format!("Completed {}m session", config.pomodoro_minutes),
+                title: locale.t("focus_done").into(),
+                body: locale.format("completed", &[("mins", &config.pomodoro_minutes.to_string())]),
                 until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
             });
         }
 
         // Subtle Magnetic Reach toward cursor when nearby outside Floating Pill
-        let (reach_tx, reach_ty) = if config.magnetic_reach
+        let (reach_tx, reach_ty) = if drop_ready {
+            (((drop_cursor[0] - STAGE_W * 0.5) * 0.06).clamp(-7.0, 7.0),
+             if is_notch { 0.0 } else { (drop_cursor[1] * 0.07).clamp(0.0, 3.0) })
+        } else if config.magnetic_reach
             && !is_notch
             && mode != IslandMode::Expanded
             && !tab_dodge_active
@@ -1098,6 +1580,10 @@ pub fn run_island_loop(
         sp_reach_y.set_target(reach_ty);
 
         let mut animating = false;
+        if let Some(anim) = &mut suction {
+            if !anim.step(dt) { suction = None; }
+            animating = true;
+        }
         animating |= sp_width.step(dt);
         animating |= sp_height.step(dt);
         animating |= sp_top_y.step(dt);
@@ -1123,11 +1609,13 @@ pub fn run_island_loop(
 
         // Stretch vertically while falling fast (vel > 0), squash wide on rebound (vel < 0 near bottom)
         let stretch = (drop_vel * 0.045).clamp(-0.12, 0.14) * (1.0 - sp_expand.value);
-        let eff_width = (sp_width.value * (1.0 - stretch * 0.65)).max(40.0);
-        let eff_height = (sp_height.value * (1.0 + stretch)).max(24.0);
+        let squash = suction.map_or(0.0, |anim| anim.squash());
+        let eff_width = (sp_width.value / (1.0 - squash) * (1.0 - stretch * 0.65)).max(40.0);
+        let eff_height = (sp_height.value * (1.0 - squash) * (1.0 + stretch)).max(24.0);
         let drop_opacity = ((drop_t - 0.03) / 0.25).clamp(0.0, 1.0);
 
-        let want_clickthrough = tab_dodge_active || !(drop_opacity > 0.15 && inside_island_now);
+        let want_clickthrough = !bridge.probe_drop && !drop_ready
+            && (tab_dodge_active || !(drop_opacity > 0.15 && inside_island_now));
         if want_clickthrough != is_clickthrough {
             is_clickthrough = want_clickthrough;
             set_clickthrough(hwnd, is_clickthrough);
@@ -1178,6 +1666,12 @@ pub fn run_island_loop(
             mode,
             tab,
             tools_sub,
+            notes: &notes,
+            tool_page: match tools_sub {
+                ToolsSubTab::Clips => clips_page,
+                ToolsSubTab::Notes => notes.page,
+                _ => shelf_page,
+            },
             expand_t: sp_expand.value,
             compact_t: sp_compact.value,
             drop_opacity,
@@ -1187,50 +1681,97 @@ pub fn run_island_loop(
             cursor_xy: bridge.cursor_xy,
             layout: &bridge.layout,
             config: &config,
+            locale: &locale,
             media: &media,
             audio: &audio,
+            outputs: &outputs,
             privacy: &privacy,
+            mic_muted,
+            caffeine: caffeine.minutes(),
             battery: &battery,
             brightness: &brightness,
             agents: &agents,
-            shelf: &shelf,
+            shelf: &shelf.items,
+            selected_files: &shelf.selected,
+            drop_count: preview.count,
+            suction,
             clips: &clips,
             pomodoro: &pomodoro,
             palette: &palette,
             toast: toast.as_ref(),
+            notice,
+            notice_elapsed: banner.elapsed,
+            copy_feedback: copy_feedback.and_then(|(ok, until)| (time_sec < until).then_some(ok)),
             active_drag_id: active_drag_zone.map(|z| z.id),
             drag_vel_x: bridge.drag_vel_x,
             live_capture_active: false,
             volume_hud_alpha: sp_vol_hud.value,
         };
 
-        if let Ok(zones) = renderer.render_frame(
-            &snap,
-            sp_mat.value.clamp(0.0, 1.0),
-            bridge.cursor_xy,
-            sp_cur_light.value.clamp(0.0, 1.0),
-            accent_rgb,
-            accent_strength,
-        ) {
-            bridge.over_interactive_widget = zones.iter().rev().any(|z| {
-                z.id != HitZoneId::IslandBody && z.contains(bridge.cursor_xy[0], bridge.cursor_xy[1])
-            });
-            hit_zones = zones;
-        }
-        let active_motion = animating
-            || frames_since_idle < 4
+        let visible = drop_opacity > 0.01;
+        let interactive = drop_ready || animating || bridge.hovered || active_drag_zone.is_some()
+            || mode == IslandMode::Expanded || cursor_in_top_zone;
+        update_activity(if !visible {
+            ProviderActivity::Idle
+        } else if mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer {
+            ProviderActivity::Mixer
+        } else if media.playing && (mode == IslandMode::Compact
+            || (mode == IslandMode::Expanded && tab == ExpandedTab::Media)) {
+            ProviderActivity::Spectrum
+        } else if interactive {
+            ProviderActivity::Active
+        } else {
+            ProviderActivity::Idle
+        });
+        dirty |= renderer.update_capture(
+            visible && config.material_mode != MaterialMode::Obsidian,
+            interactive,
+        );
+        let active_motion = notice.is_some() || drop_ready || animating
             || media.playing
             || pomodoro.running
             || now_toast_active
-            || bridge.keyboard_capture_active
-            || (mode == IslandMode::Compact && media.active && !media.title.is_empty())
+            || (mode != IslandMode::Expanded && notes.pinned().is_some_and(|n| n.text.chars().count() > 13))
+            || (bridge.keyboard_capture_active && tools_sub == ToolsSubTab::Palette)
+            || (media.active && !media.title.is_empty()
+                && (mode == IslandMode::Compact
+                    || (mode == IslandMode::Expanded && tab == ExpandedTab::Media)))
             || bridge.hovered
             || sp_cur_light.value > 0.02
             || has_split
             || vol_hud_on;
-        frames_since_idle = if animating { 0 } else { frames_since_idle.saturating_add(1) };
+        if frames.needs_render(visible, dirty, active_motion) {
+            if renderer.render_frame(
+                &snap,
+                sp_mat.value.clamp(0.0, 1.0),
+                bridge.cursor_xy,
+                sp_cur_light.value.clamp(0.0, 1.0),
+                accent_rgb,
+                accent_strength,
+                &mut hit_zones,
+            ).is_ok() {
+                frames.presented(visible, active_motion);
+                presentations = presentations.saturating_add(1);
+                bridge.over_interactive_widget = hit_zones.iter().rev().any(|z| {
+                    z.id != HitZoneId::IslandBody && z.contains(bridge.cursor_xy[0], bridge.cursor_xy[1])
+                });
+            } else {
+                frames = FrameState::default();
+            }
+        }
 
-        if active_motion {
+        if trace_frames && frame_sample.elapsed() >= Duration::from_secs(2) {
+            tracing::info!(
+                ?mode, ?tab, visible, animating, dirty, has_split, active_motion,
+                hover = bridge.hovered, media = media.active, playing = media.playing,
+                toast = now_toast_active, timer = pomodoro.running,
+                fps = presentations as f32 / frame_sample.elapsed().as_secs_f32(),
+                "frame sample"
+            );
+            frame_sample = Instant::now();
+            presentations = 0;
+        }
+        if active_motion && (visible || should_show) {
             unsafe {
                 let _ = DwmFlush();
             }
@@ -1241,9 +1782,14 @@ pub fn run_island_loop(
         }
     }
 
+    notes.commit();
+    notes.flush();
     unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_NOTES_ID);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PALETTE_ID);
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_OCR_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PIN_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MIC_ID);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
     Ok(())
@@ -1255,23 +1801,17 @@ fn execute_palette_action(
     cmd_tx: &Sender<IslandCommand>,
     config: &mut Config,
     tray: &TrayController,
+    displays: &[monitors::Display],
     mode: &mut IslandMode,
     tab: &mut ExpandedTab,
     tools_sub: &mut ToolsSubTab,
     pomodoro: &mut PomodoroState,
     media: &MediaState,
     ocr_tx: &Sender<(i32, i32, i32, i32)>,
-    toast: &mut Option<ToastState>,
-    now_sec: f32,
 ) {
     match action {
         PaletteAction::CopyText(text) => {
-            let _ = cmd_tx.send(IslandCommand::CopyText(text.clone()));
-            *toast = Some(ToastState {
-                title: "Copied Result".into(),
-                body: text,
-                until_sec: now_sec + 2.5,
-            });
+            let _ = cmd_tx.send(IslandCommand::CopyText(text));
             *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
         }
         PaletteAction::LaunchPath(path) | PaletteAction::OpenUrl(path) => {
@@ -1295,7 +1835,7 @@ fn execute_palette_action(
                     ShapeMode::MacBookNotch => ShapeMode::FloatingPill,
                 };
                 let _ = config.save();
-                tray.sync_labels(config);
+                tray.sync_labels(config, displays);
             }
             BuiltinCmd::ToggleMaterial => {
                 config.material_mode = match config.material_mode {
@@ -1303,16 +1843,25 @@ fn execute_palette_action(
                     MaterialMode::Obsidian => MaterialMode::LiquidGlass,
                 };
                 let _ = config.save();
-                tray.sync_labels(config);
+                tray.sync_labels(config, displays);
             }
             BuiltinCmd::ToggleVinyl => {
                 config.vinyl_artwork = !config.vinyl_artwork;
                 let _ = config.save();
-                tray.sync_labels(config);
+                tray.sync_labels(config, displays);
             }
             BuiltinCmd::TriggerOcr => {
                 *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
                 spawn_region_picker(ocr_tx.clone());
+            }
+            BuiltinCmd::OpenQuickActions => {
+                *mode = IslandMode::Expanded;
+                *tab = ExpandedTab::System;
+            }
+            BuiltinCmd::OpenNotes => {
+                *mode = IslandMode::Expanded;
+                *tab = ExpandedTab::Tools;
+                *tools_sub = ToolsSubTab::Notes;
             }
             BuiltinCmd::OpenShelf => {
                 *mode = IslandMode::Expanded;
@@ -1356,11 +1905,22 @@ fn execute_palette_action(
     }
 }
 
+fn open_sender(app_id: &str) -> windows_core::Result<()> {
+    use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Shell::{AO_NONE, ApplicationActivationManager, IApplicationActivationManager};
+    unsafe {
+        let manager: IApplicationActivationManager =
+            CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)?;
+        manager.ActivateApplication(&HSTRING::from(app_id), None, AO_NONE)?;
+    }
+    Ok(())
+}
+
 fn spawn_file_picker(tx: Sender<Vec<String>>) {
     std::thread::Builder::new()
         .name("pillfer-file-picker".into())
         .spawn(move || {
-            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { $_ } }";
+            let script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { $_ } }";
             if let Ok(out) = Command::new("powershell")
                 .args(["-NoProfile", "-STA", "-Command", script])
                 .creation_flags(0x0800_0000)
@@ -1404,24 +1964,32 @@ fn set_clickthrough(hwnd: HWND, clickthrough: bool) {
     }
 }
 
-fn compute_stage_placement(hwnd: Option<HWND>) -> (RECT, i32, i32, f32) {
-    let mon = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
+fn set_shortcut(hwnd: HWND, id: i32, key: u8, enable: bool) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::MOD_NOREPEAT;
     unsafe {
-        let _ = GetMonitorInfoW(mon, &mut mi);
+        if enable {
+            RegisterHotKey(Some(hwnd), id, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, key as u32).is_ok()
+        } else {
+            UnregisterHotKey(Some(hwnd), id).is_ok()
+        }
     }
-    let dpi_scale = hwnd
-        .map(|h| unsafe { GetDpiForWindow(h) } as f32 / 96.0)
-        .filter(|&s| s >= 0.75)
-        .unwrap_or(1.0);
-    let phys_w = (STAGE_W * dpi_scale).round() as i32;
-    let mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
-    let left = mi.rcMonitor.left + (mon_w - phys_w) / 2;
-    let top = mi.rcMonitor.top;
-    (mi.rcMonitor, left, top, dpi_scale)
+}
+
+fn window_scale(hwnd: HWND, fallback: f32) -> f32 {
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if dpi >= 72 { dpi as f32 / 96.0 } else { fallback }
+}
+
+fn position_stage(hwnd: HWND, display: &monitors::Display, dpi: f32) -> Result<()> {
+    let (left, top) = display.origin(STAGE_W, dpi);
+    unsafe {
+        SetWindowPos(
+            hwnd, Some(HWND_TOPMOST), left, top,
+            (STAGE_W * dpi).round() as i32, (STAGE_H * dpi).round() as i32,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        )?;
+    }
+    Ok(())
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1450,18 +2018,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
-            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
-            for i in 0..count {
-                let len = unsafe { DragQueryFileW(hdrop, i, None) };
-                if len > 0 {
-                    let mut buf = vec![0u16; (len + 1) as usize];
-                    let got = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
-                    if got > 0 {
-                        let p = String::from_utf16_lossy(&buf[..got as usize]);
-                        st.pending_drops.push(p);
-                    }
-                }
-            }
+            st.pending_drops.extend(drop_target::read_paths(hdrop));
             unsafe {
                 DragFinish(hdrop);
             }
@@ -1469,9 +2026,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CHAR => {
             if st.keyboard_capture_active {
-                if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                    if !ch.is_control() {
-                        st.pending_keys.push(KeyAction::Char(ch));
+                let unit = wparam.0 as u16;
+                if (0xd800..=0xdbff).contains(&unit) {
+                    st.high_surrogate = Some(unit);
+                } else {
+                    for ch in char::decode_utf16(st.high_surrogate.take().into_iter().chain([unit])).flatten() {
+                        if !ch.is_control() { st.pending_keys.push(KeyAction::Char(ch)); }
                     }
                 }
                 LRESULT(0)
@@ -1482,7 +2042,16 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             if st.keyboard_capture_active {
                 let vk = wparam.0 as u16;
-                if vk == VK_BACK.0 {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LEFT, VK_RIGHT, VK_DELETE};
+                if vk == b'V' as u16 && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0 {
+                    st.pending_keys.push(KeyAction::Paste);
+                } else if vk == VK_LEFT.0 {
+                    st.pending_keys.push(KeyAction::Left);
+                } else if vk == VK_RIGHT.0 {
+                    st.pending_keys.push(KeyAction::Right);
+                } else if vk == VK_DELETE.0 {
+                    st.pending_keys.push(KeyAction::Delete);
+                } else if vk == VK_BACK.0 {
                     st.pending_keys.push(KeyAction::Backspace);
                 } else if vk == VK_UP.0 {
                     st.pending_keys.push(KeyAction::Up);
@@ -1505,7 +2074,8 @@ unsafe extern "system" fn wnd_proc(
             let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
             let lx = (sx - wr.left) as f32 / st.dpi_scale;
             let ly = (sy - wr.top) as f32 / st.dpi_scale;
-            if sdf_island(lx, ly, &st.layout) <= 2.5 {
+            if (st.probe_drop && (lx - STAGE_W * 0.5).abs() < 116.0 && (0.0..=42.0).contains(&ly))
+                || sdf_island(lx, ly, &st.layout) <= 2.5 {
                 LRESULT(HTCLIENT as isize)
             } else {
                 LRESULT(HTTRANSPARENT as isize)
@@ -1566,6 +2136,7 @@ unsafe extern "system" fn wnd_proc(
             let lx = ((lparam.0 as i32 & 0xFFFF) as i16 as f32) / st.dpi_scale;
             let ly = (((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as f32) / st.dpi_scale;
             st.mouse_down = true;
+            st.press_origin = Some((lx, ly));
             st.pending_drag_pos = Some((lx, ly));
             LRESULT(0)
         }
@@ -1578,7 +2149,9 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16;
-            st.pending_wheel_steps += (delta / 120) as i32;
+            st.wheel_remainder += i32::from(delta);
+            st.pending_wheel_steps += st.wheel_remainder / 120;
+            st.wheel_remainder %= 120;
             LRESULT(0)
         }
         WM_DPICHANGED | WM_DISPLAYCHANGE => {
@@ -1592,5 +2165,52 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+#[derive(Default)]
+struct FrameState {
+    visible: Option<bool>,
+    moving: bool,
+}
+
+impl FrameState {
+    fn needs_render(&self, visible: bool, dirty: bool, moving: bool) -> bool {
+        // Clear once on hide and present the final settled position after motion.
+        self.visible != Some(visible) || (visible && (dirty || moving || self.moving))
+    }
+
+    fn presented(&mut self, visible: bool, moving: bool) {
+        self.visible = Some(visible);
+        self.moving = moving;
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::FrameState;
+
+    #[test]
+    fn hide_clears_once_and_wake_redraws() {
+        let mut frames = FrameState::default();
+        assert!(frames.needs_render(true, false, false));
+        frames.presented(true, false);
+        assert!(frames.needs_render(false, false, false));
+        frames.presented(false, true);
+        assert!(!frames.needs_render(false, true, true));
+        assert!(frames.needs_render(true, false, false));
+    }
+
+    #[test]
+    fn idle_waits_for_changes_and_motion_has_a_final_frame() {
+        let mut frames = FrameState::default();
+        frames.presented(true, false);
+        assert!(!frames.needs_render(true, false, false));
+        assert!(frames.needs_render(true, true, false));
+        assert!(frames.needs_render(true, false, true));
+        frames.presented(true, true);
+        assert!(frames.needs_render(true, false, false));
+        frames.presented(true, false);
+        assert!(!frames.needs_render(true, false, false));
     }
 }

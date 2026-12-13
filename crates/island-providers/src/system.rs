@@ -1,5 +1,6 @@
 use anyhow::Result;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use island_core::ProviderActivity;
 use island_core::{BatteryState, BtDeviceBattery, IslandEvent, PrivacyState};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -7,12 +8,79 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     DIGCF_ALLCLASSES, DIGCF_PRESENT, SP_DEVINFO_DATA, SetupDiDestroyDeviceInfoList,
     SetupDiEnumDeviceInfo, SetupDiGetClassDevsW, SetupDiGetDevicePropertyW,
 };
-use windows::Win32::Devices::Properties::{DEVPROP_TYPE_BYTE, DEVPROP_TYPE_STRING, DEVPROPTYPE};
+use windows::Win32::Devices::Properties::{DEVPROP_TYPE_BYTE, DEVPROP_TYPE_GUID, DEVPROP_TYPE_STRING, DEVPROPTYPE};
 use windows::Win32::Foundation::DEVPROPKEY;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_core::GUID;
 use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_SET_VALUE};
+
+// Windows execution state belongs to the calling thread. Keep this guard
+// on the overlay thread for both activation and cleanup.
+#[derive(Default)]
+pub struct Caffeine {
+    minutes: Option<u16>,
+    deadline: Option<std::time::Instant>,
+    thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Caffeine {
+    pub fn minutes(&self) -> Option<u16> { self.minutes }
+
+    pub fn expired(&self, now: std::time::Instant) -> bool {
+        self.deadline.is_some_and(|end| now >= end)
+    }
+
+    // None = off, Some(0) = until manually disabled or the process exits.
+    pub fn set(&mut self, minutes: Option<u16>) -> bool {
+        use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+        let flags = if minutes.is_some() {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+        } else { ES_CONTINUOUS };
+        let ok = unsafe { SetThreadExecutionState(flags) }.0 != 0;
+        if ok {
+            self.minutes = minutes;
+            self.deadline = minutes.filter(|m| *m > 0)
+                .map(|m| std::time::Instant::now() + Duration::from_secs(u64::from(m) * 60));
+        } else if self.expired(std::time::Instant::now()) {
+            self.deadline = Some(std::time::Instant::now() + Duration::from_secs(30));
+        }
+        ok
+    }
+}
+
+impl Drop for Caffeine {
+    fn drop(&mut self) {
+        if self.minutes.is_some() { self.set(None); }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn caffeine_windows_timer_and_reset() {
+    // Separate thread so even a failed assertion releases the power request.
+    std::thread::spawn(|| {
+        let mut guard = Caffeine::default();
+        for minutes in [30, 60, 120] {
+            assert!(guard.set(Some(minutes)));
+            let end = guard.deadline.unwrap();
+            assert!(!guard.expired(end - Duration::from_secs(1)));
+            assert!(guard.expired(end));
+            assert!((end - std::time::Instant::now()).as_secs().abs_diff(u64::from(minutes) * 60) <= 1);
+        }
+        assert!(guard.set(Some(0)));
+        assert!(guard.deadline.is_none());
+        use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
+        let flags = ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
+        // Reapply the same state and inspect the previous flags returned by Windows.
+        let active = unsafe { SetThreadExecutionState(flags) };
+        assert_eq!(active.0 & flags.0, flags.0);
+        assert!(guard.set(None));
+        assert!(guard.minutes().is_none());
+        let cleared = unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        assert_eq!(cleared.0 & flags.0, ES_CONTINUOUS.0);
+    }).join().unwrap();
+}
 
 const DEVPKEY_BLUETOOTH_BATTERY: DEVPROPKEY = DEVPROPKEY {
     fmtid: GUID::from_u128(0x104EA319_6EE2_4701_BD47_8DDBF425BBE5),
@@ -29,7 +97,7 @@ const DEVPKEY_DEVICE_NAME: DEVPROPKEY = DEVPROPKEY {
     pid: 10,
 };
 
-pub fn spawn_system_watcher(event_tx: Sender<IslandEvent>) {
+pub fn spawn_system_watcher(event_tx: Sender<IslandEvent>, activity: Receiver<ProviderActivity>) {
     std::thread::Builder::new()
         .name("pillfer-system".into())
         .spawn(move || {
@@ -39,7 +107,8 @@ pub fn spawn_system_watcher(event_tx: Sender<IslandEvent>) {
             let mut last_chg = false;
             let mut last_ac = false;
             let mut last_bt_sig = String::new();
-            let mut cached_bt: Vec<BtDeviceBattery> = read_bluetooth_batteries();
+            let mut cached_bt = Vec::new();
+            let mut delay = 1200;
             let mut tick = 0u64;
 
             loop {
@@ -61,7 +130,7 @@ pub fn spawn_system_watcher(event_tx: Sender<IslandEvent>) {
                         "{:?}",
                         bat.bluetooth
                             .iter()
-                            .map(|b| (&b.name, b.percent))
+                            .map(|b| (b.container, &b.name, b.percent))
                             .collect::<Vec<_>>()
                     );
                     if bat.percent != last_pct
@@ -78,7 +147,21 @@ pub fn spawn_system_watcher(event_tx: Sender<IslandEvent>) {
                 }
 
                 tick = tick.wrapping_add(1);
-                std::thread::sleep(Duration::from_millis(650));
+                let started = std::time::Instant::now();
+                loop {
+                    let wait = Duration::from_millis(delay).saturating_sub(started.elapsed());
+                    match activity.recv_timeout(wait) {
+                        Ok(ProviderActivity::Parked) => delay = 2500,
+                        Ok(ProviderActivity::Idle) => delay = 1200,
+                        Ok(_) if delay == 650 => continue,
+                        Ok(_) => {
+                            delay = 650;
+                            break;
+                        }
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
             }
         })
         .ok();
@@ -141,14 +224,22 @@ fn read_bluetooth_batteries() -> Vec<BtDeviceBattery> {
                 .or_else(|| read_dev_string_prop(hdev, &dev_data, &DEVPKEY_DEVICE_NAME))
                 .unwrap_or_else(|| "Bluetooth".to_string());
             let clean = name.trim().to_string();
-            if !clean.is_empty() && seen.insert(clean.clone()) {
+            let key = windows::Win32::Devices::FunctionDiscovery::PKEY_Device_ContainerId;
+            let property = DEVPROPKEY { fmtid: key.fmtid, pid: key.pid };
+            let mut bytes = [0u8; 16];
+            let container = if SetupDiGetDevicePropertyW(hdev, &dev_data, &property,
+                &mut prop_type, Some(&mut bytes), Some(&mut req_size), 0).is_ok()
+                && prop_type == DEVPROP_TYPE_GUID && req_size == 16 {
+                Some(std::ptr::read_unaligned(bytes.as_ptr().cast::<GUID>()).to_u128())
+                    .filter(|id| *id != 0)
+            } else { None };
+            if !clean.is_empty() && seen.insert((container, clean.clone())) {
                 out.push(BtDeviceBattery {
+                    container,
                     name: clean,
                     percent: pct,
                 });
-                if out.len() >= 4 {
-                    break;
-                }
+
             }
         }
         let _ = SetupDiDestroyDeviceInfoList(hdev);

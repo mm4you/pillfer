@@ -39,18 +39,23 @@ fn window_class_name(hwnd: HWND) -> String {
 }
 
 pub fn is_foreground_fullscreen(island_hwnd: HWND) -> bool {
-    if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
-        if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-            return true;
-        }
-    }
-
     let fg = unsafe { GetForegroundWindow() };
     if fg.0.is_null() || fg == island_hwnd {
         return false;
     }
     if !unsafe { IsWindowVisible(fg) }.as_bool() || unsafe { IsIconic(fg) }.as_bool() {
         return false;
+    }
+
+    if unsafe { MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) }
+        != unsafe { MonitorFromWindow(island_hwnd, MONITOR_DEFAULTTONEAREST) }
+    {
+        return false;
+    }
+    if let Ok(state) = unsafe { SHQueryUserNotificationState() } {
+        if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+            return true;
+        }
     }
 
     let mut cloaked: u32 = 0;
@@ -145,5 +150,89 @@ pub fn ensure_topmost(island_hwnd: HWND) {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             );
         }
+    }
+}
+
+fn toggle_topmost(hwnd: HWND) -> windows::core::Result<bool> {
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, HWND_NOTOPMOST, WS_EX_TOPMOST};
+    let pinned = || unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TOPMOST.0 != 0;
+    let enable = !pinned();
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(if enable { HWND_TOPMOST } else { HWND_NOTOPMOST }),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_NOACTIVATE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOOWNERZORDER,
+        )?;
+    }
+
+    if pinned() != enable {
+        return Err(windows::Win32::Foundation::E_FAIL.into());
+    }
+    Ok(enable)
+}
+
+pub fn toggle_foreground_pin(island: HWND) -> Option<(bool, String)> {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() || hwnd == island || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return None;
+    }
+    let class = window_class_name(hwnd);
+    if SHELL_CLASSES.contains(&class.as_str()) || TOPMOST_IGNORE_CLASSES.contains(&class.as_str()) {
+        return None;
+    }
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let name = island_providers::audio::process_name(pid).unwrap_or(class);
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return None;
+    }
+    Some((toggle_topmost(hwnd).ok()?, name))
+}
+
+#[cfg(test)]
+#[test]
+fn pins_and_unpins_private_test_window() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow, WS_OVERLAPPEDWINDOW,
+    };
+    use windows::core::w;
+    unsafe {
+        let hwnd = CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            None,
+            WS_OVERLAPPEDWINDOW,
+            -30000,
+            -30000,
+            32,
+            32,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        // STARTUPINFO may force the first ShowWindow to hide the test process.
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert!(IsWindowVisible(hwnd).as_bool());
+        assert!(toggle_topmost(hwnd).unwrap());
+        assert!(!toggle_topmost(hwnd).unwrap());
+        DestroyWindow(hwnd).unwrap();
     }
 }

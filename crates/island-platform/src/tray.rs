@@ -1,20 +1,31 @@
+use crate::monitors::{self, Display};
 use anyhow::Result;
 use island_core::{Config, MaterialMode, ShapeMode};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use island_core::i18n::Locale;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     OpenPalette,
     TriggerOcr,
-    ToggleShape,
-    ToggleMaterial,
+    Shape(ShapeMode),
+    Material(MaterialMode),
+    Language(&'static str),
     ToggleVinyl,
-    ToggleLiveCapture,
+    LiveCapture(bool),
     ToggleAutoHide,
     ToggleTabDodge,
     ToggleFullscreenHide,
     ToggleStartup,
+    ToggleNotifications,
+    TogglePinHotkey,
+    ToggleMicHotkey,
+    ToggleNotesHotkey,
+    Caffeine(Option<u16>),
+    FollowMouse,
+    PinMonitor(usize),
     DemoSplit,
     DemoPermission,
     OpenConfig,
@@ -22,225 +33,182 @@ pub enum TrayAction {
 }
 
 pub struct TrayController {
-    _tray: TrayIcon,
-    id_palette: MenuId,
-    id_ocr: MenuId,
-    id_shape: MenuId,
-    id_material: MenuId,
-    id_vinyl: MenuId,
-    id_live: MenuId,
-    id_autohide: MenuId,
-    id_tabdodge: MenuId,
-    id_fullscreen: MenuId,
-    id_startup: MenuId,
-    id_demo_split: MenuId,
-    id_demo_perm: MenuId,
-    id_open_cfg: MenuId,
-    id_quit: MenuId,
-    item_shape: MenuItem,
-    item_material: MenuItem,
-    item_vinyl: MenuItem,
-    item_live: MenuItem,
-    item_autohide: MenuItem,
-    item_tabdodge: MenuItem,
-    item_fullscreen: MenuItem,
-    item_startup: MenuItem,
+    tray: TrayIcon,
+    items: TrayItems,
+    caffeine: Option<u16>,
+}
+
+#[derive(Default)]
+struct TrayItems {
+    actions: Vec<(MenuId, TrayAction)>,
+    checks: Vec<(CheckMenuItem, TrayAction)>,
+}
+
+impl TrayItems {
+    fn build(locale: &Locale, displays: &[Display]) -> Result<(Menu, Self)> {
+        use TrayAction::*;
+        let menu = Menu::new();
+        let mut items = Self::default();
+        let divider = || menu.append(&PredefinedMenuItem::separator());
+        menu.append(&MenuItem::new(concat!("Pillfer v", env!("CARGO_PKG_VERSION")), false, None))?;
+        divider()?;
+        for (key, action, mods, code) in [
+            ("tray_palette", OpenPalette, Modifiers::ALT, Code::Space),
+            ("tray_ocr", TriggerOcr, Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyO),
+        ] {
+            let shortcut = Accelerator::new(Some(mods), code);
+            let item = MenuItem::new(locale.t(key), true, Some(shortcut));
+            items.actions.push((item.id().clone(), action));
+            menu.append(&item)?;
+        }
+        divider()?;
+        for (key, choices) in [
+            ("tray_shape", [("pill", Shape(ShapeMode::FloatingPill)), ("notch", Shape(ShapeMode::MacBookNotch))]),
+            ("tray_material", [("glass", Material(MaterialMode::LiquidGlass)), ("obsidian", Material(MaterialMode::Obsidian))]),
+            ("tray_background", [("live", LiveCapture(true)), ("wallpaper", LiveCapture(false))]),
+        ] {
+            let submenu = Submenu::new(locale.t(key), true);
+            for (label, action) in choices {
+                let item = CheckMenuItem::new(locale.t(label), true, false, None);
+                submenu.append(&item)?;
+                items.checks.push((item, action));
+            }
+            menu.append(&submenu)?;
+        }
+        for (key, action) in [
+            ("tray_vinyl", ToggleVinyl),
+            ("tray_auto", ToggleAutoHide),
+            ("tray_dodge", ToggleTabDodge),
+            ("tray_full", ToggleFullscreenHide),
+            ("tray_notice", ToggleNotifications),
+            ("tray_start", ToggleStartup),
+        ] {
+            let item = CheckMenuItem::new(locale.t(key), true, false, None);
+            menu.append(&item)?;
+            items.checks.push((item, action));
+            if action == ToggleVinyl {
+                divider()?;
+            }
+        }
+        divider()?;
+        let shortcuts = Submenu::new(locale.t("shortcuts"), true);
+        for (label, action) in [("tray_pin", TogglePinHotkey), ("tray_mic", ToggleMicHotkey), ("tray_notes", ToggleNotesHotkey)] {
+            let item = CheckMenuItem::new(locale.t(label), true, false, None);
+            shortcuts.append(&item)?;
+            items.checks.push((item, action));
+        }
+        menu.append(&shortcuts)?;
+        let caffeine = Submenu::new(locale.t("awake"), true);
+        for (key, duration) in [("off", None), ("awake_until", Some(0)), ("awake_30", Some(30)),
+            ("awake_60", Some(60)), ("awake_120", Some(120))] {
+            let item = CheckMenuItem::new(locale.t(key), true, false, None);
+            caffeine.append(&item)?;
+            items.checks.push((item, Caffeine(duration)));
+        }
+        menu.append(&caffeine)?;
+        let monitors = Submenu::new(locale.t("tray_monitor"), true);
+        let follow = CheckMenuItem::new(locale.t("tray_follow"), true, false, None);
+        monitors.append(&follow)?;
+        items.checks.push((follow, FollowMouse));
+        monitors.append(&PredefinedMenuItem::separator())?;
+        for (index, display) in displays.iter().enumerate() {
+            let r = display.rect;
+            let number = display.name.strip_prefix(r"\\.\DISPLAY").and_then(|s| s.parse::<usize>().ok()).unwrap_or(index + 1);
+            let mut label = format!("{} {}  ({} × {})", locale.t("tray_monitor"), number, r.right - r.left, r.bottom - r.top);
+            if display.primary {
+                label.push_str(&format!(" · {}", locale.t("tray_primary")));
+            }
+            let item = CheckMenuItem::new(label, true, false, None);
+            monitors.append(&item)?;
+            items.checks.push((item, PinMonitor(index)));
+        }
+        menu.append(&monitors)?;
+        let language = Submenu::new(locale.t("language"), true);
+        for (key, code) in [("auto", "auto"), ("lang_vi", "vi"), ("lang_en", "en")] {
+            let item = CheckMenuItem::new(locale.t(key), true, false, None);
+            language.append(&item)?;
+            items.checks.push((item, Language(code)));
+        }
+        menu.append(&language)?;
+        for (key, action) in [
+            ("tray_config", OpenConfig),
+            ("tray_demo_split", DemoSplit),
+            ("tray_demo_perm", DemoPermission),
+            ("tray_quit", Quit),
+        ] {
+            if !cfg!(debug_assertions) && matches!(action, DemoSplit | DemoPermission) {
+                continue;
+            }
+            if action == Quit {
+                divider()?;
+            }
+            let item = MenuItem::new(locale.t(key), true, None);
+            items.actions.push((item.id().clone(), action));
+            menu.append(&item)?;
+        }
+        Ok((menu, items))
+    }
 }
 
 impl TrayController {
-    pub fn new(cfg: &Config) -> Result<Self> {
-        let menu = Menu::new();
-        let item_palette = MenuItem::new("Command Palette (Alt+Space)", true, None);
-        let item_ocr = MenuItem::new("Screenshot + OCR (Ctrl+Shift+O)", true, None);
-        let item_shape = MenuItem::new(shape_label(cfg.shape_mode), true, None);
-        let item_material = MenuItem::new(material_label(cfg.material_mode), true, None);
-        let item_vinyl = MenuItem::new(vinyl_label(cfg.vinyl_artwork), true, None);
-        let item_live = MenuItem::new(live_label(cfg.live_backdrop_capture), true, None);
-        let item_autohide = MenuItem::new(autohide_label(cfg.auto_hide_when_idle), true, None);
-        let item_tabdodge = MenuItem::new(tabdodge_label(cfg.cursor_yield), true, None);
-        let item_fullscreen = MenuItem::new(fs_label(cfg.hide_in_fullscreen), true, None);
-        let item_startup = MenuItem::new(startup_label(cfg.run_at_startup), true, None);
-        let item_demo_split = MenuItem::new("Demo: Toggle Metaball Split", true, None);
-        let item_demo_perm = MenuItem::new("Demo: Trigger AI Agent Permission", true, None);
-        let item_open_cfg = MenuItem::new("Open config.toml", true, None);
-        let item_quit = MenuItem::new("Quit Pillfer", true, None);
-
-        let id_palette = item_palette.id().clone();
-        let id_ocr = item_ocr.id().clone();
-        let id_shape = item_shape.id().clone();
-        let id_material = item_material.id().clone();
-        let id_vinyl = item_vinyl.id().clone();
-        let id_live = item_live.id().clone();
-        let id_autohide = item_autohide.id().clone();
-        let id_tabdodge = item_tabdodge.id().clone();
-        let id_fullscreen = item_fullscreen.id().clone();
-        let id_startup = item_startup.id().clone();
-        let id_demo_split = item_demo_split.id().clone();
-        let id_demo_perm = item_demo_perm.id().clone();
-        let id_open_cfg = item_open_cfg.id().clone();
-        let id_quit = item_quit.id().clone();
-
-        menu.append_items(&[
-            &item_palette,
-            &item_ocr,
-            &PredefinedMenuItem::separator(),
-            &item_shape,
-            &item_material,
-            &item_vinyl,
-            &item_live,
-            &item_autohide,
-            &item_tabdodge,
-            &item_fullscreen,
-            &item_startup,
-            &PredefinedMenuItem::separator(),
-            &item_demo_split,
-            &item_demo_perm,
-            &PredefinedMenuItem::separator(),
-            &item_open_cfg,
-            &item_quit,
-        ])?;
-
-        let icon = build_pill_icon()?;
+    pub fn new(cfg: &Config, locale: &Locale, displays: &[Display]) -> Result<Self> {
+        let (menu, items) = TrayItems::build(locale, displays)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Pillfer — Dynamic Island (Liquid Glass)")
-            .with_icon(icon)
+            .with_tooltip("Pillfer")
+            .with_icon(build_pill_icon()?)
             .build()?;
-
-        Ok(Self {
-            _tray: tray,
-            id_palette,
-            id_ocr,
-            id_shape,
-            id_material,
-            id_vinyl,
-            id_live,
-            id_autohide,
-            id_tabdodge,
-            id_fullscreen,
-            id_startup,
-            id_demo_split,
-            id_demo_perm,
-            id_open_cfg,
-            id_quit,
-            item_shape,
-            item_material,
-            item_vinyl,
-            item_live,
-            item_autohide,
-            item_tabdodge,
-            item_fullscreen,
-            item_startup,
-        })
+        let controller = Self { tray, items, caffeine: None };
+        controller.sync_labels(cfg, displays);
+        Ok(controller)
     }
 
-    pub fn sync_labels(&self, cfg: &Config) {
-        self.item_shape.set_text(shape_label(cfg.shape_mode));
-        self.item_material.set_text(material_label(cfg.material_mode));
-        self.item_vinyl.set_text(vinyl_label(cfg.vinyl_artwork));
-        self.item_live.set_text(live_label(cfg.live_backdrop_capture));
-        self.item_autohide.set_text(autohide_label(cfg.auto_hide_when_idle));
-        self.item_tabdodge.set_text(tabdodge_label(cfg.cursor_yield));
-        self.item_fullscreen.set_text(fs_label(cfg.hide_in_fullscreen));
-        self.item_startup.set_text(startup_label(cfg.run_at_startup));
+    pub fn rebuild(&mut self, cfg: &Config, locale: &Locale, displays: &[Display]) -> Result<()> {
+        let (menu, items) = TrayItems::build(locale, displays)?;
+        self.tray.set_menu(Some(Box::new(menu)));
+        self.items = items;
+        self.sync_labels(cfg, displays);
+        Ok(())
+    }
+
+    pub fn sync_labels(&self, cfg: &Config, displays: &[Display]) {
+        use TrayAction::*;
+        for (item, action) in &self.items.checks {
+            item.set_checked(match *action {
+                Shape(value) => cfg.shape_mode == value,
+                Material(value) => cfg.material_mode == value,
+                LiveCapture(value) => cfg.live_backdrop_capture == value,
+                Language(code) => cfg.language == code,
+                FollowMouse => cfg.follow_mouse_monitor,
+                PinMonitor(index) => !cfg.follow_mouse_monitor && monitors::fixed(displays, cfg) == index,
+                ToggleVinyl => cfg.vinyl_artwork,
+                ToggleAutoHide => cfg.auto_hide_when_idle,
+                ToggleTabDodge => cfg.cursor_yield,
+                ToggleFullscreenHide => cfg.hide_in_fullscreen,
+                ToggleStartup => cfg.run_at_startup,
+                ToggleNotifications => cfg.live_notifications,
+                TogglePinHotkey => cfg.pin_hotkey,
+                ToggleMicHotkey => cfg.mic_hotkey,
+                ToggleNotesHotkey => cfg.notes_hotkey,
+                Caffeine(minutes) => self.caffeine == minutes,
+                _ => false,
+            });
+        }
+    }
+
+    pub fn set_caffeine(&mut self, minutes: Option<u16>) {
+        self.caffeine = minutes;
+        for (item, action) in &self.items.checks {
+            if let TrayAction::Caffeine(value) = action {
+                item.set_checked(*value == minutes);
+            }
+        }
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
-        let ev = MenuEvent::receiver().try_recv().ok()?;
-        let id = &ev.id;
-        if id == &self.id_palette {
-            Some(TrayAction::OpenPalette)
-        } else if id == &self.id_ocr {
-            Some(TrayAction::TriggerOcr)
-        } else if id == &self.id_shape {
-            Some(TrayAction::ToggleShape)
-        } else if id == &self.id_material {
-            Some(TrayAction::ToggleMaterial)
-        } else if id == &self.id_vinyl {
-            Some(TrayAction::ToggleVinyl)
-        } else if id == &self.id_live {
-            Some(TrayAction::ToggleLiveCapture)
-        } else if id == &self.id_autohide {
-            Some(TrayAction::ToggleAutoHide)
-        } else if id == &self.id_tabdodge {
-            Some(TrayAction::ToggleTabDodge)
-        } else if id == &self.id_fullscreen {
-            Some(TrayAction::ToggleFullscreenHide)
-        } else if id == &self.id_startup {
-            Some(TrayAction::ToggleStartup)
-        } else if id == &self.id_demo_split {
-            Some(TrayAction::DemoSplit)
-        } else if id == &self.id_demo_perm {
-            Some(TrayAction::DemoPermission)
-        } else if id == &self.id_open_cfg {
-            Some(TrayAction::OpenConfig)
-        } else if id == &self.id_quit {
-            Some(TrayAction::Quit)
-        } else {
-            None
-        }
-    }
-}
-
-fn shape_label(s: ShapeMode) -> &'static str {
-    match s {
-        ShapeMode::FloatingPill => "Shape: Floating Pill (Switch to Notch)",
-        ShapeMode::MacBookNotch => "Shape: MacBook Notch (Switch to Pill)",
-    }
-}
-
-fn material_label(m: MaterialMode) -> &'static str {
-    match m {
-        MaterialMode::LiquidGlass => "Material: Liquid Glass (Switch to Obsidian)",
-        MaterialMode::Obsidian => "Material: Obsidian Black (Switch to Glass)",
-    }
-}
-
-fn live_label(on: bool) -> &'static str {
-    if on {
-        "Live Optical Refraction: ON"
-    } else {
-        "Live Optical Refraction: OFF (Wallpaper)"
-    }
-}
-
-fn autohide_label(on: bool) -> &'static str {
-    if on {
-        "Auto-Hide Liquid Drop: ON"
-    } else {
-        "Auto-Hide Liquid Drop: OFF (Always Visible)"
-    }
-}
-
-fn tabdodge_label(on: bool) -> &'static str {
-    if on {
-        "Tab Auto-Dodge: ON"
-    } else {
-        "Tab Auto-Dodge: OFF"
-    }
-}
-
-fn fs_label(on: bool) -> &'static str {
-    if on {
-        "Hide in Fullscreen: ON"
-    } else {
-        "Hide in Fullscreen: OFF"
-    }
-}
-
-fn vinyl_label(on: bool) -> &'static str {
-    if on {
-        "Vinyl Record Art: ON"
-    } else {
-        "Vinyl Record Art: OFF"
-    }
-}
-
-fn startup_label(on: bool) -> &'static str {
-    if on {
-        "Run at Windows Startup: ON"
-    } else {
-        "Run at Windows Startup: OFF"
+        let id = MenuEvent::receiver().try_recv().ok()?.id;
+        self.items.actions.iter().find(|(key, _)| *key == id).map(|(_, action)| *action)
+            .or_else(|| self.items.checks.iter().find(|(item, _)| item.id() == &id).map(|(_, action)| *action))
     }
 }
 

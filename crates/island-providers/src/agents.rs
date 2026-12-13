@@ -189,10 +189,18 @@ pub fn spawn_agent_workers(
         .name("aether-agent-jsonl".into())
         .spawn(move || {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+            let mut roots = [
+                TranscriptRoot::new(AgentKind::ClaudeCode, home.join(".claude").join("projects")),
+                TranscriptRoot::new(AgentKind::Codex, home.join(".codex").join("sessions")),
+                TranscriptRoot::new(AgentKind::Antigravity, home.join(".gemini").join("antigravity").join("brain")),
+            ];
             let mut last_signature = String::new();
             let mut prev_statuses: HashMap<String, AgentStatus> = HashMap::new();
             loop {
-                let mut sessions = scan_recent_transcripts(&home);
+                let mut sessions = Vec::new();
+                for root in &mut roots {
+                    root.scan(&mut sessions);
+                }
                 if let Ok(mut m) = hook_sessions.lock() {
                     m.retain(|_, (_, t)| {
                         t.elapsed().unwrap_or_default() < Duration::from_secs(600)
@@ -275,33 +283,33 @@ pub fn verify_hmac_hex(key: &[u8], msg: &[u8], hex_sig: &str) -> bool {
     mac.verify_slice(&sig_bytes).is_ok()
 }
 
-fn scan_recent_transcripts(home: &Path) -> Vec<AgentSession> {
-    let mut found = Vec::new();
-    let cutoff = Duration::from_secs(20 * 60);
+struct TranscriptRoot {
+    kind: AgentKind,
+    path: PathBuf,
+    next_scan: std::time::Instant,
+    delay_secs: u64,
+}
 
-    let roots = [
-        (AgentKind::ClaudeCode, home.join(".claude").join("projects")),
-        (AgentKind::Codex, home.join(".codex").join("sessions")),
-        (
-            AgentKind::Antigravity,
-            home.join(".gemini").join("antigravity").join("brain"),
-        ),
-    ];
+impl TranscriptRoot {
+    fn new(kind: AgentKind, path: PathBuf) -> Self {
+        Self { kind, path, next_scan: std::time::Instant::now(), delay_secs: 2 }
+    }
 
-    for (kind, root) in roots {
-        if !root.exists() {
-            continue;
-        }
+    fn scan(&mut self, sessions: &mut Vec<AgentSession>) {
+        let now = std::time::Instant::now();
+        if now < self.next_scan { return; }
         let mut files = Vec::new();
-        collect_recent_jsonl(&root, cutoff, 0, &mut files);
+        collect_recent_jsonl(&self.path, Duration::from_secs(20 * 60), 0, &mut files);
+        // Back off only empty roots. Active sessions must still age into Done.
+        self.delay_secs = if files.is_empty() { (self.delay_secs * 2).min(12) } else { 2 };
+        self.next_scan = now + Duration::from_secs(self.delay_secs);
         files.sort_by(|a, b| b.1.cmp(&a.1));
         for (path, mtime) in files.into_iter().take(2) {
-            if let Some(sess) = parse_transcript_tail(kind, &path, mtime) {
-                found.push(sess);
+            if let Some(sess) = parse_transcript_tail(self.kind, &path, mtime) {
+                sessions.push(sess);
             }
         }
     }
-    found
 }
 
 fn collect_recent_jsonl(
@@ -317,14 +325,16 @@ fn collect_recent_jsonl(
         return;
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            collect_recent_jsonl(&path, cutoff, depth + 1, out);
-        } else if path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+        // Windows returns the type and timestamps with directory enumeration.
+        // Avoid opening every file again just to ask whether it is a directory.
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            collect_recent_jsonl(&entry.path(), cutoff, depth + 1, out);
+        } else if kind.is_file() && Path::new(&entry.file_name()).extension().is_some_and(|s| s == "jsonl") {
             if let Ok(meta) = entry.metadata() {
                 if let Ok(mtime) = meta.modified() {
                     if mtime.elapsed().unwrap_or(Duration::MAX) <= cutoff {
-                        out.push((path, mtime));
+                        out.push((entry.path(), mtime));
                     }
                 }
             }

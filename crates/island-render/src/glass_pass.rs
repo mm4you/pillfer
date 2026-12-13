@@ -21,6 +21,7 @@ pub struct GlassParams {
     pub optics: [f32; 4],     // (ior_strength, chroma_px, glass_thickness, dome_strength)
     pub lighting: [f32; 4],   // (cursor_x, cursor_y, cursor_intensity, material_blend)
     pub accent: [f32; 4],     // (accent_r, accent_g, accent_b, accent_strength)
+    pub drop_fx: [f32; 4],
     pub extra: [f32; 4],      // (opacity, time_sec, yield_fade, active_glow)
 }
 
@@ -102,6 +103,7 @@ impl GlassPass {
         opacity: f32,
         yield_fade: f32,
         time_sec: f32,
+        drop_fx: [f32; 4],
         backdrop: &BackdropGpuPipeline,
     ) {
         let params = GlassParams {
@@ -136,6 +138,7 @@ impl GlassPass {
             ],
             lighting: [cursor_xy[0], cursor_xy[1], cursor_intensity, material_blend],
             accent: [accent_rgb[0], accent_rgb[1], accent_rgb[2], accent_strength],
+            drop_fx,
             extra: [opacity, time_sec, yield_fade, layout.ceiling_meniscus_k],
         };
 

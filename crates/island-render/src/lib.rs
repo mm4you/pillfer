@@ -2,6 +2,8 @@ pub mod backdrop;
 pub mod dcomp;
 pub mod glass_pass;
 pub mod ui_pass;
+#[cfg(test)]
+mod quick_action_tests;
 
 use anyhow::Result;
 use backdrop::{BackdropCaptureThread, BackdropGpuPipeline, SharedBackdropRect, build_wallpaper_fallback};
@@ -20,6 +22,14 @@ pub struct Renderer {
     backdrop_rect: SharedBackdropRect,
     glass_pass: GlassPass,
     ui_pass: UiPass,
+}
+
+fn capture_interval_ms(enabled: bool, interactive: bool) -> u32 {
+    match (enabled, interactive) {
+        (false, _) => 0,
+        (true, true) => 25,
+        (true, false) => 83,
+    }
 }
 
 impl Renderer {
@@ -57,7 +67,7 @@ impl Renderer {
             width: Arc::new(AtomicU32::new((phys_w as i32 + overscan_phys * 2) as u32)),
             height: Arc::new(AtomicU32::new((phys_h as i32 + overscan_phys * 2) as u32)),
             enabled: Arc::new(AtomicBool::new(live_capture_enabled)),
-            parked: Arc::new(AtomicBool::new(false)),
+            interval_ms: Arc::new(AtomicU32::new(0)),
         };
 
         let backdrop_capture =
@@ -100,12 +110,19 @@ impl Renderer {
         Ok(())
     }
 
+    pub fn clear_text_cache(&mut self) {
+        self.ui_pass.clear_text_cache();
+    }
+
     pub fn set_live_capture(&self, enabled: bool) {
         self.backdrop_rect.enabled.store(enabled, Ordering::Relaxed);
     }
 
-    pub fn set_parked(&self, parked: bool) {
-        self.backdrop_rect.parked.store(parked, Ordering::Relaxed);
+    pub fn update_capture(&self, visible_glass: bool, interactive: bool) -> bool {
+        let enabled = visible_glass && self.backdrop_rect.enabled.load(Ordering::Relaxed);
+        let interval = capture_interval_ms(enabled, interactive);
+        self.backdrop_capture.set_interval(interval);
+        enabled && self.backdrop_capture.has_update(&self.backdrop_gpu)
     }
 
     pub fn is_live_capture_working(&self) -> bool {
@@ -121,7 +138,8 @@ impl Renderer {
         cursor_intensity: f32,
         accent_rgb: [f32; 3],
         accent_strength: f32,
-    ) -> Result<Vec<HitZone>> {
+        zones: &mut Vec<HitZone>,
+    ) -> Result<()> {
         self.backdrop_gpu
             .update_and_blur(&self.dcomp.d3d_ctx, &self.backdrop_capture);
 
@@ -142,51 +160,35 @@ impl Renderer {
                 snap.drop_opacity.clamp(0.0, 1.0),
                 snap.yield_fade,
                 snap.time_sec,
+                [if snap.drop_count > 0 { 1.0 } else { 0.0 },
+                 snap.suction.map_or(1.0, |anim| anim.t), 0.0, 0.0],
                 &self.backdrop_gpu,
             );
         }
 
-        let mut snap_owned = UiSnapshot {
+        let snap_owned = UiSnapshot {
             live_capture_active: self.is_live_capture_working(),
-            mode: snap.mode,
-            tab: snap.tab,
-            tools_sub: snap.tools_sub,
-            expand_t: snap.expand_t,
-            compact_t: snap.compact_t,
-            drop_opacity: snap.drop_opacity,
-            yield_fade: snap.yield_fade,
-            time_sec: snap.time_sec,
-            dt_sec: snap.dt_sec,
             cursor_xy,
-            layout: snap.layout,
-            config: snap.config,
-            media: snap.media,
-            audio: snap.audio,
-            privacy: snap.privacy,
-            battery: snap.battery,
-            brightness: snap.brightness,
-            agents: snap.agents,
-            shelf: snap.shelf,
-            clips: snap.clips,
-            pomodoro: snap.pomodoro,
-            palette: snap.palette,
-            toast: snap.toast,
-            active_drag_id: snap.active_drag_id,
-            drag_vel_x: snap.drag_vel_x,
-            volume_hud_alpha: snap.volume_hud_alpha,
+            ..*snap
         };
-        let _ = &mut snap_owned;
-        let zones = self
-            .ui_pass
-            .render(&self.dcomp.d2d_factory, &self.dcomp.d2d_ctx, &snap_owned);
+        self.ui_pass
+            .render(&self.dcomp.d2d_factory, &self.dcomp.d2d_ctx, &snap_owned, zones)?;
         self.dcomp.present()?;
-        Ok(zones)
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::backdrop::compile_shader;
+
+    #[test]
+    fn capture_pauses_even_during_hidden_motion() {
+        assert_eq!(super::capture_interval_ms(false, true), 0);
+        assert_eq!(super::capture_interval_ms(false, false), 0);
+        assert_eq!(super::capture_interval_ms(true, false), 83);
+        assert_eq!(super::capture_interval_ms(true, true), 25);
+    }
 
     #[test]
     fn compile_all_hlsl_shaders() {

@@ -20,6 +20,11 @@ pub enum MaterialMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub language: String,
+    pub remember_shelf: bool,
+    pub live_notifications: bool,
+    pub notification_allow: Vec<String>,
+    pub notification_mute: Vec<String>,
     pub shape_mode: ShapeMode,
     pub material_mode: MaterialMode,
     pub live_backdrop_capture: bool,
@@ -31,6 +36,10 @@ pub struct Config {
     pub cursor_yield: bool,
     pub auto_hide_when_idle: bool,
     pub follow_mouse_monitor: bool,
+    pub preferred_monitor: String,
+    pub pin_hotkey: bool,
+    pub mic_hotkey: bool,
+    pub notes_hotkey: bool,
     pub hook_port: u16,
     pub vinyl_artwork: bool,
     pub magnetic_reach: bool,
@@ -41,6 +50,11 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            language: "auto".into(),
+            remember_shelf: false,
+            live_notifications: false,
+            notification_allow: Vec::new(),
+            notification_mute: Vec::new(),
             shape_mode: ShapeMode::FloatingPill,
             material_mode: MaterialMode::LiquidGlass,
             live_backdrop_capture: true,
@@ -52,6 +66,10 @@ impl Default for Config {
             cursor_yield: true,
             auto_hide_when_idle: true,
             follow_mouse_monitor: false,
+            preferred_monitor: String::new(),
+            pin_hotkey: false,
+            mic_hotkey: false,
+            notes_hotkey: false,
             hook_port: 47329,
             vinyl_artwork: false,
             magnetic_reach: true,
@@ -109,10 +127,14 @@ mod tests {
             shape_mode: ShapeMode::MacBookNotch,
             material_mode: MaterialMode::Obsidian,
             glass_refraction_strength: 1.25,
+            preferred_monitor: "DISPLAY2".into(),
+            follow_mouse_monitor: true,
             ..Config::default()
         };
         let s = toml::to_string_pretty(&cfg).unwrap();
         let parsed: Config = toml::from_str(&s).unwrap();
+        assert!(parsed.follow_mouse_monitor);
+        assert_eq!(parsed.preferred_monitor, "DISPLAY2");
         assert_eq!(parsed.shape_mode, ShapeMode::MacBookNotch);
         assert_eq!(parsed.material_mode, MaterialMode::Obsidian);
         assert!((parsed.glass_refraction_strength - 1.25).abs() < 1e-5);

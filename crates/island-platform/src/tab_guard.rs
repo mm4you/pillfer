@@ -43,6 +43,10 @@ impl TabGuard {
         Self::default()
     }
 
+    pub fn enabled_for_drag(configured: bool, file_count: u32) -> bool {
+        configured && file_count == 0
+    }
+
     pub fn is_dodging(&self) -> bool {
         self.dodging
     }
@@ -201,6 +205,19 @@ mod tests {
         assert!(!tg.step(0.00, cx, 110.0, cx, hw, false, false, true, true, false, false));
         // 90px in 0.05s = 1800 px/s -> triggers fast_sweep
         assert!(tg.step(0.05, cx, 20.0, cx, hw, true, false, true, true, false, false));
+    }
+
+    #[test]
+    fn confirmed_files_override_tab_dodge_until_drag_leave() {
+        let mut guard = TabGuard::new();
+        let mut drag = |t, x, y, files| {
+            guard.step(t, x, y, 380.0, 93.0, x == 380.0, false,
+                TabGuard::enabled_for_drag(true, files), true, true, false)
+        };
+        assert!(!drag(0.00, 180.0, 80.0, 0));
+        assert!(drag(0.05, 380.0, 32.0, 0));
+        assert!(!drag(0.06, 380.0, 32.0, 2));
+        assert!(drag(0.10, 380.0, 32.0, 0));
     }
 
     #[test]

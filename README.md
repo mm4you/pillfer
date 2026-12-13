@@ -4,12 +4,13 @@
 
 # Pillfer
 
+[Tiếng Việt](README.vi.md) · English
+
 > **A native Rust Dynamic Island overlay for Windows 10/11 featuring real-time GPU Liquid Glass refraction, 240 Hz Apple-grade spring physics, 1:1 SDF click-through, smart tab-strip auto-dodge, and a full all-in-one productivity suite.**
 
 [![Release Workflow](https://img.shields.io/github/actions/workflow/status/mm4you/pillfer/release.yml?branch=main&style=flat-square&label=Windows%20Release)](https://github.com/mm4you/pillfer/actions/workflows/release.yml)
-[![Version](https://img.shields.io/badge/Version-v0.2.0-111827?style=flat-square)](https://github.com/mm4you/pillfer/releases)
+[![Version](https://img.shields.io/badge/Version-v0.3.0--alpha.1-111827?style=flat-square)](https://github.com/mm4you/pillfer/releases)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Pure%20Native-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![Binary Size](https://img.shields.io/badge/Binary-6.83%20MiB%20Single%20EXE-0ea5e9?style=flat-square)](https://github.com/mm4you/pillfer/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
 ---
@@ -38,7 +39,13 @@ Flush top-bezel docking (`y = 0`) with branchless $C^1$-continuous concave ears,
 
 ---
 
-## Key Features (`v0.2.0`)
+## Preview · v0.3.0-alpha.1
+
+This Windows x64 preview includes Vietnamese and English controls, file shelf improvements, image clipboard history, notes, display selection and quick system actions. The portable build does not include a signed notification package. See the [preview notes](RELEASE-NOTES.md) for testing limits.
+
+Open **Tools → Notes** or search for `notes` with **Alt+Space**. Use the button beside the input to switch between notes and tasks. Enter saves a line and Esc cancels an edit. Select text to edit, pin one reminder to the compact island or undo the last deletion. Notes are stored as plain text in `%APPDATA%\Pillfer\notes.md`. Enable the optional **Ctrl+Shift+N** shortcut in the tray under **Shortcuts**.
+
+## Key Features
 
 ### 1. Real-Time GPU Liquid Glass & Tactile UI Physics
 - **Direct3D 11 + DirectComposition (`DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` + `DXGI_ALPHA_MODE_PREMULTIPLIED`)** + **Direct2D / DirectWrite (`Segoe UI Variable Text`)** on a fixed `760×340` DIP logical stage with `32px` overscan.
@@ -57,10 +64,18 @@ Flush top-bezel docking (`y = 0`) with branchless $C^1$-continuous concave ears,
 
 ### 3. All-in-One Native Productivity Suite (`Tools` Tab & Global Hotkeys)
 - **File Shelf (`WM_DROPFILES` + `CF_HDROP`)**: Drag & drop files directly onto the pill (or click `+ Add File`) to stash them cleanly; click **Copy** to place `CF_HDROP` file objects onto the Windows clipboard for direct `Ctrl+V` pasting into Explorer, Discord, Slack, or Chrome.
-- **Clipboard History (`GetClipboardSequenceNumber`)**: Automatically retains your 18 most recent unique text clips in memory with single-click restore & toast feedback.
+- **Clipboard History (development build)** keeps up to 18 recent text and image entries in memory. Select a thumbnail or text row to copy it again. The history holds up to six images and 64 MiB of original DIB data.
 - **Region Screenshot + Windows Native OCR (`Ctrl+Shift+O`)**: Full-screen crosshair overlay captures any screen region via GDI and extracts text using Windows' built-in `Windows.Media.Ocr` engine (zero external OCR models), copying recognized text straight to clipboard.
 - **Command Palette + Live Calculator (`Alt+Space`)**: Indexed Start Menu app launcher (`.lnk`), instant arithmetic evaluator (`2 + 3 * 4`, `(10 + 5) / 3`), built-in Pillfer switches (`notch`, `pill`, `glass`, `obsidian`, `vinyl`, `ocr`, `pomodoro`), system actions (`terminal`, `explorer`, `settings`, `lock`), and `web <query>` search.
 - **Pomodoro Focus Timer**: Built-in `15m` / `25m` / `45m` presets with live countdown on the Compact pill and completion toast banner.
+
+On development builds, open **Monitor** in the tray menu to pin the island to a display or enable **Follow Mouse Monitor**. The island waits 200 ms before switching. If the saved display is disconnected, Pillfer uses the primary display.
+
+Enable **Shortcuts → Pin window shortcut (Ctrl+Shift+T)** in the tray menu to toggle the focused window on top. It defaults to off so browsers can still use the shortcut to reopen closed tabs.
+
+Open **System** or search for `caffeine` or `mute` with **Alt+Space**. Select **Keep awake** for an open-ended session or select 30 minutes, one hour or two hours. Click the cup on the compact island to stop. Exiting Pillfer also releases the power request.
+
+The microphone control affects the default Windows input device. A meeting app can use a different device or its own mute setting. Enable **Shortcuts → Microphone (Ctrl+Shift+M)** in the tray menu to use the global shortcut. It defaults to off to avoid conflicts with meeting apps.
 
 ### 4. Hardware, Audio, Privacy & AI Agent Integration
 - **Media (`WinRT SMTC` + `WASAPI` Loopback FFT + `LRCLIB`)**: Auto-trimmed album art, dominant accent colors, 24-bin FFT visualizer (suspended when paused), seek scrubbing, and live synced `.lrc` lyrics.
@@ -158,3 +173,14 @@ pomodoro_minutes = 25
 ## License
 
 Licensed under the [MIT License](LICENSE) © 2026 [Nhựt Khang (mm4you)](https://github.com/mm4you).
+
+## Development performance measurements
+
+On 13 December 2026, the Windows release build ran on a 12-logical-processor system at 125% display scaling. Obsidian was visible and idle with live capture disabled. Frame tracing confirmed zero presentations per second during both samples. Both builds already had dirty-frame skipping enabled.
+
+| Visible idle | CPU | Busiest GPU engine | Working set | Duration |
+|---|---:|---:|---:|---:|
+| Before the agent scanner change | 2.082% | 0.000% | 69.32 MiB | 11.19 s |
+| After the agent scanner change | 0.117% | 0.000% | 79.49 MiB | 11.10 s |
+
+Each row is a single run after 16 seconds of warm-up. Working set was higher in the second run. To repeat, set `$env:PILLFER_TRACE_FRAMES='1'` before launching Pillfer and run `.\scripts\measure-pillfer.ps1 -Scenario 'Obsidian idle' -Seconds 10` in PowerShell. CPU is process time divided by elapsed time and logical processor count. GPU is the mean of the busiest process engine across ten samples. Check `%APPDATA%\Pillfer\pillfer.log` for intervening animations. Hidden, music playback and expanded Liquid Glass measurements are still pending.

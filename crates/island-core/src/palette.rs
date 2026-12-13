@@ -139,84 +139,43 @@ pub struct PaletteIndex {
 }
 
 impl PaletteIndex {
-    pub fn build() -> Self {
-        let mut items = vec![
-            IndexedItem {
-                name: "OCR Screenshot".into(),
-                lower: "ocr screenshot snip text capture".into(),
-                subtitle: "Region snip + Windows OCR (Ctrl+Shift+O)".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::TriggerOcr),
-            },
-            IndexedItem {
-                name: "Toggle MacBook Notch / Floating Pill".into(),
-                lower: "notch pill shape macbook floating".into(),
-                subtitle: "Switch Pillfer island geometry".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::ToggleShape),
-            },
-            IndexedItem {
-                name: "Toggle Liquid Glass / Obsidian".into(),
-                lower: "glass liquid obsidian dark material style".into(),
-                subtitle: "Switch glass refraction or pitch-black mode".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::ToggleMaterial),
-            },
-            IndexedItem {
-                name: "Pomodoro Start / Pause".into(),
-                lower: "pomodoro focus timer start pause".into(),
-                subtitle: "Toggle Focus countdown timer".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::TogglePomodoro),
-            },
-            IndexedItem {
-                name: "File Shelf".into(),
-                lower: "shelf file drop stash".into(),
-                subtitle: "Open drag-and-drop File Shelf".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::OpenShelf),
-            },
-            IndexedItem {
-                name: "Clipboard History".into(),
-                lower: "clipboard clips paste history".into(),
-                subtitle: "Open recent clipboard items".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::OpenClips),
-            },
-            IndexedItem {
-                name: "Toggle Vinyl Record Art".into(),
-                lower: "vinyl record spinning disc album".into(),
-                subtitle: "Toggle spinning vinyl artwork in Media".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::ToggleVinyl),
-            },
-            IndexedItem {
-                name: "Windows Terminal".into(),
-                lower: "terminal wt powershell cmd shell".into(),
-                subtitle: "Launch Windows Terminal".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::OpenTerminal),
-            },
-            IndexedItem {
-                name: "File Explorer".into(),
-                lower: "explorer files folder".into(),
-                subtitle: "Open Windows File Explorer".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::OpenExplorer),
-            },
-            IndexedItem {
-                name: "Windows Settings".into(),
-                lower: "settings system control".into(),
-                subtitle: "Open Windows Settings".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::OpenSettings),
-            },
-            IndexedItem {
-                name: "Lock PC".into(),
-                lower: "lock screen workstation".into(),
-                subtitle: "Lock Windows session immediately".into(),
-                action: PaletteAction::Builtin(BuiltinCmd::LockWorkstation),
-            },
+    pub fn build(locale: &crate::i18n::Locale) -> Self {
+        use BuiltinCmd::*;
+        let tools = [
+            (OpenNotes, "cmd_notes", "notes todo task checklist ghi chu viec can lam nhac viec", "notes"),
+            (OpenShelf, "cmd_shelf", "file shelf drop stash ke file giu tep", "shelf"),
+            (OpenClips, "cmd_clips", "clipboard clips paste history lich su sao chep dan", "clips"),
+            (TogglePomodoro, "cmd_focus", "pomodoro focus timer start pause tap trung hen gio", "focus"),
+            (TriggerOcr, "cmd_ocr", "ocr screenshot snip text capture quet chu chup man hinh", "ocr"),
+            (OpenQuickActions, "cmd_quick_actions", "caffeine keep awake sleep chong ngu giu sang man hinh microphone mute tat mic bat mic micro", "system"),
+            (ToggleShape, "cmd_shape", "notch pill shape macbook floating hinh dang tai tho", "system"),
+            (ToggleMaterial, "cmd_material", "glass liquid obsidian dark material style chat lieu kinh", "system"),
+            (ToggleVinyl, "cmd_vinyl", "vinyl record spinning disc album dia than", "media"),
+            (OpenTerminal, "cmd_terminal", "terminal wt powershell cmd shell", "cmd_app"),
+            (OpenExplorer, "cmd_explorer", "explorer files folder thu muc", "cmd_app"),
+            (OpenSettings, "cmd_settings", "settings system control cai dat", "cmd_app"),
+            (LockWorkstation, "cmd_lock", "lock screen workstation khoa may", "system"),
         ];
+        let mut items = tools.into_iter().map(|(cmd, key, aliases, hint)| IndexedItem {
+            name: locale.t(key).into(),
+            lower: aliases.into(),
+            subtitle: if cmd == TriggerOcr { "Ctrl+Shift+O" } else { locale.t(hint) }.into(),
+            action: PaletteAction::Builtin(cmd),
+        }).collect::<Vec<_>>();
 
         let mut seen = std::collections::HashSet::<String>::new();
         for root in start_menu_roots() {
             scan_lnk_dir(&root, 0, &mut items, &mut seen);
         }
+        for item in &mut items {
+            if matches!(item.action, PaletteAction::LaunchPath(_)) {
+                item.subtitle = locale.t("cmd_app").into();
+            }
+        }
         Self { items }
     }
 
-    pub fn search(&self, query: &str) -> Vec<PaletteEntry> {
+    pub fn search(&self, query: &str, locale: &crate::i18n::Locale) -> Vec<PaletteEntry> {
         let q = query.trim();
         let mut out = Vec::with_capacity(4);
 
@@ -228,7 +187,7 @@ impl PaletteIndex {
             };
             out.push(PaletteEntry {
                 title: format!("= {formatted}"),
-                subtitle: format!("Copy result for \"{q}\""),
+                subtitle: locale.t("cmd_copy").into(),
                 action: PaletteAction::CopyText(formatted),
             });
         }
@@ -237,8 +196,8 @@ impl PaletteIndex {
             let term = rest.trim();
             if !term.is_empty() {
                 out.push(PaletteEntry {
-                    title: format!("Search Google: {term}"),
-                    subtitle: "Open in default browser".into(),
+                    title: locale.format("cmd_web", &[("term", term)]),
+                    subtitle: locale.t("cmd_browser").into(),
                     action: PaletteAction::OpenUrl(format!(
                         "https://www.google.com/search?q={}",
                         urlencoded(term)
@@ -258,12 +217,12 @@ impl PaletteIndex {
             return out;
         }
 
-        let ql = q.to_lowercase();
+        let ql = search_key(q);
         let mut scored: Vec<(i32, &IndexedItem)> = self
             .items
             .iter()
             .filter_map(|item| {
-                let name_l = item.name.to_lowercase();
+                let name_l = search_key(&item.name);
                 if name_l.starts_with(&ql) {
                     Some((0, item))
                 } else if name_l.contains(&ql) {
@@ -287,8 +246,8 @@ impl PaletteIndex {
 
         if out.is_empty() {
             out.push(PaletteEntry {
-                title: format!("Search Google: {q}"),
-                subtitle: "No local match — press Enter to search web".into(),
+                title: locale.format("cmd_web", &[("term", q)]),
+                subtitle: locale.t("cmd_browser").into(),
                 action: PaletteAction::OpenUrl(format!(
                     "https://www.google.com/search?q={}",
                     urlencoded(q)
@@ -297,6 +256,22 @@ impl PaletteIndex {
         }
         out
     }
+}
+
+fn search_key(text: &str) -> String {
+    text.to_lowercase().chars().filter_map(|c| Some(match c {
+        'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ'
+        | 'â' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => 'a',
+        'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
+        'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+        'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ'
+        | 'ơ' | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ' => 'o',
+        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
+        'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+        'đ' => 'd',
+        '\u{0300}'..='\u{036f}' => return None,
+        other => other,
+    })).collect()
 }
 
 fn start_menu_roots() -> Vec<PathBuf> {
@@ -337,7 +312,7 @@ fn scan_lnk_dir(
             out.push(IndexedItem {
                 name: stem.to_string(),
                 lower: key,
-                subtitle: "Application".into(),
+                subtitle: String::new(),
                 action: PaletteAction::LaunchPath(p.to_string_lossy().to_string()),
             });
         }
@@ -358,7 +333,29 @@ fn urlencoded(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::eval_math;
+    use super::*;
+
+    #[test]
+    fn vietnamese_queries_find_tools_in_both_languages() {
+        for code in ["vi", "en"] {
+            let locale = crate::i18n::Locale::load(code, 0);
+            let index = PaletteIndex::build(&locale);
+            for (q, cmd) in [
+                ("ghi chu", BuiltinCmd::OpenNotes),
+                ("Kệ file", BuiltinCmd::OpenShelf),
+                ("lich su sao chep", BuiltinCmd::OpenClips),
+                ("TẬP TRUNG", BuiltinCmd::TogglePomodoro),
+                ("quét chữ", BuiltinCmd::TriggerOcr),
+                ("chống ngủ", BuiltinCmd::OpenQuickActions),
+                ("tat mic", BuiltinCmd::OpenQuickActions),
+                ("caffeine", BuiltinCmd::OpenQuickActions),
+            ] {
+                assert!(index.search(q, &locale).iter().any(|entry| {
+                    matches!(entry.action, PaletteAction::Builtin(action) if action == cmd)
+                }), "{code} {q}");
+            }
+        }
+    }
 
     #[test]
     fn eval_math_handles_precedence_and_rejects_plain_text() {

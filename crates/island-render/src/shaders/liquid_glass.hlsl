@@ -10,6 +10,7 @@ cbuffer GlassParams : register(b0) {
     float4 optics;     // (ior_strength, chroma_px, glass_thickness, dome_strength)
     float4 lighting;   // (cursor_x, cursor_y, cursor_intensity, material_blend)
     float4 accent;     // (accent_r, accent_g, accent_b, accent_strength)
+    float4 drop_fx;    // ready, suction progress, reserved, reserved
     float4 extra;      // (opacity, time_sec, yield_fade, ceiling_meniscus_k)
 };
 
@@ -145,6 +146,15 @@ float4 main(float4 sv_pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     disp_r += chroma_dir;
     disp_b -= chroma_dir;
 
+    float suction_ripple_t = drop_fx.y;
+    float2 radial = (p - float2(pill_rect.x, pill_rect.y + pill_rect.w * 0.5))
+                    / max(pill_rect.zw * 0.5, 1.0);
+    float wave = (length(radial) - 1.35 * suction_ripple_t) * 8.0;
+    float ripple = exp(-wave * wave) * (1.0 - suction_ripple_t);
+    float2 offset = 12.0 * ripple * radial;
+    disp_r += offset * 1.12;
+    disp_g += offset;
+    disp_b += offset * 0.88;
     float2 uv_r = backdropUV(p + disp_r);
     float2 uv_g = backdropUV(p + disp_g);
     float2 uv_b = backdropUV(p + disp_b);
@@ -207,5 +217,7 @@ float4 main(float4 sv_pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     float3 final_rgb = lerp(glass_rgb, obsidian_rgb, saturate(lighting.w));
 
+    float halo = drop_fx.x * (0.73 + 0.13 * sin(extra.y * 5.0));
+    final_rgb += accent.xyz * (halo * (rim_line + 0.42 * edge_factor) + 0.38 * ripple);
     return float4(final_rgb * cov, cov);
 }

@@ -172,11 +172,12 @@ pub struct SharedBackdropRect {
     pub width: Arc<AtomicU32>,
     pub height: Arc<AtomicU32>,
     pub enabled: Arc<AtomicBool>,
-    pub parked: Arc<AtomicBool>,
+    pub interval_ms: Arc<AtomicU32>,
 }
 
 pub struct BackdropCaptureThread {
     latest_bgra: Arc<Mutex<(u64, Vec<u8>)>>,
+    thread_id: Arc<AtomicU32>,
     rect: SharedBackdropRect,
     stop: Arc<AtomicBool>,
     mag_working: Arc<AtomicBool>,
@@ -226,6 +227,8 @@ impl BackdropCaptureThread {
         let stop_clone = Arc::clone(&stop);
         let working_clone = Arc::clone(&mag_working);
 
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let worker_id = thread_id.clone();
         if can_try_mag {
             std::thread::Builder::new()
                 .name("aether-magnifier".into())
@@ -248,7 +251,13 @@ impl BackdropCaptureThread {
                     let mut good_grabs: u32 = 0;
                     let exclude_hwnd = HWND(island_hwnd as *mut c_void);
 
-                    while !stop_clone.load(Ordering::Relaxed) {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT,
+                    };
+                    use windows::Win32::System::Threading::GetCurrentThreadId;
+                    worker_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+                    let mut last_grab = Instant::now() - Duration::from_secs(1);
+                    while !stop_clone.load(Ordering::Acquire) {
                         // Pump any STA messages required by Magnification
                         let mut msg = MSG::default();
                         while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -258,12 +267,20 @@ impl BackdropCaptureThread {
                             }
                         }
 
-                        if !rect_clone.enabled.load(Ordering::Relaxed)
-                            || rect_clone.parked.load(Ordering::Relaxed)
-                        {
-                            std::thread::sleep(Duration::from_millis(80));
+                        // Keep pumping the magnifier windows even while capture is suspended.
+                        let interval = rect_clone.interval_ms.load(Ordering::Acquire);
+                        let wait_ms = if interval == 0 {
+                            1000
+                        } else {
+                            interval.saturating_sub(last_grab.elapsed().as_millis() as u32)
+                        };
+                        if wait_ms > 0 {
+                            unsafe {
+                                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                            }
                             continue;
                         }
+                        last_grab = Instant::now();
 
                         let rw = rect_clone.width.load(Ordering::Relaxed).clamp(64, 3840) as i32;
                         let rh = rect_clone.height.load(Ordering::Relaxed).clamp(64, 2160) as i32;
@@ -360,11 +377,9 @@ impl BackdropCaptureThread {
                             let s = mag_scratch().lock().unwrap();
                             if s.got {
                                 if let Ok(mut guard) = out_buf.lock() {
-                                    guard.0 += 1;
-                                    if guard.1.len() != s.downsampled.len() {
-                                        guard.1 = s.downsampled.clone();
-                                    } else {
-                                        guard.1.copy_from_slice(&s.downsampled);
+                                    if guard.1 != s.downsampled {
+                                        guard.1.clone_from(&s.downsampled);
+                                        guard.0 += 1;
                                     }
                                 }
                                 working_clone.store(true, Ordering::Relaxed);
@@ -374,10 +389,9 @@ impl BackdropCaptureThread {
                                 }
                             }
                         }
-
-                        std::thread::sleep(Duration::from_millis(42));
                     }
 
+                    worker_id.store(0, Ordering::Release);
                     if !host_hwnd.0.is_null() {
                         unsafe {
                             let _ = DestroyWindow(host_hwnd);
@@ -390,10 +404,29 @@ impl BackdropCaptureThread {
 
         Self {
             latest_bgra,
+            thread_id,
             rect,
             stop,
             mag_working,
         }
+    }
+
+    fn wake(&self) {
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+        let id = self.thread_id.load(Ordering::Acquire);
+        if id != 0 {
+            unsafe { let _ = PostThreadMessageW(id, WM_NULL, WPARAM(0), LPARAM(0)); }
+        }
+    }
+
+    pub fn set_interval(&self, ms: u32) {
+        if self.rect.interval_ms.swap(ms, Ordering::AcqRel) != ms {
+            self.wake();
+        }
+    }
+
+    pub fn has_update(&self, gpu: &BackdropGpuPipeline) -> bool {
+        self.latest_bgra.try_lock().is_ok_and(|frame| frame.0 != gpu.last_uploaded_rev)
     }
 
     pub fn is_live_working(&self) -> bool {
@@ -415,7 +448,8 @@ impl BackdropCaptureThread {
 
 impl Drop for BackdropCaptureThread {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
+        self.wake();
         Self::mark_clean();
     }
 }
@@ -524,7 +558,7 @@ impl BackdropGpuPipeline {
         capture: &BackdropCaptureThread,
     ) {
         let changed = capture.try_read_latest(&mut self.last_uploaded_rev, &mut self.scratch_bgra);
-        if !changed && self.last_uploaded_rev > 1 {
+        if !changed && self.last_uploaded_rev > 0 {
             return;
         }
         if changed || self.last_uploaded_rev == 0 {

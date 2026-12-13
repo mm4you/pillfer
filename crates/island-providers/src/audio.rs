@@ -3,15 +3,15 @@ use island_core::{AppAudioSession, AudioState, IslandCommand, IslandEvent};
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use island_core::ProviderActivity;
+use crossbeam_channel::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AudioSessionStateActive,
     IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, WAVEFORMATEX, eConsole, eRender,
+    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -21,10 +21,19 @@ use windows::Win32::System::Threading::{
 };
 use windows_core::{GUID, Interface, PWSTR};
 
+fn audio_interval(activity: ProviderActivity) -> Duration {
+    Duration::from_millis(match activity {
+        ProviderActivity::Parked => 5000,
+        ProviderActivity::Idle => 2000,
+        ProviderActivity::Mixer => 400,
+        _ => 650,
+    })
+}
+
 pub fn spawn_audio_workers(
     event_tx: Sender<IslandEvent>,
     cmd_rx: Receiver<IslandCommand>,
-    is_playing_flag: Arc<AtomicBool>,
+    spectrum: Receiver<bool>,
 ) {
     // 1) CoreAudio master + per-app session controller thread
     let tx_core = event_tx.clone();
@@ -42,12 +51,37 @@ pub fn spawn_audio_workers(
             };
 
             let mut last_poll = Instant::now() - Duration::from_secs(5);
+            let mut activity = ProviderActivity::Idle;
             let mut last_vol = -1.0f32;
             let mut last_muted = false;
+            let mut last_mic = None;
+            let mut last_inventory = None;
+            let mut inventory_at = Instant::now();
 
             loop {
-                while let Ok(cmd) = cmd_rx.try_recv() {
+                let delay = audio_interval(activity).saturating_sub(last_poll.elapsed());
+                let cmd = match cmd_rx.recv_timeout(delay) {
+                    Ok(cmd) => Some(cmd),
+                    Err(RecvTimeoutError::Timeout) => None,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                };
+                for cmd in cmd.into_iter().chain(cmd_rx.try_iter()) {
                     match cmd {
+                        IslandCommand::SetActivity(next) => {
+                            if next == ProviderActivity::Mixer {
+                                inventory_at = Instant::now();
+                                last_poll = Instant::now() - Duration::from_secs(5);
+                            }
+                            activity = next;
+                        }
+                        IslandCommand::SetAudioOutput(id) => {
+                            let result = crate::audio_output::switch(&enumerator, &id).map_err(|err| {
+                                tracing::warn!("Audio output switch failed: {err}");
+                            });
+                            let _ = tx_core.send(IslandEvent::OutputSwitched(result));
+                            last_poll = Instant::now() - Duration::from_secs(5);
+                            inventory_at = Instant::now();
+                        }
                         IslandCommand::SetMasterVolume(v) => {
                             let clamped = v.clamp(0.0, 1.0);
                             if let Some(ep) = default_endpoint_volume(&enumerator) {
@@ -62,6 +96,15 @@ pub fn spawn_audio_workers(
                                     muted,
                                 });
                             }
+                        }
+                        IslandCommand::ToggleMic | IslandCommand::SetMicMuted(_) => {
+                            let action = match cmd {
+                                IslandCommand::SetMicMuted(value) => MicAction::Set(value),
+                                _ => MicAction::Toggle,
+                            };
+                            let muted = microphone(&enumerator, action);
+                            last_mic = muted;
+                            let _ = tx_core.send(IslandEvent::MicUpdated { muted, feedback: true });
                         }
                         IslandCommand::ToggleMasterMute => {
                             if let Some(ep) = default_endpoint_volume(&enumerator) {
@@ -86,8 +129,13 @@ pub fn spawn_audio_workers(
                     }
                 }
 
-                if last_poll.elapsed() >= Duration::from_millis(650) {
+                if last_poll.elapsed() >= audio_interval(activity) {
                     last_poll = Instant::now();
+                    let mic = microphone(&enumerator, MicAction::Read);
+                    if last_mic != mic {
+                        last_mic = mic;
+                        let _ = tx_core.send(IslandEvent::MicUpdated { muted: mic, feedback: false });
+                    }
                     let (vol, muted) = default_endpoint_volume(&enumerator)
                         .map(|ep| unsafe {
                             (
@@ -103,6 +151,18 @@ pub fn spawn_audio_workers(
                         let _ = tx_core.send(IslandEvent::MasterAudioUpdated { volume: vol, muted });
                     }
 
+                    if activity != ProviderActivity::Mixer {
+                        continue;
+                    }
+                    if Instant::now() >= inventory_at {
+                        inventory_at = Instant::now() + Duration::from_secs(1);
+                        if let Ok(list) = crate::audio_output::enumerate(&enumerator) {
+                            if last_inventory.as_ref() != Some(&list) {
+                                last_inventory = Some(list.clone());
+                                let _ = tx_core.send(IslandEvent::OutputsUpdated(list));
+                            }
+                        }
+                    }
                     let sessions = read_app_sessions(&enumerator);
                     let _ = tx_core.send(IslandEvent::AudioSessionsUpdated(AudioState {
                         master_volume: vol,
@@ -112,7 +172,6 @@ pub fn spawn_audio_workers(
                     }));
                 }
 
-                std::thread::sleep(Duration::from_millis(35));
             }
         })
         .ok();
@@ -124,9 +183,63 @@ pub fn spawn_audio_workers(
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            run_loopback_fft_loop(event_tx, is_playing_flag);
+            run_loopback_fft_loop(event_tx, spectrum);
         })
         .ok();
+}
+
+// Resolve the default endpoint for every operation so a headset change never
+// causes us to apply a stale cached mute state to a different microphone.
+enum MicAction { Read, Toggle, Set(bool) }
+
+fn microphone(enumerator: &IMMDeviceEnumerator, action: MicAction) -> Option<bool> {
+    let device = unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) }.ok()?;
+    let ep = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.ok()?;
+    mic_state(action,
+        || unsafe { ep.GetMute() }.ok().map(|b| b.as_bool()),
+        |mute| unsafe { ep.SetMute(mute, &GUID::zeroed()) }.ok())
+}
+
+fn mic_state(action: MicAction, read: impl Fn() -> Option<bool>, write: impl FnOnce(bool) -> Option<()>) -> Option<bool> {
+    let muted = read()?;
+    let desired = match action {
+        MicAction::Read => return Some(muted),
+        MicAction::Toggle => !muted,
+        MicAction::Set(value) if value == muted => return Some(muted),
+        MicAction::Set(value) => value,
+    };
+    write(desired)?;
+    read().filter(|value| *value == desired)
+}
+
+#[cfg(test)]
+#[test]
+fn mic_requires_verified_state_and_never_writes_on_failed_read() {
+    use std::cell::Cell;
+    let state = Cell::new(false);
+    let read = || Some(state.get());
+    for expected in [true, false] {
+        assert_eq!(mic_state(MicAction::Toggle, read, |next| Some(state.set(next))), Some(expected));
+    }
+    assert_eq!(mic_state(MicAction::Toggle, read, |_| Some(())), None);
+    assert_eq!(mic_state(MicAction::Toggle, || None, |_| panic!()), None);
+    assert_eq!(mic_state(MicAction::Read, read, |_| panic!()), Some(false));
+    state.set(true);
+    assert_eq!(mic_state(MicAction::Set(true), read, |_| panic!()), Some(true));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads the Windows default microphone mute state without recording or changing it"]
+fn live_mic_read_only() {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let available = microphone(&enumerator, MicAction::Read).is_some();
+        drop(enumerator);
+        windows::Win32::System::Com::CoUninitialize();
+        assert!(available, "No readable default microphone");
+    }
 }
 
 fn default_endpoint_volume(enumerator: &IMMDeviceEnumerator) -> Option<IAudioEndpointVolume> {
@@ -208,7 +321,7 @@ fn set_app_session_volume(enumerator: &IMMDeviceEnumerator, target_pid: u32, vol
     }
 }
 
-fn process_name(pid: u32) -> Option<String> {
+pub fn process_name(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 260];
     let mut len = buf.len() as u32;
@@ -224,7 +337,7 @@ fn process_name(pid: u32) -> Option<String> {
     Some(file.strip_suffix(".exe").unwrap_or(file).to_string())
 }
 
-fn run_loopback_fft_loop(event_tx: Sender<IslandEvent>, is_playing_flag: Arc<AtomicBool>) {
+fn run_loopback_fft_loop(event_tx: Sender<IslandEvent>, spectrum: Receiver<bool>) {
     let Ok(enumerator): windows_core::Result<IMMDeviceEnumerator> =
         (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
     else {
@@ -238,43 +351,51 @@ fn run_loopback_fft_loop(event_tx: Sender<IslandEvent>, is_playing_flag: Arc<Ato
         .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (FFT_N - 1) as f32).cos()))
         .collect();
     let mut ring = vec![0.0f32; FFT_N];
-    let mut ring_pos = 0usize;
-    let mut smoothed = [0.0f32; 24];
+    let mut buf = vec![Complex::default(); FFT_N];
+    let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
+    let mut enabled = false;
 
     loop {
-        if !is_playing_flag.load(Ordering::Relaxed) {
-            if smoothed.iter().any(|&v| v > 0.01) {
-                for v in &mut smoothed {
-                    *v *= 0.7;
-                    if *v < 0.01 {
-                        *v = 0.0;
-                    }
-                }
-                let _ = event_tx.send(IslandEvent::SpectrumUpdated(smoothed));
-            }
-            std::thread::sleep(Duration::from_millis(120));
+        if !enabled {
+            let Ok(next) = spectrum.recv() else { return };
+            enabled = next;
+        }
+        for next in spectrum.try_iter() {
+            enabled = next;
+        }
+        if !enabled {
             continue;
         }
-
+        let mut ring_pos = 0usize;
+        ring.fill(0.0);
+        let mut smoothed = [0.0f32; 24];
         let Some((client, capture, sample_rate, channels, is_float)) = init_loopback(&enumerator)
         else {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };
-        let _ = unsafe { client.Start() };
+        if unsafe { client.Start() }.is_err() {
+            std::thread::sleep(Duration::from_millis(500));
+            continue;
+        }
 
-        while is_playing_flag.load(Ordering::Relaxed) {
+        'capture: while enabled {
             let mut got_audio = false;
             loop {
                 let mut ptr: *mut u8 = std::ptr::null_mut();
                 let mut frames = 0u32;
                 let mut flags = 0u32;
                 let hr = unsafe { capture.GetBuffer(&mut ptr, &mut frames, &mut flags, None, None) };
-                if hr.is_err() || frames == 0 {
+                if hr.is_err() {
+                    break 'capture;
+                }
+                if frames == 0 {
                     break;
                 }
                 got_audio = true;
-                if (flags & 0x2) == 0 && !ptr.is_null() {
+                if (flags & 0x2) != 0 || ptr.is_null() {
+                    ring.fill(0.0);
+                } else {
                     let ch = channels.max(1) as usize;
                     if is_float {
                         let samples = unsafe {
@@ -300,13 +421,10 @@ fn run_loopback_fft_loop(event_tx: Sender<IslandEvent>, is_playing_flag: Arc<Ato
             }
 
             if got_audio {
-                let mut buf: Vec<Complex<f32>> = (0..FFT_N)
-                    .map(|i| {
-                        let s = ring[(ring_pos + i) % FFT_N];
-                        Complex::new(s * hann[i], 0.0)
-                    })
-                    .collect();
-                fft.process(&mut buf);
+                for (i, sample) in buf.iter_mut().enumerate() {
+                    *sample = Complex::new(ring[(ring_pos + i) % FFT_N] * hann[i], 0.0);
+                }
+                fft.process_with_scratch(&mut buf, &mut scratch);
 
                 let sr = sample_rate.max(8000) as f32;
                 let min_f = 45.0f32;
@@ -329,10 +447,19 @@ fn run_loopback_fft_loop(event_tx: Sender<IslandEvent>, is_playing_flag: Arc<Ato
                 }
                 let _ = event_tx.send(IslandEvent::SpectrumUpdated(smoothed));
             }
-            std::thread::sleep(Duration::from_millis(28));
+            match spectrum.recv_timeout(Duration::from_millis(28)) {
+                Ok(next) => enabled = next,
+                Err(RecvTimeoutError::Disconnected) => enabled = false,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
         }
 
         let _ = unsafe { client.Stop() };
+        let _ = event_tx.send(IslandEvent::SpectrumUpdated([0.0; 24]));
+        if enabled {
+            // Device invalidated. Back off before reopening the default endpoint.
+            std::thread::sleep(Duration::from_millis(500));
+        }
     }
 }
 
@@ -365,4 +492,17 @@ fn init_loopback(
     init_res.ok()?;
     let capture: IAudioCaptureClient = unsafe { client.GetService() }.ok()?;
     Some((client, capture, sample_rate, channels, is_float))
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn mixer_polls_fastest_and_hidden_overlay_backs_off() {
+        use ProviderActivity::*;
+        assert!(audio_interval(Mixer) < audio_interval(Active));
+        assert!(audio_interval(Spectrum) < audio_interval(Idle));
+        assert!(audio_interval(Idle) < audio_interval(Parked));
+    }
 }

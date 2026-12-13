@@ -1,16 +1,17 @@
+mod audio_output;
 pub mod agents;
 pub mod audio;
 pub mod brightness;
 pub mod clipboard;
 pub mod lyrics;
 pub mod media;
+pub mod notifications;
 pub mod ocr;
 pub mod system;
 
 use crossbeam_channel::{Receiver, Sender};
 use island_core::{IslandCommand, IslandEvent};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use island_core::ProviderActivity;
 
 pub struct ProviderHandles {
     pub cmd_tx: Sender<IslandCommand>,
@@ -29,17 +30,17 @@ pub fn start_all_providers(hook_port: u16, event_tx: Sender<IslandEvent>) -> Pro
         .build()
         .expect("Failed to build Tokio runtime for providers");
 
-    let is_playing = Arc::new(AtomicBool::new(false));
+    let (fft_tx, fft_rx) = crossbeam_channel::unbounded();
+    let (system_tx, system_rx) = crossbeam_channel::unbounded();
     let rt_handle = rt.handle().clone();
 
     media::spawn_media_worker(
         event_tx.clone(),
         media_rx,
         rt_handle,
-        Arc::clone(&is_playing),
     );
-    audio::spawn_audio_workers(event_tx.clone(), audio_rx, is_playing);
-    system::spawn_system_watcher(event_tx.clone());
+    audio::spawn_audio_workers(event_tx.clone(), audio_rx, fft_rx);
+    system::spawn_system_watcher(event_tx.clone(), system_rx);
     clipboard::spawn_clipboard_watcher(event_tx.clone());
     agents::spawn_agent_workers(hook_port, event_tx.clone(), agent_rx);
     spawn_misc_worker(event_tx, misc_rx);
@@ -49,7 +50,7 @@ pub fn start_all_providers(hook_port: u16, event_tx: Sender<IslandEvent>) -> Pro
         .name("pillfer-cmd-router".into())
         .spawn(move || {
             let _keep_rt_alive = rt;
-            route_commands(cmd_rx, media_tx, audio_tx, agent_tx, misc_tx);
+            route_commands(cmd_rx, media_tx, audio_tx, agent_tx, misc_tx, fft_tx, system_tx);
         })
         .ok();
 
@@ -68,21 +69,17 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>)
                         let st = brightness::set_brightness(lvl);
                         let _ = event_tx.send(IslandEvent::BrightnessUpdated(st));
                     }
+                    IslandCommand::CopyImage(image) => {
+                        let result = clipboard::write_clipboard_image(&image);
+                        let _ = event_tx.send(IslandEvent::ClipboardWritten(result.is_ok()));
+                    }
                     IslandCommand::CopyText(text) => {
-                        if let Err(e) = clipboard::write_clipboard_text(&text) {
-                            tracing::warn!("CopyText failed: {e}");
-                        }
+                        let result = clipboard::write_clipboard_text(&text);
+                        let _ = event_tx.send(IslandEvent::ClipboardWritten(result.is_ok()));
                     }
                     IslandCommand::CopyFiles(paths) => {
-                        let count = paths.len();
-                        if let Err(e) = clipboard::write_clipboard_files(&paths) {
-                            tracing::warn!("CopyFiles failed: {e}");
-                        } else {
-                            let _ = event_tx.send(IslandEvent::Toast {
-                                title: "Copied File".into(),
-                                body: format!("{count} item(s) ready to paste"),
-                            });
-                        }
+                        let result = clipboard::write_clipboard_files(&paths);
+                        let _ = event_tx.send(IslandEvent::ClipboardWritten(result.is_ok()));
                     }
                     IslandCommand::RunOcrRect { x, y, w, h } => {
                         ocr::spawn_region_ocr(x, y, w, h, event_tx.clone());
@@ -105,16 +102,26 @@ fn route_commands(
     audio_tx: Sender<IslandCommand>,
     agent_tx: Sender<IslandCommand>,
     misc_tx: Sender<IslandCommand>,
+    fft_tx: Sender<bool>,
+    system_tx: Sender<ProviderActivity>,
 ) {
     while let Ok(cmd) = rx.recv() {
         match &cmd {
+            IslandCommand::SetActivity(activity) => {
+                let _ = fft_tx.send(*activity == ProviderActivity::Spectrum);
+                let _ = system_tx.send(*activity);
+                let _ = audio_tx.send(cmd);
+            }
             IslandCommand::MediaToggle
             | IslandCommand::MediaNext
             | IslandCommand::MediaPrev
             | IslandCommand::MediaSeekMs(_) => {
                 let _ = media_tx.send(cmd);
             }
-            IslandCommand::SetMasterVolume(_)
+            IslandCommand::SetAudioOutput(_)
+            | IslandCommand::SetMasterVolume(_)
+            | IslandCommand::SetMicMuted(_)
+            | IslandCommand::ToggleMic
             | IslandCommand::ToggleMasterMute
             | IslandCommand::SetAppVolume { .. } => {
                 let _ = audio_tx.send(cmd);
@@ -123,6 +130,7 @@ fn route_commands(
                 let _ = agent_tx.send(cmd);
             }
             IslandCommand::SetBrightness(_)
+            | IslandCommand::CopyImage(_)
             | IslandCommand::CopyText(_)
             | IslandCommand::CopyFiles(_)
             | IslandCommand::RunOcrRect { .. }

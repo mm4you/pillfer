@@ -22,7 +22,32 @@ pub enum ToolsSubTab {
     Shelf,
     Clips,
     Focus,
+    Notes,
     Palette,
+}
+
+/// Each list retains its own position when switching tools.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolPage(usize);
+
+impl ToolPage {
+    pub const ROWS: usize = 3;
+
+    pub fn count(len: usize) -> usize {
+        len.div_ceil(Self::ROWS).max(1)
+    }
+
+    pub fn index(self) -> usize {
+        self.0
+    }
+
+    pub fn offset(self) -> usize {
+        self.0 * Self::ROWS
+    }
+
+    pub fn advance(&mut self, delta: i32, len: usize) {
+        self.0 = self.0.saturating_add_signed(delta as isize).min(Self::count(len) - 1);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,11 +59,20 @@ pub struct ShelfItem {
 }
 
 #[derive(Debug, Clone)]
+pub struct ClipImage {
+    pub dib: Vec<u8>,
+    pub v5: bool,
+    pub thumbnail: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone)]
 pub struct ClipEntry {
     pub id: u64,
     pub preview: String,
     pub full_text: String,
-    pub is_image: bool,
+    pub image: Option<std::sync::Arc<ClipImage>>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,9 +186,11 @@ pub enum BuiltinCmd {
     ToggleMaterial,
     ToggleVinyl,
     TriggerOcr,
+    OpenNotes,
     OpenShelf,
     OpenClips,
     TogglePomodoro,
+    OpenQuickActions,
     OpenSettings,
     OpenTerminal,
     OpenExplorer,
@@ -277,6 +313,7 @@ pub struct PrivacyState {
 
 #[derive(Debug, Clone)]
 pub struct BtDeviceBattery {
+    pub container: Option<u128>,
     pub name: String,
     pub percent: u8,
 }
@@ -381,5 +418,37 @@ mod tests {
         assert!(p.finished_flash > 1.0);
         p.reset();
         assert_eq!(p.remaining_secs, 60);
+    }
+}
+
+#[cfg(test)]
+mod tool_page_tests {
+    use super::ToolPage;
+
+    #[test]
+    fn every_stored_item_is_reachable() {
+        for len in 1..=18 {
+            let mut page = ToolPage::default();
+            let mut seen = Vec::new();
+            for _ in 0..ToolPage::count(len) {
+                seen.extend((0..len).skip(page.offset()).take(ToolPage::ROWS));
+                page.advance(1, len);
+            }
+            assert_eq!(seen, (0..len).collect::<Vec<_>>());
+            assert!(page.offset() < len);
+        }
+    }
+
+    #[test]
+    fn shrinking_lists_and_large_scroll_deltas_are_clamped() {
+        let mut page = ToolPage::default();
+        page.advance(100, 12);
+        assert_eq!(page.index(), 3);
+        page.advance(0, 4);
+        assert_eq!(page.index(), 1);
+        page.advance(-100, 4);
+        assert_eq!(page.index(), 0);
+        page.advance(1, 0);
+        assert_eq!(page.index(), 0);
     }
 }

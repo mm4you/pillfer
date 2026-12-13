@@ -1,3 +1,5 @@
+mod drop_target;
+mod monitors;
 pub mod fullscreen;
 pub mod region_picker;
 pub mod tab_guard;
