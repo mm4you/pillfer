@@ -1,8 +1,14 @@
-use anyhow::Result;
-use image::{ImageDecoder, codecs::bmp::BmpDecoder};
-use island_core::ClipImage;
+use anyhow::{Result, ensure};
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
+use image::{GenericImageView, ImageDecoder, Rgb, RgbaImage, codecs::bmp::BmpDecoder};
+use island_core::{ClipImage, ClipPixels};
+use sha2::{Digest, Sha256};
 use island_core::{ClipEntry, IslandEvent};
-use std::{io::Cursor, sync::Arc};
+use std::{
+    borrow::Cow,
+    io::{Cursor, Read, Write},
+    sync::Arc,
+};
 use windows::Win32::Foundation::{GlobalFree, HWND};
 use windows::Win32::System::{DataExchange::AddClipboardFormatListener, Memory::GlobalSize};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -252,7 +258,94 @@ fn read_block(format: u32, limit: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn decode_image(dib: Vec<u8>, v5: bool) -> Option<(String, Arc<ClipImage>)> {
+fn store_dib(dib: Vec<u8>) -> ClipPixels {
+    // Small or poorly compressible images do not benefit from allocating a decoder.
+    let maximum = (dib.len() * 7 / 8).min(8 * 1024 * 1024);
+    if dib.len() >= 128 * 1024 {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
+        for chunk in dib.chunks(64 * 1024) {
+            if encoder.write_all(chunk).is_err() || encoder.get_ref().len() > maximum {
+                return ClipPixels::Raw(dib);
+            }
+        }
+        if let Ok(mut bytes) = encoder.finish() && bytes.len() <= maximum {
+            bytes.shrink_to_fit();
+            return ClipPixels::Compressed { bytes, original_len: dib.len() };
+        }
+    }
+    ClipPixels::Raw(dib)
+}
+
+fn read_dib(pixels: &ClipPixels) -> Result<Cow<'_, [u8]>> {
+    match pixels {
+        ClipPixels::Raw(bytes) => Ok(Cow::Borrowed(bytes)),
+        ClipPixels::Compressed { bytes, original_len } => {
+            ensure!(*original_len <= MAX_BYTES, "Clipboard DIB is too large");
+            let mut dib = Vec::new();
+            ZlibDecoder::new(bytes.as_slice()).take(*original_len as u64 + 1).read_to_end(&mut dib)?;
+            ensure!(dib.len() == *original_len, "Clipboard DIB size mismatch");
+            Ok(Cow::Owned(dib))
+        }
+    }
+}
+
+struct DibRgb<'a> {
+    pixels: &'a [u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    bytes_per_pixel: usize,
+    top_down: bool,
+}
+
+impl GenericImageView for DibRgb<'_> {
+    type Pixel = Rgb<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        let row = if self.top_down { y } else { self.height - 1 - y };
+        let offset = row as usize * self.stride + x as usize * self.bytes_per_pixel;
+        Rgb([self.pixels[offset + 2], self.pixels[offset + 1], self.pixels[offset]])
+    }
+}
+
+fn thumbnail_from_rgb_dib(dib: &[u8], width: u32, height: u32) -> Option<RgbaImage> {
+    let field = |offset: usize| Some(u32::from_le_bytes(dib.get(offset..offset + 4)?.try_into().ok()?));
+    let header = field(0)? as usize;
+    let layout = field(12)?;
+    let planes = layout as u16;
+    let bits = layout >> 16;
+    // The indexed, compressed, bitfield and color-profile formats stay on the
+    // general decoder. In BI_RGB, the high byte of a 32-bit pixel is unused.
+    if !matches!(header, 40 | 108 | 124) || planes != 1
+        || !matches!(bits, 24 | 32) || field(16)? != 0 || field(32)? != 0
+        || (header == 124 && (field(112)? != 0 || field(116)? != 0))
+    {
+        return None;
+    }
+    let bytes_per_pixel = (bits / 8) as usize;
+    let stride = (width as usize).checked_mul(bytes_per_pixel)?.next_multiple_of(4);
+    let end = header.checked_add(stride.checked_mul(height as usize)?)?;
+    let rgb = DibRgb {
+        pixels: dib.get(header..end)?,
+        width,
+        height,
+        stride,
+        bytes_per_pixel,
+        top_down: (field(8)? as i32) < 0,
+    };
+
+    // Use the same filter and output dimensions as DynamicImage::thumbnail.
+    let scale = 64.0 / f64::from(width.max(height));
+    let scaled = |n| ((f64::from(n) * scale).round() as u32).max(1);
+    let thumbnail = image::imageops::thumbnail(&rgb, scaled(width), scaled(height));
+    Some(image::DynamicImage::ImageRgb8(thumbnail).into_rgba8())
+}
+
+fn decode_image(dib: Vec<u8>, v5: bool, digest: [u8; 32]) -> Option<(String, Arc<ClipImage>)> {
     if dib.len() > MAX_BYTES {
         return None;
     }
@@ -261,12 +354,15 @@ fn decode_image(dib: Vec<u8>, v5: bool) -> Option<(String, Arc<ClipImage>)> {
     if w == 0 || h == 0 || w.max(h) > 16384 || w.checked_mul(h)? > 16_777_216 {
         return None;
     }
-    let img = image::DynamicImage::from_decoder(decoder).ok()?;
-    let thumb = img.thumbnail(64, 64).to_rgba8();
+    let thumb = match thumbnail_from_rgb_dib(&dib, w, h) {
+        Some(thumb) => thumb,
+        None => image::DynamicImage::from_decoder(decoder).ok()?.thumbnail(64, 64).into_rgba8(),
+    };
     Some((
         format!("{w} × {h}"),
         Arc::new(ClipImage {
-            dib,
+            pixels: store_dib(dib),
+            digest,
             v5,
             width: thumb.width(),
             height: thumb.height(),
@@ -276,9 +372,10 @@ fn decode_image(dib: Vec<u8>, v5: bool) -> Option<(String, Arc<ClipImage>)> {
 }
 
 fn push_image(history: &mut Vec<ClipEntry>, next_id: &mut u64, dib: Vec<u8>, v5: bool) -> bool {
+    let digest: [u8; 32] = Sha256::digest(&dib).into();
     if let Some(pos) = history
         .iter()
-        .position(|c| c.image.as_ref().is_some_and(|i| i.dib == dib && i.v5 == v5))
+        .position(|c| c.image.as_ref().is_some_and(|i| i.digest == digest && i.v5 == v5))
     {
         if pos == 0 {
             return false;
@@ -286,7 +383,7 @@ fn push_image(history: &mut Vec<ClipEntry>, next_id: &mut u64, dib: Vec<u8>, v5:
         history[..=pos].rotate_right(1);
         return true;
     }
-    let Some((preview, image)) = decode_image(dib, v5) else {
+    let Some((preview, image)) = decode_image(dib, v5, digest) else {
         return false;
     };
     history.insert(
@@ -306,14 +403,15 @@ fn push_image(history: &mut Vec<ClipEntry>, next_id: &mut u64, dib: Vec<u8>, v5:
             return true;
         };
         count += 1;
-        bytes += img.dib.len();
+        bytes += img.pixels.retained_bytes() + img.thumbnail.capacity();
         count <= 6 && bytes <= MAX_BYTES
     });
     true
 }
 
 pub fn write_clipboard_image(image: &ClipImage) -> Result<()> {
-    write_bytes(if image.v5 { CF_DIBV5 } else { CF_DIB }, &image.dib)
+    let dib = read_dib(&image.pixels)?;
+    write_bytes(if image.v5 { CF_DIBV5 } else { CF_DIB }, &dib)
 }
 
 pub fn write_clipboard_text(text: &str) -> Result<()> {
@@ -436,7 +534,7 @@ mod tests {
             let data = sample(n, n % 2 == 0);
             assert!(push_image(&mut hist, &mut id, data.clone(), n % 2 == 0));
             let img = hist[0].image.as_ref().unwrap();
-            assert_eq!(img.dib, data);
+            assert_eq!(read_dib(&img.pixels).unwrap().as_ref(), data);
             assert_eq!(&img.thumbnail[..4], &[n, 2, 1, 255]);
             assert!(!push_image(&mut hist, &mut id, data, n % 2 == 0));
         }
@@ -446,10 +544,72 @@ mod tests {
         assert_eq!(hist[0].id, 6);
     }
     #[test]
+    fn large_screen_capture_is_compact_and_restores_original_dib() {
+        let (w, h) = (1920u32, 1080u32);
+        let mut original = sample(10, false);
+        original[4..8].copy_from_slice(&w.to_le_bytes());
+        original[8..12].copy_from_slice(&h.to_le_bytes());
+        original.resize(40 + (w * h * 3) as usize, 0);
+        let stride = (w * 3) as usize;
+        for row in 0..h as usize {
+            let shade = (row / 120) as u8;
+            original[40 + row * stride..40 + (row + 1) * stride].fill(shade);
+        }
+        let mut history = Vec::new();
+        let mut id = 1;
+        assert!(push_image(&mut history, &mut id, original.clone(), false));
+        let image = history[0].image.as_ref().unwrap();
+        assert!(matches!(image.pixels, ClipPixels::Compressed { .. }));
+        assert!(image.pixels.retained_bytes() < original.len() / 10);
+        assert_eq!(read_dib(&image.pixels).unwrap().as_ref(), original);
+        eprintln!("DIB {} bytes -> retained {} bytes", original.len(), image.pixels.retained_bytes());
+        assert!(!push_image(&mut history, &mut id, original, false));
+    }
+
+    #[test]
+    fn borrowed_dib_thumbnail_matches_the_full_decoder() {
+        let (w, h) = (97u32, 79u32);
+        for (bits, header_len) in [(24u16, 40usize), (24, 124), (32, 40), (32, 124)] {
+            for top_down in [false, true] {
+                let stride = (w as usize * usize::from(bits / 8)).next_multiple_of(4);
+                let mut dib = vec![0u8; header_len + stride * h as usize];
+                dib[..4].copy_from_slice(&(header_len as u32).to_le_bytes());
+                dib[4..8].copy_from_slice(&w.to_le_bytes());
+                let signed_height = if top_down { -(h as i32) } else { h as i32 };
+                dib[8..12].copy_from_slice(&signed_height.to_le_bytes());
+                dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+                dib[14..16].copy_from_slice(&bits.to_le_bytes());
+                for (i, byte) in dib[header_len..].iter_mut().enumerate() {
+                    *byte = (i % 251) as u8;
+                }
+                let decoder = BmpDecoder::new_without_file_header(Cursor::new(&dib)).unwrap();
+                let full = image::DynamicImage::from_decoder(decoder)
+                    .unwrap().thumbnail(64, 64).into_rgba8();
+                assert_eq!(thumbnail_from_rgb_dib(&dib, w, h).unwrap(), full);
+                assert!(thumbnail_from_rgb_dib(&dib[..dib.len() - 1], w, h).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn incompressible_data_keeps_its_original_buffer() {
+        let mut seed = 0x3715f32eu32;
+        let original: Vec<u8> = (0..256 * 1024).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        }).collect();
+        let stored = store_dib(original.clone());
+        assert!(matches!(stored, ClipPixels::Raw(_)));
+        assert_eq!(read_dib(&stored).unwrap().as_ref(), original);
+    }
+
+    #[test]
     fn invalid_dib_is_skipped() {
-        assert!(decode_image(vec![1; 12], false).is_none());
+        assert!(decode_image(vec![1; 12], false, [0; 32]).is_none());
         let mut big = sample(1, false);
         big[4..8].copy_from_slice(&20000u32.to_le_bytes());
-        assert!(decode_image(big, false).is_none());
+        assert!(decode_image(big, false, [0; 32]).is_none());
     }
 }

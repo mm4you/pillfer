@@ -159,16 +159,22 @@ float4 main(float4 sv_pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
     float2 uv_g = backdropUV(p + disp_g);
     float2 uv_b = backdropUV(p + disp_b);
 
-    float3 clear_rgb = float3(
-        t_backdrop_clear.Sample(s_linear, uv_r).r,
-        t_backdrop_clear.Sample(s_linear, uv_g).g,
-        t_backdrop_clear.Sample(s_linear, uv_b).b
-    );
-    float3 frost_rgb = float3(
-        t_backdrop_frost.Sample(s_linear, uv_r).r,
-        t_backdrop_frost.Sample(s_linear, uv_g).g,
-        t_backdrop_frost.Sample(s_linear, uv_b).b
-    );
+    float3 clear_rgb = 0.0;
+    float3 frost_rgb = 0.0;
+    [branch]
+    if (lighting.w < 1.0)
+    {
+        clear_rgb = float3(
+            t_backdrop_clear.Sample(s_linear, uv_r).r,
+            t_backdrop_clear.Sample(s_linear, uv_g).g,
+            t_backdrop_clear.Sample(s_linear, uv_b).b
+        );
+        frost_rgb = float3(
+            t_backdrop_frost.Sample(s_linear, uv_r).r,
+            t_backdrop_frost.Sample(s_linear, uv_g).g,
+            t_backdrop_frost.Sample(s_linear, uv_b).b
+        );
+    }
 
     float rim_clarity = pow(1.0 - t, 1.55);
     float3 glass_rgb = lerp(frost_rgb, clear_rgb, rim_clarity * 0.90);

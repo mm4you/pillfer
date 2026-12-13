@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+
+PackageIdentifier: mm4you.pillfer
+PackageVersion: 0.2.9
+PackageLocale: en-US
+Publisher: Nhut Khang
+PublisherUrl: https://github.com/mm4you
+PublisherSupportUrl: https://github.com/mm4you/pillfer/issues
+PackageName: Pillfer
+PackageUrl: https://github.com/mm4you/pillfer
+License: MIT
+LicenseUrl: https://github.com/mm4you/pillfer/blob/v0.2.9/LICENSE
+ShortDescription: A Windows overlay for playback, quick notes, file shortcuts and system controls.
+ReleaseNotesUrl: https://github.com/mm4you/pillfer/releases/tag/v0.2.9
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

@@ -65,6 +65,8 @@ Có thể lọc theo tên ứng dụng trong `config.toml` rồi mở lại Pill
 
 Mặc định, danh sách chỉ tồn tại trong phiên hiện tại. Bật **Ghi nhớ** ở cuối kệ để lưu đường dẫn vào `%APPDATA%\Pillfer\shelf.json`. Khi mở lại, Pillfer bỏ qua file không còn ở vị trí cũ. Tắt **Ghi nhớ** để xóa danh sách đã lưu. Thao tác này không xóa file gốc.
 
+Chọn các tệp cần dùng rồi bấm **Chép đường dẫn** để sao chép mỗi đường dẫn trên một dòng. Khi chọn một tệp, **Mở thư mục** mở thư mục chứa tệp trong Explorer. **Nén ZIP** xử lý các tệp đã chọn ở chế độ nền, lưu ZIP cạnh tệp đứng đầu trong nhóm chọn và giữ nguyên các tệp gốc.
+
 ## Tab Hệ thống
 
 - **Viên thuốc / Tai thỏ** chuyển giữa thanh nổi và thanh sát cạnh trên.
@@ -75,6 +77,12 @@ Mặc định, danh sách chỉ tồn tại trong phiên hiện tại. Bật **G
 - **Khởi động** cho phép Pillfer mở cùng Windows.
 
 Cài đặt nằm trong `%APPDATA%\Pillfer\config.toml`. Để chỉnh bản dịch, đặt tệp `vi.toml` hoặc `en.toml` trong `%APPDATA%\Pillfer\locales`. Tham khảo [các chuỗi tiếng Việt](https://github.com/mm4you/pillfer/blob/main/locales/vi.toml) và giữ nguyên các tham số trong ngoặc nhọn. Chuyển ngôn ngữ rồi chuyển lại để nạp thay đổi.
+
+## Cập nhật Pillfer
+
+Mở **Hệ thống** hoặc menu khay để kiểm tra bản mới. Theo mặc định, bạn chọn **Cập nhật và khởi động lại** để áp dụng bản đã xác minh.
+
+Nếu muốn tải sẵn và tự áp dụng ở lần mở tiếp theo, đóng Pillfer rồi đặt `download_updates_in_background = true` trong `%APPDATA%\Pillfer\config.toml`.
 
 ## Chạy bản phát triển từ mã nguồn
 

@@ -54,6 +54,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
         interval_ms: Default::default(),
     };
     let mut renderer = Renderer::from_context(device, Default::default(), rect)?;
+    assert!(renderer.backdrop_gpu.is_none());
     if test_recovery {
         // Holding a real buffer reference makes DXGI reject ResizeBuffers.
         let held = renderer.dcomp.backbuffer_rtv.clone().unwrap();
@@ -118,8 +119,8 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         (false, false) => 306.,
                     },
                     height: match (expanded, notch) {
-                        (true, true) => 243.,
-                        (true, false) => 239.,
+                        (true, true) => 274.,
+                        (true, false) => 270.,
                         (false, true) => 30.,
                         (false, false) => 28.,
                     },
@@ -162,7 +163,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     },
                     mic_muted: Some(muted),
                     caffeine: Some(60),
-                    update_version: Some("v0.3.0-alpha.2"),
+                    update_version: Some("v0.2.10"),
                     download_percent: None,
                     battery: &Default::default(),
                     brightness: &Default::default(),
@@ -174,11 +175,12 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         size_bytes: 0,
                     }],
                     selected_files: &[],
+                    shelf_zip_busy: false,
                     drop_count: 0,
                     suction: None,
                     clips: &[],
-                    clocks: &Default::default(),
-                    reading: Default::default(),
+                    stopwatch_running: false,
+                    stopwatch_secs: 0,
                     pomodoro: &PomodoroState::new(25),
                     palette: &Default::default(),
                     toast: None,
@@ -191,9 +193,10 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     volume_hud_alpha: 0.,
                 };
                 render(&mut renderer, &snap, &mut zones)?;
+                assert_eq!(renderer.backdrop_gpu.is_some(), !muted);
                 let mut expected = vec![HitZoneId::MicMute(Some(muted)), HitZoneId::Caffeine];
                 if expanded {
-                    expected.push(HitZoneId::CheckUpdates);
+                    expected.extend([HitZoneId::CheckUpdates, HitZoneId::DeferUpdate, HitZoneId::SkipUpdate]);
                     expected.extend([30, 60, 120].map(HitZoneId::CaffeineDuration));
                 } else {
                     expected.push(HitZoneId::ToolsSubShelf);
@@ -202,7 +205,21 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                 if expanded {
                     let downloading = UiSnapshot { download_percent: Some(46), ..snap };
                     render(&mut renderer, &downloading, &mut zones)?;
-                    assert!(zones.iter().all(|zone| zone.id != HitZoneId::CheckUpdates));
+                    assert!(zones.iter().all(|zone| !matches!(zone.id, HitZoneId::CheckUpdates | HitZoneId::DeferUpdate | HitZoneId::SkipUpdate)));
+                    let shelf_snap = UiSnapshot {
+                        tab: ExpandedTab::Tools,
+                        tools_sub: ToolsSubTab::Shelf,
+                        selected_files: &[1],
+                        ..snap
+                    };
+                    render(&mut renderer, &shelf_snap, &mut zones)?;
+                    check_controls(&zones, &layout, &[HitZoneId::ShelfCopyPaths, HitZoneId::ShelfOpenFolder, HitZoneId::ShelfZip], 62., 18.);
+                    let zipping = UiSnapshot { shelf_zip_busy: true, ..shelf_snap };
+                    render(&mut renderer, &zipping, &mut zones)?;
+                    assert!(zones.iter().all(|zone| zone.id != HitZoneId::ShelfZip));
+                    let unselected = UiSnapshot { selected_files: &[], ..shelf_snap };
+                    render(&mut renderer, &unselected, &mut zones)?;
+                    assert!(zones.iter().all(|zone| !matches!(zone.id, HitZoneId::ShelfCopyPaths | HitZoneId::ShelfOpenFolder | HitZoneId::ShelfZip)));
                 }
                 let mut notes = island_core::notes::Notes::default();
                 for ch in ['A', 'B', 'C', 'D', 'E'] {
@@ -348,22 +365,15 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         "shelf",
                     )?;
                 }
-                let mut clocks = island_core::clocks::Clocks::default();
-                let now = std::time::Instant::now();
-                clocks.start(
-                    island_core::clocks::TimerSpec::parse("15m nghỉ").unwrap(),
-                    now,
-                );
-                clocks.stopwatch.toggle(now);
                 let time_layout = PillLayout {
                     width: notes_layout.width + if expanded { 0. } else { 164. },
-                    height: layout.height + if expanded { 54. } else { 0. },
+                    height: if expanded { if notch { 196. } else { 192. } } else { layout.height },
                     ..layout
                 };
                 let clock_snap = UiSnapshot {
                     tools_sub: ToolsSubTab::Focus,
-                    clocks: &clocks,
-                    reading: clocks.read(now + std::time::Duration::from_secs(2)),
+                    stopwatch_running: true,
+                    stopwatch_secs: 2,
                     layout: &time_layout,
                     ..note_snap
                 };
@@ -373,21 +383,20 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         &zones,
                         &time_layout,
                         &[
-                            HitZoneId::TimerToggle,
-                            HitZoneId::TimerClear,
                             HitZoneId::WatchToggle,
                             HitZoneId::WatchReset,
                         ],
                         50.,
                         23.,
                     );
+                    check_controls(&zones, &time_layout, &[HitZoneId::PomodoroAdjust(-1), HitZoneId::PomodoroAdjust(1)], 30., 22.);
                 } else {
                     assert_eq!(
                         zones
                             .iter()
                             .filter(|z| z.id == HitZoneId::OpenClocks)
                             .count(),
-                        2
+                        1
                     );
                     check_controls(
                         &zones,
@@ -396,6 +405,37 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         70.,
                         24.,
                     );
+                }
+                if expanded && !notch {
+                    let focus_layout = PillLayout { top_y: 12.0, ..time_layout };
+                    let focus_locale = island_core::i18n::Locale::load("vi", 0);
+                    let focus_preview = UiSnapshot { layout: &focus_layout, locale: &focus_locale, ..clock_snap };
+                    let name = if muted { "focus-obsidian" } else { "focus-glass" };
+                    preview(&renderer.dcomp, &mut renderer.ui_pass, &focus_preview, &mut zones, name)?;
+                    let vi = island_core::i18n::Locale::load("vi", 0);
+                    let notice = island_core::notification::Notice {
+                        id: 93,
+                        app_id: island_core::notification::PILLFER_UPDATE_APP_ID.into(),
+                        app: "Pillfer".into(),
+                        title: vi.t("update_current").into(),
+                        body: String::new(),
+                        created_ticks: 0,
+                    };
+                    let notice_layout = PillLayout {
+                        width: 356., height: 75., top_y: 12., ..layout
+                    };
+                    let notice_snap = UiSnapshot {
+                        mode: IslandMode::Idle,
+                        notice: Some(&notice),
+                        layout: &notice_layout,
+                        locale: &vi,
+                        ..snap
+                    };
+                    render(&mut renderer, &notice_snap, &mut zones)?;
+                    assert!(renderer.ui_pass.update_logo.is_some());
+                    assert!(zones.iter().any(|zone| zone.id == HitZoneId::DismissNotification(93)));
+                    let name = if muted { "update-obsidian" } else { "update-glass" };
+                    preview(&renderer.dcomp, &mut renderer.ui_pass, &notice_snap, &mut zones, name)?;
                 }
                 let art_media = MediaState {
                     active: true,
@@ -421,7 +461,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
         }
     }
     assert_eq!(renderer.capture_count(), 0);
-    assert_eq!(presented, 38);
+    assert_eq!(presented, 52);
     eprintln!(
         "Overlay: {presented} frames through render_frame, {retries} retries in {:?}",
         start.elapsed()

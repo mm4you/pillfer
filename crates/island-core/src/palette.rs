@@ -145,7 +145,7 @@ impl PaletteIndex {
             (OpenNotes, "cmd_notes", "notes todo task checklist ghi chu viec can lam nhac viec", "notes"),
             (OpenShelf, "cmd_shelf", "file shelf drop stash ke file giu tep", "shelf"),
             (OpenClips, "cmd_clips", "clipboard clips paste history lich su sao chep dan", "clips"),
-            (OpenClocks, "cmd_clocks", "stopwatch timer world clock bam gio hen gio mui gio dong ho the gioi", "focus"),
+            (OpenClocks, "cmd_clocks", "stopwatch focus bam gio tap trung", "focus"),
             (TogglePomodoro, "cmd_focus", "pomodoro focus start pause tap trung", "focus"),
             (TriggerOcr, "cmd_ocr", "ocr screenshot snip text capture quet chu chup man hinh", "ocr"),
             (OpenQuickActions, "cmd_quick_actions", "caffeine keep awake sleep chong ngu giu sang man hinh microphone mute tat mic bat mic micro", "system"),
@@ -198,16 +198,6 @@ impl PaletteIndex {
         if let Some(entry) = crate::conversion::parse(q,locale) {
             return vec![entry];
         }
-        if let Some(spec) = crate::clocks::TimerSpec::parse(q) {
-            let time = crate::clocks::duration_text(spec.seconds);
-            let name = if spec.label.is_empty() { locale.t("timer") } else { &spec.label };
-            return vec![PaletteEntry {
-                title: format!("{name} · {time}"),
-                subtitle: locale.t("timer_start").into(),
-                action: PaletteAction::StartTimer(spec),
-            }];
-        }
-
         if let Some(val) = eval_math(q) {
             let formatted = if (val.fract()).abs() < 1e-9 {
                 format!("{}", val.round() as i64)

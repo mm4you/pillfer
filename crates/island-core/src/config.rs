@@ -44,6 +44,8 @@ pub struct Config {
     pub vinyl_artwork: bool,
     pub magnetic_reach: bool,
     pub run_at_startup: bool,
+    pub skipped_update: Option<String>,
+    pub download_updates_in_background: bool,
     pub pomodoro_minutes: u32,
 }
 
@@ -74,6 +76,8 @@ impl Default for Config {
             vinyl_artwork: false,
             magnetic_reach: true,
             run_at_startup: false,
+            skipped_update: None,
+            download_updates_in_background: false,
             pomodoro_minutes: 25,
         }
     }
@@ -128,6 +132,8 @@ mod tests {
             material_mode: MaterialMode::Obsidian,
             glass_refraction_strength: 1.25,
             preferred_monitor: "DISPLAY2".into(),
+            skipped_update: Some("v0.2.9".into()),
+            download_updates_in_background: true,
             follow_mouse_monitor: true,
             ..Config::default()
         };
@@ -135,6 +141,11 @@ mod tests {
         let parsed: Config = toml::from_str(&s).unwrap();
         assert!(parsed.follow_mouse_monitor);
         assert_eq!(parsed.preferred_monitor, "DISPLAY2");
+        assert_eq!(parsed.skipped_update.as_deref(), Some("v0.2.9"));
+        let legacy: Config = toml::from_str("language = \"vi\"").unwrap();
+        assert_eq!(legacy.skipped_update, None);
+        assert!(parsed.download_updates_in_background);
+        assert!(!legacy.download_updates_in_background);
         assert_eq!(parsed.shape_mode, ShapeMode::MacBookNotch);
         assert_eq!(parsed.material_mode, MaterialMode::Obsidian);
         assert!((parsed.glass_refraction_strength - 1.25).abs() < 1e-5);

@@ -8,6 +8,14 @@ pub struct Notice {
     pub created_ticks: i64,
 }
 
+pub const PILLFER_UPDATE_APP_ID: &str = "pillfer-update";
+
+impl Notice {
+    pub fn is_pillfer_update(&self) -> bool {
+        self.app_id == PILLFER_UPDATE_APP_ID
+    }
+}
+
 pub fn accepts(allow: &[String], mute: &[String], app: &str, id: &str) -> bool {
     let app = app.trim().to_lowercase();
     let id = id.trim().to_lowercase();

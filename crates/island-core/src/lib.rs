@@ -19,7 +19,7 @@ pub use palette::{PaletteIndex, eval_math};
 pub use spring::Spring;
 pub use state::{
     AgentKind, AgentSession, AgentState, AgentStatus, AppAudioSession, AudioState, BatteryState,
-    BrightnessState, BtDeviceBattery, BuiltinCmd, ClipEntry, ClipImage, ExpandedTab, IslandMode, LyricLine,
+    BrightnessState, BtDeviceBattery, BuiltinCmd, ClipEntry, ClipImage, ClipPixels, ExpandedTab, IslandMode, LyricLine,
     MediaState, PaletteAction, PaletteEntry, PaletteState, PendingPermission, PomodoroState,
     PrivacyState, ShelfItem, ToastState, ToolPage, ToolsSubTab,
 };

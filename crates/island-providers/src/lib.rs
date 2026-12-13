@@ -1,6 +1,7 @@
 mod audio_output;
 mod lookup;
 mod snapshots;
+mod shelf_zip;
 pub use snapshots::Snapshots;
 pub mod agents;
 pub mod audio;
@@ -94,6 +95,31 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>,
                         let result = clipboard::write_clipboard_files(&paths);
                         let _ = event_tx.send(IslandEvent::ClipboardWritten(result.is_ok()));
                     }
+                    IslandCommand::ZipShelfFiles(paths) => {
+                        let tx = event_tx.clone();
+                        rt.spawn_blocking(move || {
+                            let result = shelf_zip::archive(paths).map_err(|error| {
+                                tracing::warn!("Could not create shelf archive: {error:#}");
+                            });
+                            let _ = tx.send(IslandEvent::ShelfArchiveFinished(result));
+                        });
+                    }
+                    IslandCommand::OpenShelfFolder(path) => {
+                        use std::os::windows::ffi::OsStrExt;
+                        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+                        use windows::core::{PCWSTR, w};
+                        if !path.is_dir() {
+                            let _ = event_tx.send(IslandEvent::ShelfFolderOpenFailed);
+                            continue;
+                        }
+                        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+                        let result = unsafe {
+                            ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), None, None, SW_SHOWNORMAL)
+                        };
+                        if result.0 as isize <= 32 {
+                            let _ = event_tx.send(IslandEvent::ShelfFolderOpenFailed);
+                        }
+                    }
                     IslandCommand::RunOcrRect { x, y, w, h } => {
                         ocr::spawn_region_ocr(x, y, w, h, event_tx.clone());
                     }
@@ -148,6 +174,8 @@ fn route_commands(
             | IslandCommand::Lookup(_, _)
             | IslandCommand::CopyText(_)
             | IslandCommand::CopyFiles(_)
+            | IslandCommand::OpenShelfFolder(_)
+            | IslandCommand::ZipShelfFiles(_)
             | IslandCommand::RunOcrRect { .. }
             | IslandCommand::SetStartup(_) => {
                 let _ = misc_tx.send(cmd);

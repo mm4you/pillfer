@@ -91,6 +91,26 @@ impl Shelf {
         }
     }
 
+    pub fn selected_paths(&self) -> Vec<String> {
+        self.items.iter().filter(|item| self.selected.contains(&item.id))
+            .map(|item| item.path.clone()).collect()
+    }
+
+    pub fn selected_path_text(&self) -> Option<String> {
+        let paths: Vec<_> = self.items.iter()
+            .filter(|item| self.selected.contains(&item.id))
+            .map(|item| item.path.as_str())
+            .collect();
+        (!paths.is_empty()).then(|| paths.join("\r\n"))
+    }
+
+    pub fn selected_parent_folder(&self) -> Option<std::path::PathBuf> {
+        let &[id] = self.selected.as_slice() else { return None };
+        let item = self.items.iter().find(|item| item.id == id)?;
+        let parent = std::path::Path::new(&item.path).parent()?;
+        parent.is_absolute().then(|| parent.to_path_buf())
+    }
+
     pub fn paths_for(&self, id: u64) -> Vec<String> {
         let batch = self.selected.contains(&id);
         self.items
@@ -204,8 +224,13 @@ mod tests {
         paths.push(files[0].clone());
         paths.push(root.join("missing.zzzz").display().to_string());
         assert_eq!(shelf.add(paths), 3);
+        assert!(shelf.selected_path_text().is_none());
+        assert!(shelf.selected_parent_folder().is_none());
         shelf.toggle(1);
+        assert_eq!(shelf.selected_parent_folder().as_deref(), Some(root));
         shelf.toggle(2);
+        assert!(shelf.selected_parent_folder().is_none());
+        assert_eq!(shelf.selected_path_text(), Some(files[..2].join("\r\n")));
         assert_eq!(shelf.paths_for(2), files[..2]);
         assert_eq!(shelf.paths_for(3), files[2..]);
     }

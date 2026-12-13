@@ -113,7 +113,8 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::unbounded();
         let (publisher, snapshots) = channel(tx);
         let image = Arc::new(ClipImage {
-            dib: vec![1; 128],
+            pixels: island_core::ClipPixels::Raw(vec![1; 128]),
+            digest: [0; 32],
             thumbnail: vec![2; 4],
             width: 1,
             height: 1,

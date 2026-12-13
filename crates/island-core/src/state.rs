@@ -59,8 +59,23 @@ pub struct ShelfItem {
 }
 
 #[derive(Debug, Clone)]
+pub enum ClipPixels {
+    Raw(Vec<u8>),
+    Compressed { bytes: Vec<u8>, original_len: usize },
+}
+
+impl ClipPixels {
+    pub fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Raw(bytes) | Self::Compressed { bytes, .. } => bytes.capacity(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ClipImage {
-    pub dib: Vec<u8>,
+    pub pixels: ClipPixels,
+    pub digest: [u8; 32],
     pub v5: bool,
     pub thumbnail: Vec<u8>,
     pub width: u32,
@@ -118,6 +133,26 @@ impl PomodoroState {
         self.running = false;
         self.frac_accum = 0.0;
         self.finished_flash = 0.0;
+    }
+
+    pub fn adjusted_minutes(&self, delta: i32) -> Option<u32> {
+        let next = (self.total_secs / 60).checked_add_signed(delta)?;
+        if !(1..=180).contains(&next) || next * 60 == self.total_secs {
+            return None;
+        }
+        let elapsed = self.total_secs.saturating_sub(self.remaining_secs);
+        (self.remaining_secs == 0 || next * 60 > elapsed).then_some(next)
+    }
+
+    pub fn adjust_minutes(&mut self, delta: i32) -> Option<u32> {
+        let next = self.adjusted_minutes(delta)?;
+        if self.remaining_secs == 0 {
+            self.set_minutes(next);
+        } else {
+            self.remaining_secs = next * 60 - (self.total_secs - self.remaining_secs);
+            self.total_secs = next * 60;
+        }
+        Some(next)
     }
 
     /// Returns `true` on the exact frame the timer hits 00:00.
@@ -203,7 +238,6 @@ pub enum PaletteAction {
     Lookup(crate::conversion::Lookup),
     Waiting(u64),
     Noop,
-    StartTimer(crate::clocks::TimerSpec),
     CopyText(String),
     LaunchPath(String),
     LaunchCmd(String),
@@ -456,4 +490,21 @@ mod tool_page_tests {
         page.advance(1, 0);
         assert_eq!(page.index(), 0);
     }
+}
+
+#[test]
+fn pomodoro_adjusts_minutes_without_resetting_elapsed_time() {
+    let mut timer = PomodoroState::new(2);
+    timer.toggle();
+    timer.tick(75.0);
+    assert_eq!(timer.remaining_secs, 45);
+    assert_eq!(timer.adjust_minutes(-1), None);
+    assert_eq!(timer.adjust_minutes(1), Some(3));
+    assert_eq!(timer.remaining_secs, 105);
+    assert!(timer.running);
+    timer.toggle();
+    assert_eq!(timer.adjust_minutes(-1), Some(2));
+    assert_eq!(timer.remaining_secs, 45);
+    assert!(!timer.running);
+    assert_eq!(PomodoroState::new(180).adjusted_minutes(1), None);
 }

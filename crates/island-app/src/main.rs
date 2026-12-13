@@ -41,7 +41,20 @@ fn main() -> Result<()> {
     // A second launch must not truncate the running instance’s diagnostics.
     init_logging();
     tracing::info!("Starting Pillfer v{}", env!("CARGO_PKG_VERSION"));
+    if let Err(error) = island_providers::updater::cleanup_previous_update() {
+        tracing::warn!("Could not remove a confirmed update backup: {error:#}");
+    }
     let config = Config::load();
+    if config.download_updates_in_background {
+        match island_providers::updater::apply_pending_update(config.skipped_update.as_deref()) {
+            Ok(Some(update)) => {
+                drop(instance);
+                return update.restart();
+            }
+            Ok(None) => {}
+            Err(error) => tracing::warn!("Could not apply staged update: {error:#}"),
+        }
+    }
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<IslandEvent>();
     let providers = island_providers::start_all_providers(config.hook_port, event_tx);
 

@@ -303,8 +303,8 @@ pub fn run_island_loop(
     let mut persisted = config.remember_shelf;
     let mut shelf_drag: Option<(u64, f32, f32)> = None;
     let mut clips: Vec<ClipEntry> = Vec::new();
-    let mut clocks = island_core::clocks::Clocks::default();
-    let mut reading = clocks.read(Instant::now());
+    let mut stopwatch = island_core::clocks::Watch::default();
+    let mut stopwatch_secs = 0;
     let mut pomodoro = PomodoroState::new(config.pomodoro_minutes);
     let mut palette_index = PaletteIndex::builtins(&locale);
     let (apps_tx, apps_rx) = crossbeam_channel::bounded(1);
@@ -362,7 +362,10 @@ pub fn run_island_loop(
 
     let start_instant = Instant::now();
     let mut banner = Banner::default();
+    let mut shelf_zip_busy = false;
     let mut available_update: Option<island_providers::updater::Update> = None;
+    let mut deferred_update = None;
+    let mut staging_update: Option<(String, Receiver<Result<()>>)> = None;
     let mut installing: Option<island_providers::updater::UpdateInstall> = None;
     let mut installed_update = None;
     let mut download_percent = None;
@@ -595,6 +598,28 @@ pub fn run_island_loop(
                         until_sec: now + 1.8,
                     });
                 }
+                IslandEvent::ShelfArchiveFinished(result) => {
+                    shelf_zip_busy = false;
+                    let (title, body) = match result {
+                        Ok(path) => (
+                            locale.t("shelf_zip_done"),
+                            path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                        ),
+                        Err(()) => (locale.t("shelf_zip_failed"), locale.t("retry").into()),
+                    };
+                    toast = Some(ToastState {
+                        title: title.into(),
+                        body,
+                        until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
+                    });
+                }
+                IslandEvent::ShelfFolderOpenFailed => {
+                    toast = Some(ToastState {
+                        title: locale.t("shelf_open_folder").into(),
+                        body: locale.t("notice_launch_failed").into(),
+                        until_sec: start_instant.elapsed().as_secs_f32() + 3.0,
+                    });
+                }
                 IslandEvent::OcrCompleted(_txt) => {}
                 IslandEvent::Toast { title, body } => {
                     toast = Some(ToastState {
@@ -737,9 +762,36 @@ pub fn run_island_loop(
             }
         }
 
+        if let Some((tag, pending)) = &staging_update {
+            match pending.try_recv() {
+                Ok(result) => {
+                    let advertise = !is_parked && offer_update(
+                        false, tag, config.skipped_update.as_deref(), deferred_update.as_deref(),
+                    );
+                    staging_update = None;
+                    match result {
+                        Ok(()) if advertise => {
+                            banner.push(update_notice(locale.t("update_staged").into(), ""));
+                            dirty = true;
+                        }
+                        Ok(()) => {}
+                        Err(error) => tracing::warn!("Could not download update in background: {error:#}"),
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => staging_update = None,
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
+
         for (manual, result) in updates.results.try_iter() {
             let (title, body) = match result {
                 Ok(Some(update)) => {
+                    if !offer_update(manual, update.tag(), config.skipped_update.as_deref(), deferred_update.as_deref()) {
+                        continue;
+                    }
+                    if config.download_updates_in_background && staging_update.is_none() && !manual {
+                        staging_update = Some((update.tag().to_owned(), updates.stage(update.clone())));
+                    }
                     let title = format!("{} v{}", locale.t("update_available"), update.version);
                     let body = locale.t("update_install_hint");
                     available_update = Some(update);
@@ -1113,7 +1165,10 @@ pub fn run_island_loop(
                     HitZoneId::DismissNotification(id) => { banner.dismiss(id); }
                     HitZoneId::OpenNotification(id) => {
                         if let Some(notice) = banner.dismiss(id) {
-                            if open_sender(&notice.app_id).is_err() {
+                            if notice.is_pillfer_update() {
+                                mode = IslandMode::Expanded;
+                                tab = ExpandedTab::System;
+                            } else if open_sender(&notice.app_id).is_err() {
                                 toast = Some(ToastState {
                                     title: notice.app,
                                     body: locale.t("notice_launch_failed").into(),
@@ -1174,12 +1229,6 @@ pub fn run_island_loop(
                     }
                     HitZoneId::ToolsSubClips => tools_sub = ToolsSubTab::Clips,
                     HitZoneId::ToolsSubFocus => tools_sub = ToolsSubTab::Focus,
-                    HitZoneId::ToolsSubPalette => {
-                        tools_sub = ToolsSubTab::Palette;
-                        unsafe {
-                            let _ = SetForegroundWindow(hwnd);
-                        }
-                    }
                     HitZoneId::TriggerOcr => {
                         mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
                         spawn_region_picker(ocr_tx.clone());
@@ -1189,20 +1238,14 @@ pub fn run_island_loop(
                         tab = ExpandedTab::Tools;
                         tools_sub = ToolsSubTab::Focus;
                     }
-                    HitZoneId::TimerToggle => {
-                        if clocks.timer().is_some() {
-                            clocks.toggle_timer(Instant::now());
-                        } else {
-                            tools_sub = ToolsSubTab::Palette;
-                            palette.query.clear();
-                            palette.results = palette_index.search("", &locale);
-                            palette.selected = 0;
-                            unsafe { let _ = SetForegroundWindow(hwnd); }
+                    HitZoneId::WatchToggle => stopwatch.toggle(Instant::now()),
+                    HitZoneId::WatchReset => stopwatch.reset(),
+                    HitZoneId::PomodoroAdjust(delta) => {
+                        if let Some(mins) = pomodoro.adjust_minutes(delta) {
+                            config.pomodoro_minutes = mins;
+                            let _ = config.save();
                         }
                     }
-                    HitZoneId::TimerClear => clocks.clear(),
-                    HitZoneId::WatchToggle => clocks.stopwatch.toggle(Instant::now()),
-                    HitZoneId::WatchReset => clocks.stopwatch.reset(),
                     HitZoneId::PomodoroToggle => pomodoro.toggle(),
                     HitZoneId::PomodoroReset => pomodoro.reset(),
                     HitZoneId::PomodoroPreset(mins) => {
@@ -1227,6 +1270,25 @@ pub fn run_island_loop(
                             let p = HSTRING::from(item.path.clone());
                             unsafe {
                                 ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
+                            }
+                        }
+                    }
+                    HitZoneId::ShelfCopyPaths => {
+                        if let Some(text) = shelf.selected_path_text() {
+                            let _ = cmd_tx.send(IslandCommand::CopyText(text));
+                        }
+                    }
+                    HitZoneId::ShelfOpenFolder => {
+                        if let Some(folder) = shelf.selected_parent_folder() {
+                            let _ = cmd_tx.send(IslandCommand::OpenShelfFolder(folder));
+                        }
+                    }
+                    HitZoneId::ShelfZip => {
+                        if !shelf_zip_busy {
+                            let paths = shelf.selected_paths();
+                            if !paths.is_empty() {
+                                shelf_zip_busy = cmd_tx.send(IslandCommand::ZipShelfFiles(paths)).is_ok();
+                                dirty = true;
                             }
                         }
                     }
@@ -1261,7 +1323,6 @@ pub fn run_island_loop(
                                 &mut tab,
                                 &mut tools_sub,
                                 &mut palette, &locale,
-                                &mut clocks,
                                 &mut pomodoro,
                                 &media,
                                 &ocr_tx,
@@ -1389,6 +1450,19 @@ pub fn run_island_loop(
                         });
                     }
                     HitZoneId::CheckUpdates => request_update = true,
+                    choice @ (HitZoneId::DeferUpdate | HitZoneId::SkipUpdate) => {
+                        if installing.is_none() && let Some(update) = available_update.take() {
+                            deferred_update = Some(update.tag().to_owned());
+                            if choice == HitZoneId::SkipUpdate {
+                                config.skipped_update = Some(update.tag().to_owned());
+                                if let Err(error) = config.save() {
+                                    tracing::warn!("Could not save skipped update: {error}");
+                                }
+                            }
+                            banner.dismiss(UPDATE_NOTICE_ID);
+                            dirty = true;
+                        }
+                    }
                     HitZoneId::ToggleStartup => {
                         let _ = cmd_tx.send(IslandCommand::SetStartup(!config.run_at_startup));
                     }
@@ -1515,7 +1589,6 @@ pub fn run_island_loop(
                             &mut tab,
                             &mut tools_sub,
                             &mut palette, &locale,
-                            &mut clocks,
                             &mut pomodoro,
                             &media,
                             &ocr_tx,
@@ -1677,22 +1750,11 @@ pub fn run_island_loop(
 
         let vol_hud_on = last_vol_hud_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
         let clock_now = Instant::now();
-        if clocks.tick(clock_now) {
-            let body = clocks.timer().map(|spec| {
-                if spec.label.is_empty() { island_core::clocks::duration_text(spec.seconds) }
-                else { spec.label.clone() }
-            }).unwrap_or_default();
-            toast = Some(ToastState {
-                title: locale.t("timer_done").into(), body,
-                until_sec: now_sec + 5.0,
-            });
-            dirty = true;
-        }
         let showing_clocks = mode == IslandMode::Expanded && tab == ExpandedTab::Tools && tools_sub == ToolsSubTab::Focus;
-        if showing_clocks || clocks.active() {
-            let next = clocks.read(clock_now);
-            dirty |= next != reading && (mode != IslandMode::Expanded || showing_clocks);
-            reading = next;
+        if showing_clocks || stopwatch.running() {
+            let next = stopwatch.elapsed(clock_now).as_secs();
+            dirty |= next != stopwatch_secs && (mode != IslandMode::Expanded || showing_clocks);
+            stopwatch_secs = next;
         }
         let now_toast_active = toast.as_ref().is_some_and(|t| now_sec < t.until_sec);
         let show_notice = mode != IslandMode::Expanded && !drop_ready && suction.is_none();
@@ -1703,7 +1765,7 @@ pub fn run_island_loop(
             || mode == IslandMode::Expanded
             || media.active
             || pomodoro.running
-            || clocks.active()
+            || stopwatch.running()
             || now_toast_active
             || agents.has_live_activity()
             || notes.pinned().is_some()
@@ -1727,9 +1789,11 @@ pub fn run_island_loop(
                 (if is_notch { 178.0 } else { 174.0 })
                     + match tab {
                         ExpandedTab::AudioMixer => 50.0,
+                        ExpandedTab::System if available_update.is_some() && installing.is_none() => 96.0,
                         ExpandedTab::System => 65.0,
+                        ExpandedTab::Tools if tools_sub == ToolsSubTab::Shelf && !shelf.items.is_empty() => 24.0,
                         ExpandedTab::Tools if tools_sub == ToolsSubTab::Notes => 42.0,
-                        ExpandedTab::Tools if tools_sub == ToolsSubTab::Focus => 88.0,
+                        ExpandedTab::Tools if tools_sub == ToolsSubTab::Focus => 18.0,
                         _ => 0.0,
                     },
                 if is_notch { 18.0 } else { 28.0 },
@@ -1785,7 +1849,7 @@ pub fn run_island_loop(
             let mic_width = if privacy.mic_active || mic_muted == Some(true) { 46.0 } else { 0.0 };
             let cup_width = if caffeine.minutes().is_some() { 28.0 } else { 0.0 };
             let pin_width = if notes.pinned().is_some() { 132.0 } else { 0.0 };
-            let clock_width = 82.0 * (u8::from(clocks.timer_running()) + u8::from(clocks.stopwatch.running())) as f32;
+            let clock_width = if stopwatch.running() { 82.0 } else { 0.0 };
             (t_w + shelf_width + mic_width + cup_width + pin_width + clock_width, t_h, t_r)
         } else {
             (t_w, t_h, t_r)
@@ -1984,11 +2048,12 @@ pub fn run_island_loop(
             agents: &agents,
             shelf: &shelf.items,
             selected_files: &shelf.selected,
+            shelf_zip_busy,
             drop_count: preview.count,
             suction,
             clips: &clips,
-            clocks: &clocks,
-            reading,
+            stopwatch_running: stopwatch.running(),
+            stopwatch_secs,
             pomodoro: &pomodoro,
             palette: &palette,
             toast: toast.as_ref(),
@@ -2029,12 +2094,16 @@ pub fn run_island_loop(
         last_pointer = pointer;
         last_caret = caret;
         last_feedback = feedback;
+        let frame_now = Instant::now();
+        // The orb only pulses its opacity. Keep spring and input animation on the
+        // regular frame cadence while limiting updates for a settled orb.
+        let orb_pulse = has_split && agents.pending_permission.is_none();
+        dirty |= orb_pulse && frames.orb_pulse_due(frame_now);
         let active_motion = notice.is_some() || drop_ready || animating
             || media_motion(mode, tab, media.playing)
-            || renderer.has_scrolling_text()
-            || has_split;
+            || renderer.has_scrolling_text();
         if frames.needs_render(visible, dirty, active_motion)
-            && frames.ready(Instant::now())
+            && frames.ready(frame_now)
         {
             progress.mark(Step::Render);
             let result = renderer.render_frame(
@@ -2048,7 +2117,7 @@ pub fn run_island_loop(
             );
             if matches!(result, Ok(true)) {
                 std::mem::swap(&mut hit_zones, &mut frame_zones);
-                frames.presented(visible, active_motion);
+                frames.presented_at(Instant::now(), visible, active_motion);
                 if std::mem::take(&mut first_frame) {
                     island_providers::updater::acknowledge_update_startup();
                 }
@@ -2059,7 +2128,7 @@ pub fn run_island_loop(
                 }
                 bridge.text_targets.clear();
                 bridge.text_targets.extend(hit_zones.iter().filter(|z| matches!(z.id,
-                    HitZoneId::ToolsSubNotes | HitZoneId::ToolsSubPalette | HitZoneId::NoteInput
+                    HitZoneId::ToolsSubNotes | HitZoneId::NoteInput
                 )).cloned());
                 bridge.over_interactive_widget = hit_zones.iter().rev().any(|z| {
                     z.id != HitZoneId::IslandBody && z.contains(bridge.cursor_xy[0], bridge.cursor_xy[1])
@@ -2080,11 +2149,11 @@ pub fn run_island_loop(
         }
 
         if trace_frames {
-            let next = if animating || drop_ready || now_toast_active || notice.is_some()
+            let next = if !visible && !media.playing && !should_show && !animating {
+                SampleState::HiddenIdle
+            } else if animating || drop_ready || now_toast_active || notice.is_some()
                 || has_split || pomodoro.running || bridge.hovered || vol_hud_on {
                 SampleState::Mixed
-            } else if !visible && !media.playing && !should_show {
-                SampleState::HiddenIdle
             } else if visible && mode == IslandMode::Compact && media.active && media.playing {
                 SampleState::CompactPlayback
             } else if visible && mode == IslandMode::Expanded && config.material_mode == MaterialMode::LiquidGlass {
@@ -2124,6 +2193,11 @@ pub fn run_island_loop(
         } else if active_motion && (visible || should_show) {
             8u32.saturating_sub(last_frame.elapsed().as_millis().min(8) as u32)
         } else if in_stage_box { 12 } else { 32 };
+        let wait_ms = if visible && orb_pulse && frames.retry_after.is_none() {
+            wait_ms.min(frames.orb_pulse_wait_ms(Instant::now()))
+        } else {
+            wait_ms
+        };
         if wait_ms != 0 {
             unsafe {
                 let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -2144,10 +2218,16 @@ pub fn run_island_loop(
     Ok(installed_update)
 }
 
+const UPDATE_NOTICE_ID: u32 = u32::MAX;
+
+fn offer_update(manual: bool, tag: &str, skipped: Option<&str>, deferred: Option<&str>) -> bool {
+    manual || (skipped != Some(tag) && deferred != Some(tag))
+}
+
 fn update_notice(title: String, body: &str) -> island_core::notification::Notice {
     island_core::notification::Notice {
-        id: u32::MAX,
-        app_id: "pillfer-update".into(),
+        id: UPDATE_NOTICE_ID,
+        app_id: island_core::notification::PILLFER_UPDATE_APP_ID.into(),
         app: "Pillfer".into(),
         title,
         body: body.into(),
@@ -2167,7 +2247,6 @@ fn execute_palette_action(
     tools_sub: &mut ToolsSubTab,
     palette: &mut PaletteState,
     locale: &island_core::i18n::Locale,
-    clocks: &mut island_core::clocks::Clocks,
     pomodoro: &mut PomodoroState,
     media: &MediaState,
     ocr_tx: &Sender<(i32, i32, i32, i32)>,
@@ -2184,10 +2263,6 @@ fn execute_palette_action(
                 entry.subtitle.clear();
                 let _ = cmd_tx.send(IslandCommand::Lookup(id, request));
             }
-        }
-        PaletteAction::StartTimer(spec) => {
-            clocks.start(spec, Instant::now());
-            *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
         }
         PaletteAction::CopyText(text) => {
             let _ = cmd_tx.send(IslandCommand::CopyText(text));
@@ -2593,6 +2668,7 @@ fn media_motion(mode: IslandMode, tab: ExpandedTab, playing: bool) -> bool {
 
 #[derive(Default)]
 struct FrameState {
+    last_present: Option<Instant>,
     retry_after: Option<Instant>,
     misses: u8,
     failed: bool,
@@ -2630,7 +2706,21 @@ impl FrameState {
         self.retry_after.is_some() || self.visible != Some(visible) || (visible && (dirty || moving || self.moving))
     }
 
-    fn presented(&mut self, visible: bool, moving: bool) {
+    const ORB_PERIOD: Duration = Duration::from_millis(34);
+
+    fn orb_pulse_due(&self, now: Instant) -> bool {
+        self.last_present.is_none_or(|last| now.duration_since(last) >= Self::ORB_PERIOD)
+    }
+
+    fn orb_pulse_wait_ms(&self, now: Instant) -> u32 {
+        let remaining = self.last_present.map_or(Duration::ZERO, |last| {
+            Self::ORB_PERIOD.saturating_sub(now.duration_since(last))
+        });
+        remaining.as_micros().div_ceil(1000) as u32
+    }
+
+    fn presented_at(&mut self, now: Instant, visible: bool, moving: bool) {
+        self.last_present = Some(now);
         self.retry_after = None;
         self.misses = 0;
         self.failed = false;
@@ -2641,6 +2731,15 @@ impl FrameState {
 
 #[cfg(test)]
 mod frame_tests {
+    #[test]
+    fn only_background_reminders_for_the_exact_version_are_suppressed() {
+        use super::offer_update;
+        assert!(!offer_update(false, "v0.2.9", Some("v0.2.9"), None));
+        assert!(!offer_update(false, "v0.2.9", None, Some("v0.2.9")));
+        assert!(offer_update(false, "v0.2.10", Some("v0.2.9"), Some("v0.2.9")));
+        assert!(offer_update(true, "v0.2.9", Some("v0.2.9"), Some("v0.2.9")));
+    }
+
     use super::{FrameState, IslandMode, ExpandedTab, media_motion};
 
     #[test]
@@ -2653,7 +2752,7 @@ mod frame_tests {
             assert!(!frames.ready(now - Duration::from_millis(1)));
             assert!(frames.ready(now));
         }
-        frames.presented(true, false);
+        frames.presented_at(std::time::Instant::now(), true, false);
         assert_eq!(frames.misses, 0);
         frames.defer(now, false);
         assert!(frames.ready(now + Duration::from_millis(8)));
@@ -2683,7 +2782,7 @@ mod frame_tests {
     fn retry_a_dropped_static_frame_without_spinning_or_losing_last_presentation() {
         let mut frames = FrameState::default();
         let now = Instant::now();
-        frames.presented(true, false);
+        frames.presented_at(std::time::Instant::now(), true, false);
         frames.defer(now, false);
         assert_eq!(frames.visible, Some(true));
         assert!(frames.needs_render(true, false, false));
@@ -2693,7 +2792,7 @@ mod frame_tests {
         assert!(!frames.ready(now + Duration::from_millis(499)));
         assert!(frames.ready(now + Duration::from_millis(500)));
         assert!(frames.needs_render(false, false, false));
-        frames.presented(false, false);
+        frames.presented_at(std::time::Instant::now(), false, false);
         assert!(!frames.needs_render(false, false, false));
         assert!(!frames.failed);
     }
@@ -2702,23 +2801,45 @@ mod frame_tests {
     fn hide_clears_once_and_wake_redraws() {
         let mut frames = FrameState::default();
         assert!(frames.needs_render(true, false, false));
-        frames.presented(true, false);
+        frames.presented_at(std::time::Instant::now(), true, false);
         assert!(frames.needs_render(false, false, false));
-        frames.presented(false, true);
+        frames.presented_at(std::time::Instant::now(), false, true);
         assert!(!frames.needs_render(false, true, true));
+        assert!(frames.needs_render(true, false, false));
+    }
+
+    #[test]
+    fn settled_orb_pulse_does_not_force_continuous_rendering() {
+        let mut frames = FrameState::default();
+        let start = Instant::now();
+        frames.presented_at(start, true, false);
+        assert_eq!(frames.orb_pulse_wait_ms(start), 34);
+        let mut redraws = 0;
+        for ms in 1..=1000 {
+            let now = start + Duration::from_millis(ms);
+            let pulse = frames.orb_pulse_due(now);
+            if frames.needs_render(true, pulse, false) {
+                frames.presented_at(now, true, false);
+                redraws += 1;
+            }
+        }
+        assert_eq!(redraws, 29);
+        let hidden = start + Duration::from_secs(1);
+        frames.presented_at(hidden, false, false);
+        assert!(!frames.needs_render(false, true, false));
         assert!(frames.needs_render(true, false, false));
     }
 
     #[test]
     fn idle_waits_for_changes_and_motion_has_a_final_frame() {
         let mut frames = FrameState::default();
-        frames.presented(true, false);
+        frames.presented_at(std::time::Instant::now(), true, false);
         assert!(!frames.needs_render(true, false, false));
         assert!(frames.needs_render(true, true, false));
         assert!(frames.needs_render(true, false, true));
-        frames.presented(true, true);
+        frames.presented_at(std::time::Instant::now(), true, true);
         assert!(frames.needs_render(true, false, false));
-        frames.presented(true, false);
+        frames.presented_at(std::time::Instant::now(), true, false);
         assert!(!frames.needs_render(true, false, false));
     }
 }

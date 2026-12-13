@@ -19,7 +19,8 @@ pub struct Renderer {
     dcomp: DCompContext,
     pending_size: Option<(u32, u32, f32)>,
     rebuilding: bool,
-    backdrop_gpu: BackdropGpuPipeline,
+    backdrop_gpu: Option<BackdropGpuPipeline>,
+    wallpaper_geometry: Option<[i32; 6]>,
     backdrop_capture: BackdropCaptureThread,
     backdrop_rect: SharedBackdropRect,
     glass_pass: GlassPass,
@@ -62,8 +63,8 @@ impl Renderer {
             interval_ms: Arc::new(AtomicU32::new(0)),
         };
 
-        let renderer = Self::from_context(dcomp, hwnd, backdrop_rect)?;
-        renderer.backdrop_capture.load_wallpaper([
+        let mut renderer = Self::from_context(dcomp, hwnd, backdrop_rect)?;
+        renderer.wallpaper_geometry = Some([
             mon_w,
             mon_h,
             stage_left_rel - overscan_phys,
@@ -75,10 +76,8 @@ impl Renderer {
     }
 
     fn from_context(dcomp: DCompContext, hwnd: HWND, backdrop_rect: SharedBackdropRect) -> Result<Self> {
-        let initial_bgra = initial_background();
-        let backdrop_gpu = BackdropGpuPipeline::new(&dcomp.d3d_device, &initial_bgra)?;
         let backdrop_capture =
-            BackdropCaptureThread::new(hwnd.0 as isize, backdrop_rect.clone(), initial_bgra);
+            BackdropCaptureThread::new(hwnd.0 as isize, backdrop_rect.clone(), Vec::new());
         let glass_pass = GlassPass::new(&dcomp.d3d_device)?;
         let ui_pass = UiPass::new(&dcomp.dwrite_factory)?;
 
@@ -86,7 +85,8 @@ impl Renderer {
             dcomp,
             pending_size: None,
             rebuilding: false,
-            backdrop_gpu,
+            backdrop_gpu: None,
+            wallpaper_geometry: None,
             backdrop_capture,
             backdrop_rect,
             glass_pass,
@@ -125,10 +125,9 @@ impl Renderer {
                 self.dcomp.phys_w, self.dcomp.phys_h, self.dcomp.dpi_scale,
             ));
             let next = self.dcomp.recreate(w, h, scale)?;
-            let backdrop = BackdropGpuPipeline::new(&next.d3d_device, &initial_background())?;
             let glass = GlassPass::new(&next.d3d_device)?;
             let ui = UiPass::new(&next.dwrite_factory)?;
-            self.backdrop_gpu = backdrop;
+            self.backdrop_gpu = None;
             self.glass_pass = glass;
             self.ui_pass = ui;
             self.dcomp = next;
@@ -173,7 +172,7 @@ impl Renderer {
         let enabled = visible_glass && self.backdrop_rect.enabled.load(Ordering::Relaxed);
         let interval = capture_interval_ms(enabled, interactive);
         self.backdrop_capture.set_interval(interval);
-        self.backdrop_capture.has_update(&self.backdrop_gpu)
+        self.backdrop_gpu.as_ref().is_some_and(|gpu| self.backdrop_capture.has_update(gpu))
     }
 
     pub fn has_scrolling_text(&self) -> bool {
@@ -203,8 +202,21 @@ impl Renderer {
         if !self.dcomp.begin_frame()? {
             return Ok(false);
         }
-        self.backdrop_gpu
-            .update_and_blur(&self.dcomp.d3d_ctx, &self.backdrop_capture);
+        if material_blend >= 1.0 {
+            // Obsidian draws the same shape without sampling the glass textures.
+            self.backdrop_gpu = None;
+        } else if snap.drop_opacity > 0.01 && self.backdrop_gpu.is_none() {
+            let fallback = initial_background();
+            let gpu = BackdropGpuPipeline::new(&self.dcomp.d3d_device, &fallback)?;
+            self.backdrop_capture.ensure_wallpaper_fallback(fallback);
+            if let Some(geometry) = self.wallpaper_geometry.take() {
+                self.backdrop_capture.load_wallpaper(geometry);
+            }
+            self.backdrop_gpu = Some(gpu);
+        }
+        if let Some(gpu) = &mut self.backdrop_gpu {
+            gpu.update_and_blur(&self.dcomp.d3d_ctx, &self.backdrop_capture);
+        }
 
         if let Some(rtv) = &self.dcomp.backbuffer_rtv {
             self.glass_pass.render(
@@ -225,7 +237,7 @@ impl Renderer {
                 snap.time_sec,
                 [if snap.drop_count > 0 { 1.0 } else { 0.0 },
                  snap.suction.map_or(1.0, |anim| anim.t), 0.0, 0.0],
-                &self.backdrop_gpu,
+                self.backdrop_gpu.as_ref(),
             );
         }
 

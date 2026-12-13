@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+
+PackageIdentifier: mm4you.pillfer
+PackageVersion: 0.2.9
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+MinimumOSVersion: 10.0.17763.0
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/mm4you/pillfer/releases/download/v0.2.9/pillfer-setup-x64.exe
+    InstallerSha256: 4F2FBC353FA505468C3E06400A8D42551CC8461A6666902105E9DCBA3A9338EA
+    AppsAndFeaturesEntries:
+      - DisplayName: Pillfer
+        Publisher: Nhut Khang
+        DisplayVersion: 0.2.9
+        ProductCode: '{675FB21C-95FD-422B-974A-E31A243DACAE}_is1'
+ManifestType: installer
+ManifestVersion: 1.6.0

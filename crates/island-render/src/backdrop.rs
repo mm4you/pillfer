@@ -98,9 +98,18 @@ fn mag_scratch() -> &'static Mutex<MagCallbackScratch> {
             want_w: 0,
             want_h: 0,
             got: false,
-            downsampled: vec![0u8; (BACKDROP_W * BACKDROP_H * 4) as usize],
+            downsampled: Vec::new(),
         })
     })
+}
+
+fn clear_capture_scratch() {
+    if let Some(scratch) = MAG_SCRATCH.get() && let Ok(mut scratch) = scratch.lock() {
+        scratch.want_w = 0;
+        scratch.want_h = 0;
+        scratch.got = false;
+        scratch.downsampled = Vec::new();
+    }
 }
 
 unsafe extern "system" fn on_mag_image(
@@ -194,6 +203,18 @@ impl CaptureDemand {
     }
 }
 
+fn capture_resources_expired(active: bool, last_grab: Instant, now: Instant) -> bool {
+    !active && now.duration_since(last_grab) >= Duration::from_secs(3)
+}
+
+fn clear_capture_pixels(recent: &AtomicBool, output: &Mutex<(u64, Vec<u8>)>) {
+    recent.store(false, Ordering::Release);
+    if let Ok(mut frame) = output.lock() {
+        // Keep the revision so a recreated frame cannot alias a previous upload.
+        frame.1 = Vec::new();
+    }
+}
+
 pub struct BackdropCaptureThread {
     pulse: Arc<AtomicU32>,
     pending_hwnd: Option<isize>,
@@ -205,6 +226,7 @@ pub struct BackdropCaptureThread {
     rect: SharedBackdropRect,
     stop: Arc<AtomicBool>,
     successful_captures: Arc<AtomicU32>,
+    recent_frame: Arc<AtomicBool>,
 }
 
 impl BackdropCaptureThread {
@@ -236,6 +258,15 @@ impl BackdropCaptureThread {
             rect,
             stop: Arc::new(AtomicBool::new(false)),
             successful_captures: Arc::new(AtomicU32::new(0)),
+            recent_frame: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn ensure_wallpaper_fallback(&self, pixels: Vec<u8>) {
+        if let Ok(mut frame) = self.wallpaper_bgra.try_lock() {
+            if frame.1.is_empty() {
+                frame.1 = pixels;
+            }
         }
     }
 
@@ -277,6 +308,7 @@ impl BackdropCaptureThread {
         let rect_clone = self.rect.clone();
         let stop_clone = Arc::clone(&self.stop);
         let captures = Arc::clone(&self.successful_captures);
+        let recent = Arc::clone(&self.recent_frame);
         let pulse = Arc::clone(&self.pulse);
 
         let worker_id = self.thread_id.clone();
@@ -319,14 +351,27 @@ impl BackdropCaptureThread {
                             }
                         }
 
-                        // Keep pumping the magnifier windows even while capture is suspended.
                         let interval = rect_clone.interval_ms.load(Ordering::Acquire);
+                        let now = Instant::now();
+                        let requested = interval != 0 && demand.active(pulse.load(Ordering::Acquire), now);
+                        // Short hide/show transitions can reuse the capture surfaces. While
+                        // parked or on wallpaper for longer, release them on their owning thread.
+                        if !host_hwnd.0.is_null() && capture_resources_expired(requested, last_grab, now) {
+                            unsafe { let _ = DestroyWindow(host_hwnd); }
+                            host_hwnd = HWND::default();
+                            mag_hwnd = HWND::default();
+                            mag_w = 0;
+                            mag_h = 0;
+                            clear_capture_pixels(&recent, &out_buf);
+                            clear_capture_scratch();
+                        }
+
                         let wait_ms = if interval == 0 {
                             1000
-                        } else if !demand.active(pulse.load(Ordering::Acquire), Instant::now()) {
+                        } else if !requested {
                             250
                         } else {
-                            interval.saturating_sub(last_grab.elapsed().as_millis() as u32)
+                            interval.saturating_sub(now.duration_since(last_grab).as_millis() as u32)
                         };
                         if wait_ms > 0 {
                             unsafe {
@@ -435,6 +480,7 @@ impl BackdropCaptureThread {
                                         guard.1.clone_from(&s.downsampled);
                                         guard.0 += 2;
                                     }
+                                    recent.store(true, Ordering::Release);
                                 }
                                 if captures.fetch_add(1, Ordering::Relaxed) == 0 && retry {
                                     let _ = fs::remove_file(Self::disabled_file());
@@ -444,11 +490,13 @@ impl BackdropCaptureThread {
                     }
 
                     worker_id.store(0, Ordering::Release);
+                    clear_capture_pixels(&recent, &out_buf);
                     if !host_hwnd.0.is_null() {
                         unsafe {
                             let _ = DestroyWindow(host_hwnd);
                         }
                     }
+                    clear_capture_scratch();
                     Self::mark_clean();
                 });
             if worker.is_ok() {
@@ -494,7 +542,8 @@ impl BackdropCaptureThread {
     }
 
     pub fn has_update(&self, gpu: &BackdropGpuPipeline) -> bool {
-        self.active_frame().try_lock().is_ok_and(|frame| frame.0 != gpu.last_uploaded_rev)
+        self.active_frame().try_lock()
+            .is_ok_and(|frame| !frame.1.is_empty() && frame.0 != gpu.last_uploaded_rev)
     }
 
     pub fn capture_count(&self) -> u32 {
@@ -502,13 +551,14 @@ impl BackdropCaptureThread {
     }
 
     pub fn is_live_working(&self) -> bool {
-        self.capture_count() != 0 && self.rect.enabled.load(Ordering::Relaxed)
+        self.rect.enabled.load(Ordering::Relaxed)
+            && self.recent_frame.load(Ordering::Acquire)
             && self.thread_id.load(Ordering::Acquire) != 0
     }
 
     pub fn try_read_latest(&self, last_rev: &mut u64, dst: &mut Vec<u8>) -> bool {
         if let Ok(guard) = self.active_frame().try_lock() {
-            if guard.0 != *last_rev {
+            if !guard.1.is_empty() && guard.0 != *last_rev {
                 *last_rev = guard.0;
                 dst.resize(guard.1.len(), 255);
                 dst.copy_from_slice(&guard.1);
@@ -529,6 +579,9 @@ fn stalled_ui_pauses_capture_until_next_request() {
     assert!(!demand.active(1, now + Duration::from_millis(500)));
     assert!(!demand.active(1, now + Duration::from_secs(30)));
     assert!(demand.active(2, now + Duration::from_secs(30)));
+    assert!(!capture_resources_expired(false, now, now + Duration::from_millis(2999)));
+    assert!(capture_resources_expired(false, now, now + Duration::from_secs(3)));
+    assert!(!capture_resources_expired(true, now, now + Duration::from_secs(30)));
 }
 
 #[cfg(test)]
@@ -551,13 +604,15 @@ fn inactive_capture_never_starts_the_magnifier() {
     assert_eq!(capture.pending_hwnd, Some(1));
     assert_eq!(capture.thread_id.load(Ordering::Relaxed), 0);
 
-    *capture.wallpaper_bgra.lock().unwrap() = (3, vec![33]);
+    capture.ensure_wallpaper_fallback(vec![33]);
+    capture.ensure_wallpaper_fallback(vec![99]);
     *capture.latest_bgra.lock().unwrap() = (2, vec![22]);
     let mut rev = 0;
     let mut pixels = Vec::new();
     assert!(capture.try_read_latest(&mut rev, &mut pixels));
     assert_eq!(pixels, [33]);
     capture.successful_captures.store(1, Ordering::Relaxed);
+    capture.recent_frame.store(true, Ordering::Relaxed);
     capture.thread_id.store(1, Ordering::Relaxed);
     assert!(capture.try_read_latest(&mut rev, &mut pixels));
     assert_eq!(pixels, [22]);
@@ -571,6 +626,17 @@ fn inactive_capture_never_starts_the_magnifier() {
     assert!(!capture.retry_guard);
     assert!(capture.try_read_latest(&mut rev, &mut pixels));
     assert_eq!(pixels, [22]);
+
+    clear_capture_pixels(&capture.recent_frame, &capture.latest_bgra);
+    assert!(!capture.is_live_working());
+    assert_eq!(capture.latest_bgra.lock().unwrap().1.capacity(), 0);
+    assert!(capture.try_read_latest(&mut rev, &mut pixels));
+    assert_eq!(pixels, [33]);
+
+    *capture.latest_bgra.lock().unwrap() = (4, vec![44]);
+    capture.recent_frame.store(true, Ordering::Relaxed);
+    assert!(capture.try_read_latest(&mut rev, &mut pixels));
+    assert_eq!(pixels, [44]);
     capture.thread_id.store(0, Ordering::Relaxed);
 }
 

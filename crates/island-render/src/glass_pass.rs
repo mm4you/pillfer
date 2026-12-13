@@ -104,7 +104,7 @@ impl GlassPass {
         yield_fade: f32,
         time_sec: f32,
         drop_fx: [f32; 4],
-        backdrop: &BackdropGpuPipeline,
+        backdrop: Option<&BackdropGpuPipeline>,
     ) {
         let params = GlassParams {
             stage_info: [STAGE_W, STAGE_H, OVERSCAN_PX, dpi_scale],
@@ -163,7 +163,9 @@ impl GlassPass {
             ctx.PSSetShader(&self.ps_glass, None);
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.cb_glass.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            let srvs = [Some(backdrop.srv_clear.clone()), Some(backdrop.srv_frost.clone())];
+            let srvs = backdrop.map_or([None, None], |textures| {
+                [Some(textures.srv_clear.clone()), Some(textures.srv_frost.clone())]
+            });
             ctx.PSSetShaderResources(0, Some(&srvs));
             ctx.Draw(3, 0);
 

@@ -325,6 +325,8 @@ fn read_thumbnail_rgba(props: &Properties) -> Option<Cover> {
     let data_reader = windows::Storage::Streams::DataReader::FromBuffer(&filled).ok()?;
     let mut bytes = vec![0u8; len];
     data_reader.ReadBytes(&mut bytes).ok()?;
+    // Release the WinRT copy before allocating decoded pixels.
+    drop((data_reader, filled, buf, stream, thumb_ref));
 
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
@@ -333,20 +335,19 @@ fn read_thumbnail_rgba(props: &Properties) -> Option<Cover> {
     limits.max_alloc = Some(64 * 1024 * 1024);
     reader.limits(limits);
     let img = reader.decode().ok()?;
-    let trimmed = trim_letterbox(img);
-    let square = trimmed.resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3);
-    let rgba = square.to_rgba8();
+    let rgba = prepare_cover(&img);
+    drop(img);
     let (w, h) = rgba.dimensions();
     let accent = extract_vibrant_accent(rgba.as_raw());
     Some((rgba.into_raw().into(), w, h, accent))
 }
 
 /// Auto-trims uniform dark letterbox bars on widescreen SMTC thumbnails (e.g. YouTube 16:9).
-fn trim_letterbox(img: image::DynamicImage) -> image::DynamicImage {
+fn letterbox_rows(img: &image::DynamicImage) -> (u32, u32) {
     use image::GenericImageView;
     let (w, h) = img.dimensions();
     if w < 32 || h < 32 {
-        return img;
+        return (0, h);
     }
     let max_trim = (h as f32 * 0.18) as u32;
     let row_is_dark = |y: u32| -> bool {
@@ -369,9 +370,47 @@ fn trim_letterbox(img: image::DynamicImage) -> image::DynamicImage {
     }
     let new_h = h.saturating_sub(top + bot);
     if (top > 2 || bot > 2) && new_h >= h / 2 {
-        img.crop_imm(0, top, w, new_h)
+        (top, new_h)
     } else {
-        img
+        (0, h)
+    }
+}
+
+fn prepare_cover(img: &image::DynamicImage) -> image::RgbaImage {
+    use image::DynamicImage::{ImageRgb8, ImageRgba8};
+    let (top, height) = letterbox_rows(img);
+    match img {
+        ImageRgb8(rgb) => ImageRgb8(resize_cover_view(rgb, top, height)).into_rgba8(),
+        ImageRgba8(rgba) => resize_cover_view(rgba, top, height),
+        _ => img.crop_imm(0, top, img.width(), height)
+            .resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3)
+            .into_rgba8(),
+    }
+}
+
+fn resize_cover_view<I: image::GenericImageView>(
+    img: &I,
+    top: u32,
+    height: u32,
+) -> image::ImageBuffer<I::Pixel, Vec<<I::Pixel as image::Pixel>::Subpixel>>
+where
+    I::Pixel: 'static,
+    <I::Pixel as image::Pixel>::Subpixel: 'static,
+{
+    use image::imageops::{FilterType, crop_imm, resize};
+    let width = img.width();
+    // Borrow the trimmed rectangle. This avoids copying every decoded pixel
+    // before downsampling, while retaining the same framing and resize filter.
+    let view = crop_imm(img, 0, top, width, height);
+    let scale = 256.0 / f64::from(width.min(height));
+    let scaled = |n| (f64::from(n) * scale).round() as u32;
+    let scaled_w = scaled(width);
+    let scaled_h = scaled(height);
+    let resized = resize(&*view, scaled_w, scaled_h, FilterType::Lanczos3);
+    if scaled_w == 256 && scaled_h == 256 {
+        resized
+    } else {
+        crop_imm(&resized, (scaled_w - 256) / 2, (scaled_h - 256) / 2, 256, 256).to_image()
     }
 }
 
@@ -466,4 +505,30 @@ fn late_cover_retries_and_refreshes_without_track_change() {
     assert!(art.due.is_none());
     art.refresh(false, true, t, || cover(3));
     assert_eq!(art.rev, 3);
+}
+
+#[test]
+fn borrowed_cover_crop_matches_previous_pixels() {
+    use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage, Rgba, RgbaImage, imageops::FilterType};
+    for (width, height) in [(371, 211), (185, 279), (257, 257)] {
+        let content = |x: u32, y: u32| -> [u8; 3] {
+            if y < 9 || y >= height - 13 {
+                [0, 0, 0]
+            } else {
+                [100 + (x % 137) as u8, 70 + (y % 119) as u8, 77]
+            }
+        };
+        let rgb = RgbImage::from_fn(width, height, |x, y| Rgb(content(x, y)));
+        let rgba = RgbaImage::from_fn(width, height, |x, y| {
+            let [r, g, b] = content(x, y);
+            Rgba([r, g, b, 80 + (x % 176) as u8])
+        });
+        let gray = GrayImage::from_fn(width, height, |x, y| Luma([content(x, y)[0]]));
+        for src in [DynamicImage::ImageRgb8(rgb), DynamicImage::ImageRgba8(rgba), DynamicImage::ImageLuma8(gray)] {
+            assert_eq!(letterbox_rows(&src), (9, height - 22));
+            let expected = src.crop_imm(0, 9, width, height - 22)
+                .resize_to_fill(256, 256, FilterType::Lanczos3).into_rgba8();
+            assert_eq!(prepare_cover(&src), expected);
+        }
+    }
 }

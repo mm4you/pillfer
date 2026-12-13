@@ -5,7 +5,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
@@ -19,6 +19,7 @@ const API: &str = "https://api.github.com/repos/mm4you/pillfer/releases";
 const PAGE: &str = "https://github.com/mm4you/pillfer/releases";
 const EXE: &str = "pillfer-win-x64.exe";
 const SUMS: &str = "SHA256SUMS.txt";
+const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
 
 pub const RELEASES_PAGE: &str = PAGE;
 
@@ -53,13 +54,13 @@ impl InstalledUpdate {
         let start = Instant::now();
         loop {
             if ready.is_file() {
-                let _ = fs::remove_file(ready);
+                self.confirm_restart(ready);
                 return Ok(());
             }
             if let Some(status) = child.try_wait()? {
                 // The child may have acknowledged immediately before exiting.
                 if ready.is_file() {
-                    let _ = fs::remove_file(ready);
+                    self.confirm_restart(ready);
                     return Ok(());
                 }
                 return self.restore(anyhow::anyhow!(
@@ -77,6 +78,18 @@ impl InstalledUpdate {
         }
     }
 
+    fn confirm_restart(&self, ready: &Path) {
+        let result = (|| -> Result<()> {
+            let previous = Version::parse(env!("CARGO_PKG_VERSION"))?;
+            let current = Version::parse(&read_version_file(ready)?)?;
+            write_confirmation(&self.exe, &previous, &current)
+        })();
+        if let Err(error) = result {
+            tracing::warn!("Could not record successful update for backup cleanup: {error:#}");
+        }
+        let _ = fs::remove_file(ready);
+    }
+
     fn restore(self, error: anyhow::Error) -> Result<()> {
         fs::rename(&self.backup, &self.exe).with_context(|| {
             format!(
@@ -92,6 +105,65 @@ fn ready_path(exe: &Path, attempt: &str) -> PathBuf {
     exe.with_extension(format!("exe.{attempt}.ready"))
 }
 
+fn read_version_file(path: &Path) -> Result<String> {
+    let mut contents = String::new();
+    fs::File::open(path)?
+        .take(257)
+        .read_to_string(&mut contents)?;
+    ensure!(contents.len() <= 256, "Update confirmation is too long");
+    Ok(contents)
+}
+
+fn confirmation_path(exe: &Path) -> PathBuf {
+    exe.with_extension("exe.update-confirmed")
+}
+
+fn backup_path(exe: &Path, version: &Version) -> PathBuf {
+    exe.with_extension(format!("exe.{version}.old"))
+}
+
+fn write_confirmation(exe: &Path, previous: &Version, current: &Version) -> Result<()> {
+    ensure!(
+        previous < current && previous.build.is_empty() && current.build.is_empty(),
+        "Invalid version pair in update confirmation"
+    );
+    fs::write(confirmation_path(exe), format!("{previous} {current}"))?;
+    Ok(())
+}
+
+pub fn cleanup_previous_update() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    cleanup_confirmed(&exe, &current)
+}
+
+fn cleanup_confirmed(exe: &Path, current: &Version) -> Result<()> {
+    let receipt = confirmation_path(exe);
+    if !receipt.try_exists()? {
+        return Ok(());
+    }
+    let record = read_version_file(&receipt)?;
+    let (from, to) = record
+        .split_once(' ')
+        .context("Malformed update confirmation")?;
+    let previous = Version::parse(from)?;
+    let checked = Version::parse(to)?;
+    if checked != *current {
+        return Ok(());
+    }
+    ensure!(
+        previous < checked && previous.build.is_empty() && checked.build.is_empty(),
+        "Invalid version pair in update confirmation"
+    );
+    match fs::remove_file(backup_path(exe, &previous)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::remove_file(receipt)?;
+    Ok(())
+}
+
 pub fn acknowledge_update_startup() {
     let Ok(attempt) = std::env::var(UPDATE_ATTEMPT) else {
         return;
@@ -102,19 +174,30 @@ pub fn acknowledge_update_startup() {
     if parent.parse::<u32>().is_err() || stamp.parse::<u128>().is_err() {
         return;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Err(error) = OpenOptions::new()
+    let result = (|| -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let ready = ready_path(&exe, &attempt);
+        let temporary = exe.with_extension(format!("exe.{attempt}.ready-tmp"));
+        let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(ready_path(&exe, &attempt))
-        {
-            tracing::warn!("Could not acknowledge update startup: {error}");
+            .open(&temporary)?;
+        let written = file.write_all(env!("CARGO_PKG_VERSION").as_bytes());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temporary, ready));
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
         }
+        result?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        tracing::warn!("Could not acknowledge update startup: {error:#}");
     }
 }
 
 fn replace_executable(exe: &Path, bytes: &[u8]) -> Result<InstalledUpdate> {
-    let backup = exe.with_extension(concat!("exe.", env!("CARGO_PKG_VERSION"), ".old"));
+    let backup = backup_path(exe, &Version::parse(env!("CARGO_PKG_VERSION"))?);
     let staged = exe.with_extension(format!("exe.{}.update", std::process::id()));
     ensure!(
         !backup.try_exists()?,
@@ -149,6 +232,88 @@ fn replace_executable(exe: &Path, bytes: &[u8]) -> Result<InstalledUpdate> {
         let _ = fs::remove_file(staged);
     }
     result
+}
+
+fn pending_path(exe: &Path) -> PathBuf {
+    exe.with_extension("exe.pending-update")
+}
+
+fn save_pending(exe: &Path, tag: &str, bytes: &[u8]) -> Result<()> {
+    let path = pending_path(exe);
+    let temporary = exe.with_extension(format!("exe.{}.pending-tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    // Commit the version, checksum and executable together with one rename.
+    let result = (|| -> Result<()> {
+        writeln!(file, "{tag} {}", hex::encode(Sha256::digest(bytes)))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, &path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub fn apply_pending_update(skipped: Option<&str>) -> Result<Option<InstalledUpdate>> {
+    let exe = std::env::current_exe()?;
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    apply_pending(&exe, &current, skipped)
+}
+
+fn apply_pending(
+    exe: &Path,
+    current: &Version,
+    skipped: Option<&str>,
+) -> Result<Option<InstalledUpdate>> {
+    let path = pending_path(exe);
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    let mut package = Vec::new();
+    file.take((MAX_UPDATE_BYTES + 257) as u64)
+        .read_to_end(&mut package)?;
+    ensure!(
+        package.len() <= MAX_UPDATE_BYTES + 256,
+        "Staged update is too large"
+    );
+    let mut parts = package.splitn(2, |&byte| byte == b'\n');
+    let header = parts.next().unwrap_or_default();
+    ensure!(header.len() <= 255, "Staged update header is too long");
+    let (tag, digest) = std::str::from_utf8(header)?
+        .split_once(' ')
+        .context("Invalid staged update header")?;
+    let target = Version::parse(tag.strip_prefix('v').context("Invalid staged update tag")?)?;
+    if target <= *current
+        || skipped == Some(tag)
+        || (current.pre.is_empty() && !target.pre.is_empty())
+    {
+        return Ok(None);
+    }
+    ensure!(
+        target.build.is_empty(),
+        "Staged update tag contains build metadata"
+    );
+    let bytes = parts.next().context("Staged executable is missing")?;
+    ensure!(
+        bytes.starts_with(b"MZ") && bytes.len() <= MAX_UPDATE_BYTES,
+        "Invalid staged executable"
+    );
+    let mut expected = [0; 32];
+    hex::decode_to_slice(digest, &mut expected)?;
+    verify(bytes, bytes.len(), expected)?;
+
+    // Consume before installing. A launch failure restores the old EXE without
+    // repeatedly retrying the same update each time that EXE is opened.
+    fs::remove_file(&path)?;
+    replace_executable(exe, bytes).map(Some)
 }
 
 pub struct UpdateInstall {
@@ -204,6 +369,24 @@ impl UpdateChecks {
 
     pub fn check_now(&self) {
         let _ = self.requests.try_send(());
+    }
+
+    pub fn stage(&self, update: Update) -> crossbeam_channel::Receiver<Result<()>> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.runtime.spawn(async move {
+            let result = async {
+                let bytes = update.download_with(|_| {}).await?;
+                ensure!(
+                    bytes.starts_with(b"MZ"),
+                    "Update is not a Windows executable"
+                );
+                let exe = std::env::current_exe()?;
+                tokio::task::spawn_blocking(move || save_pending(&exe, &update.tag, &bytes)).await?
+            }
+            .await;
+            let _ = tx.send(result);
+        });
+        rx
     }
 
     pub fn install(&self, update: Update) -> UpdateInstall {
@@ -274,7 +457,7 @@ fn select(current: &Version, releases: Vec<Release>) -> Option<Update> {
                 .assets
                 .iter()
                 .find(|a| a.name == SUMS && a.state == "uploaded")?;
-            if exe.size == 0 || exe.size > 128 * 1024 * 1024 {
+            if exe.size == 0 || exe.size > MAX_UPDATE_BYTES {
                 return None;
             }
             Some(Update {
@@ -553,6 +736,78 @@ mod tests {
             drop(process.stdin.take());
             let _ = process.wait();
             attempt
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn pending_update_respects_the_channel_and_is_consumed_once() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pillfer-pending-test-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let exe = dir.join("pillfer.exe");
+            let original = b"MZ original";
+            let replacement = b"MZ replacement";
+            let current = Version::new(0, 2, 9);
+            fs::write(&exe, original)?;
+            save_pending(&exe, "v0.2.10-preview", replacement)?;
+            assert!(apply_pending(&exe, &current, None)?.is_none());
+            save_pending(&exe, "v0.2.10", replacement)?;
+            assert!(apply_pending(&exe, &current, Some("v0.2.10"))?.is_none());
+            assert_eq!(fs::read(&exe)?, original);
+
+            let package = pending_path(&exe);
+            let good = fs::read(&package)?;
+            let mut corrupted = good.clone();
+            *corrupted.last_mut().unwrap() ^= 1;
+            fs::write(&package, corrupted)?;
+            assert!(apply_pending(&exe, &current, None).is_err());
+            assert_eq!(fs::read(&exe)?, original);
+
+            fs::write(&package, good)?;
+            let restored = apply_pending(&exe, &current, None)?.unwrap();
+            assert_eq!(fs::read(&exe)?, replacement);
+            assert!(!package.exists());
+            assert!(restored.restore(anyhow::anyhow!("test recovery")).is_err());
+            assert_eq!(fs::read(&exe)?, original);
+            assert!(apply_pending(&exe, &current, None)?.is_none());
+            Ok(())
+        })();
+        fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn removes_only_the_backup_for_a_confirmed_update() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pillfer-cleanup-test-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let exe = dir.join("pillfer.exe");
+            let previous = Version::parse(env!("CARGO_PKG_VERSION"))?;
+            let next = Version::new(previous.major + 1, 0, 0);
+            fs::write(&exe, b"original")?;
+            let update = replace_executable(&exe, b"replacement")?;
+            let backup = update.backup.clone();
+            let unrelated = backup_path(&exe, &Version::new(0, 1, 0));
+            fs::write(&unrelated, b"other backup")?;
+            cleanup_confirmed(&exe, &next)?;
+            assert!(backup.exists());
+
+            let ready = ready_path(&exe, "123-456");
+            fs::write(&ready, next.to_string())?;
+            update.confirm_restart(&ready);
+            assert!(!ready.exists());
+            cleanup_confirmed(&exe, &previous)?;
+            assert!(backup.exists());
+            assert!(confirmation_path(&exe).exists());
+
+            cleanup_confirmed(&exe, &next)?;
+            assert!(!backup.exists());
+            assert!(!confirmation_path(&exe).exists());
+            assert!(unrelated.exists());
+            assert_eq!(fs::read(&exe)?, b"replacement");
+            Ok(())
         })();
         fs::remove_dir_all(dir)?;
         result
