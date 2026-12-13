@@ -24,6 +24,9 @@ pub struct PillLayout {
     pub metaball_k: f32,
     /// Top-bezel liquid meniscus bridge strength when dropping in/out (> 0 enables)
     pub ceiling_meniscus_k: f32,
+    /// Subtle cursor-driven magnetic edge offset (DIPs)
+    pub reach_x: f32,
+    pub reach_y: f32,
 }
 
 impl Default for PillLayout {
@@ -42,6 +45,8 @@ impl Default for PillLayout {
             sub_radius: 0.0,
             metaball_k: 18.0,
             ceiling_meniscus_k: 0.0,
+            reach_x: 0.0,
+            reach_y: 0.0,
         }
     }
 }
@@ -50,9 +55,26 @@ impl Default for PillLayout {
 pub enum HitZoneId {
     IslandBody,
     TabMedia,
+    TabTools,
     TabMixer,
     TabAgents,
     TabSystem,
+    ToolsSubShelf,
+    ToolsSubClips,
+    ToolsSubFocus,
+    ToolsSubPalette,
+    TriggerOcr,
+    PomodoroToggle,
+    PomodoroReset,
+    PomodoroPreset(u32),
+    ShelfAddFile,
+    ShelfCopyFile(u64),
+    ShelfOpen(u64),
+    ShelfRemove(u64),
+    ShelfClear,
+    ClipCopy(u64),
+    PaletteItem(usize),
+    BrightnessBar,
     MediaPrev,
     MediaToggle,
     MediaNext,
@@ -66,6 +88,8 @@ pub enum HitZoneId {
     ToggleMaterial,
     ToggleLiveCapture,
     ToggleAutoHide,
+    ToggleVinyl,
+    ToggleStartup,
     CollapseButton,
 }
 

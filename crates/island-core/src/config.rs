@@ -32,6 +32,10 @@ pub struct Config {
     pub auto_hide_when_idle: bool,
     pub follow_mouse_monitor: bool,
     pub hook_port: u16,
+    pub vinyl_artwork: bool,
+    pub magnetic_reach: bool,
+    pub run_at_startup: bool,
+    pub pomodoro_minutes: u32,
 }
 
 impl Default for Config {
@@ -49,6 +53,10 @@ impl Default for Config {
             auto_hide_when_idle: true,
             follow_mouse_monitor: false,
             hook_port: 47329,
+            vinyl_artwork: false,
+            magnetic_reach: true,
+            run_at_startup: false,
+            pomodoro_minutes: 25,
         }
     }
 }

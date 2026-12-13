@@ -11,9 +11,177 @@ pub enum IslandMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandedTab {
     Media,
+    Tools,
     AudioMixer,
     Agents,
     System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolsSubTab {
+    Shelf,
+    Clips,
+    Focus,
+    Palette,
+}
+
+#[derive(Debug, Clone)]
+pub struct ShelfItem {
+    pub id: u64,
+    pub path: String,
+    pub name: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClipEntry {
+    pub id: u64,
+    pub preview: String,
+    pub full_text: String,
+    pub is_image: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct PomodoroState {
+    pub total_secs: u32,
+    pub remaining_secs: u32,
+    pub running: bool,
+    pub finished_flash: f32,
+    frac_accum: f32,
+}
+
+impl PomodoroState {
+    pub fn new(minutes: u32) -> Self {
+        let secs = minutes.clamp(1, 180) * 60;
+        Self {
+            total_secs: secs,
+            remaining_secs: secs,
+            running: false,
+            finished_flash: 0.0,
+            frac_accum: 0.0,
+        }
+    }
+
+    pub fn toggle(&mut self) {
+        if self.remaining_secs == 0 {
+            self.remaining_secs = self.total_secs;
+        }
+        self.running = !self.running;
+        self.finished_flash = 0.0;
+    }
+
+    pub fn reset(&mut self) {
+        self.running = false;
+        self.remaining_secs = self.total_secs;
+        self.frac_accum = 0.0;
+        self.finished_flash = 0.0;
+    }
+
+    pub fn set_minutes(&mut self, minutes: u32) {
+        let secs = minutes.clamp(1, 180) * 60;
+        self.total_secs = secs;
+        self.remaining_secs = secs;
+        self.running = false;
+        self.frac_accum = 0.0;
+        self.finished_flash = 0.0;
+    }
+
+    /// Returns `true` on the exact frame the timer hits 00:00.
+    pub fn tick(&mut self, dt_sec: f32) -> bool {
+        if self.finished_flash > 0.0 {
+            self.finished_flash = (self.finished_flash - dt_sec).max(0.0);
+        }
+        if !self.running {
+            return false;
+        }
+        self.frac_accum += dt_sec.max(0.0);
+        while self.frac_accum >= 1.0 {
+            self.frac_accum -= 1.0;
+            if self.remaining_secs > 0 {
+                self.remaining_secs -= 1;
+            }
+            if self.remaining_secs == 0 {
+                self.running = false;
+                self.finished_flash = 3.5;
+                self.frac_accum = 0.0;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn progress(&self) -> f32 {
+        if self.total_secs == 0 {
+            return 0.0;
+        }
+        1.0 - (self.remaining_secs as f32 / self.total_secs as f32).clamp(0.0, 1.0)
+    }
+
+    pub fn formatted(&self) -> String {
+        let m = self.remaining_secs / 60;
+        let s = self.remaining_secs % 60;
+        format!("{m:02}:{s:02}")
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BrightnessState {
+    pub supported: bool,
+    pub level: u8,
+}
+
+impl Default for BrightnessState {
+    fn default() -> Self {
+        Self {
+            supported: false,
+            level: 80,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastState {
+    pub title: String,
+    pub body: String,
+    pub until_sec: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinCmd {
+    ToggleShape,
+    ToggleMaterial,
+    ToggleVinyl,
+    TriggerOcr,
+    OpenShelf,
+    OpenClips,
+    TogglePomodoro,
+    OpenSettings,
+    OpenTerminal,
+    OpenExplorer,
+    LockWorkstation,
+}
+
+#[derive(Debug, Clone)]
+pub enum PaletteAction {
+    CopyText(String),
+    LaunchPath(String),
+    LaunchCmd(String),
+    OpenUrl(String),
+    Builtin(BuiltinCmd),
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteEntry {
+    pub title: String,
+    pub subtitle: String,
+    pub action: PaletteAction,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PaletteState {
+    pub query: String,
+    pub results: Vec<PaletteEntry>,
+    pub selected: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -192,5 +360,26 @@ impl AgentState {
                 .sessions
                 .iter()
                 .any(|s| matches!(s.status, AgentStatus::Working | AgentStatus::Waiting))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PomodoroState;
+
+    #[test]
+    fn pomodoro_ticks_finishes_and_resets() {
+        let mut p = PomodoroState::new(1);
+        assert_eq!(p.formatted(), "01:00");
+        p.toggle();
+        assert!(p.running);
+        assert!(!p.tick(30.0));
+        assert_eq!(p.formatted(), "00:30");
+        assert!(p.tick(30.5));
+        assert!(!p.running);
+        assert_eq!(p.remaining_secs, 0);
+        assert!(p.finished_flash > 1.0);
+        p.reset();
+        assert_eq!(p.remaining_secs, 60);
     }
 }

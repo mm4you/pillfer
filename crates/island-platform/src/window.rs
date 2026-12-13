@@ -1,15 +1,21 @@
 use crate::fullscreen::{ensure_topmost, is_foreground_fullscreen};
+use crate::region_picker::spawn_region_picker;
 use crate::tab_guard::{TabGuard, has_top_bar_window_under};
 use crate::tray::{TrayAction, TrayController};
 use anyhow::Result;
 use crossbeam_channel::{Receiver, Sender};
 use island_core::{
-    AgentKind, AgentState, AudioState, BatteryState, Config, ExpandedTab, HitZone, HitZoneId,
-    IslandCommand, IslandEvent, IslandMode, MaterialMode, MediaState, PendingPermission,
-    PillLayout, PrivacyState, STAGE_H, STAGE_W, ShapeMode, Spring, sdf_island,
+    AgentKind, AgentState, AudioState, BatteryState, BrightnessState, BuiltinCmd, ClipEntry,
+    Config, ExpandedTab, HitZone, HitZoneId, IslandCommand, IslandEvent, IslandMode, MaterialMode,
+    MediaState, PaletteAction, PaletteIndex, PaletteState, PendingPermission, PillLayout,
+    PomodoroState, PrivacyState, STAGE_H, STAGE_W, ShapeMode, ShelfItem, Spring, ToastState,
+    ToolsSubTab, sdf_island,
 };
 use island_render::Renderer;
 use island_render::ui_pass::UiSnapshot;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
@@ -21,21 +27,37 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_LBUTTON, VK_MENU,
+    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, UnregisterHotKey, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_RETURN,
+    VK_SPACE, VK_UP,
 };
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE,
     GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_NOACTIVATE, MSG, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
     WM_QUIT, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_core::{HSTRING, w};
+
+const HOTKEY_PALETTE_ID: i32 = 1;
+const HOTKEY_OCR_ID: i32 = 2;
+
+#[derive(Debug, Clone, Copy)]
+enum KeyAction {
+    Char(char),
+    Backspace,
+    Up,
+    Down,
+    Enter,
+    Escape,
+}
 
 struct WindowBridgeState {
     layout: PillLayout,
@@ -47,12 +69,17 @@ struct WindowBridgeState {
     cursor_xy: [f32; 2],
     last_cursor_sample: (f32, f32, Instant),
     cursor_speed_px_s: f32,
+    drag_vel_x: f32,
     pending_clicks: Vec<(f32, f32)>,
     pending_drag_pos: Option<(f32, f32)>,
     mouse_down: bool,
     over_interactive_widget: bool,
     pending_wheel_steps: i32,
     pending_reposition: bool,
+    keyboard_capture_active: bool,
+    pending_keys: Vec<KeyAction>,
+    pending_drops: Vec<String>,
+    pending_hotkeys: Vec<i32>,
 }
 
 impl WindowBridgeState {
@@ -67,12 +94,17 @@ impl WindowBridgeState {
             cursor_xy: [STAGE_W * 0.5, 24.0],
             last_cursor_sample: (STAGE_W * 0.5, 24.0, Instant::now()),
             cursor_speed_px_s: 0.0,
+            drag_vel_x: 0.0,
             pending_clicks: Vec::new(),
             pending_drag_pos: None,
             mouse_down: false,
             over_interactive_widget: false,
             pending_wheel_steps: 0,
             pending_reposition: false,
+            keyboard_capture_active: false,
+            pending_keys: Vec::new(),
+            pending_drops: Vec::new(),
+            pending_hotkeys: Vec::new(),
         }
     }
 }
@@ -139,6 +171,14 @@ pub fn run_island_loop(
 
     let mut bridge = Box::new(WindowBridgeState::new(dpi_scale, stage_left, stage_top));
     unsafe {
+        DragAcceptFiles(hwnd, true);
+        let _ = RegisterHotKey(Some(hwnd), HOTKEY_PALETTE_ID, MOD_ALT, VK_SPACE.0 as u32);
+        let _ = RegisterHotKey(
+            Some(hwnd),
+            HOTKEY_OCR_ID,
+            MOD_CONTROL | MOD_SHIFT,
+            b'O' as u32,
+        );
         SetWindowLongPtrW(
             hwnd,
             GWLP_USERDATA,
@@ -163,8 +203,10 @@ pub fn run_island_loop(
     let tray = TrayController::new(&config)?;
     let mut active_drag_zone: Option<HitZone> = None;
 
-    // Application state (env overrides let preview captures inspect Expanded/Notch without mutating config)
-    let start_expanded = std::env::var("PILLFER_START_EXPANDED").ok().as_deref() == Some("1")
+    // Application state (env overrides let preview captures inspect Expanded/Notch/Tools without mutating config)
+    let start_tools = std::env::var("PILLFER_START_TOOLS").ok().as_deref() == Some("1");
+    let start_expanded = start_tools
+        || std::env::var("PILLFER_START_EXPANDED").ok().as_deref() == Some("1")
         || std::env::var("AETHER_START_EXPANDED").ok().as_deref() == Some("1");
     if std::env::var("PILLFER_START_NOTCH").ok().as_deref() == Some("1")
         || std::env::var("AETHER_START_NOTCH").ok().as_deref() == Some("1")
@@ -176,13 +218,32 @@ pub fn run_island_loop(
     } else {
         IslandMode::Idle
     };
-    let mut tab = ExpandedTab::Media;
+    let mut tab = if start_tools {
+        ExpandedTab::Tools
+    } else {
+        ExpandedTab::Media
+    };
+    let mut tools_sub = ToolsSubTab::Shelf;
     let mut media = MediaState::default();
     let mut audio = AudioState::default();
     let mut privacy = PrivacyState::default();
     let mut battery = BatteryState::default();
+    let mut brightness = BrightnessState::default();
     let mut agents = AgentState::default();
+    let mut shelf: Vec<ShelfItem> = Vec::new();
+    let mut next_shelf_id = 1u64;
+    let mut clips: Vec<ClipEntry> = Vec::new();
+    let mut pomodoro = PomodoroState::new(config.pomodoro_minutes);
+    let palette_index = PaletteIndex::build();
+    let mut palette = PaletteState {
+        query: String::new(),
+        results: palette_index.search(""),
+        selected: 0,
+    };
+    let mut toast: Option<ToastState> = None;
     let mut hit_zones: Vec<HitZone> = Vec::new();
+    let (ocr_tx, ocr_rx) = crossbeam_channel::unbounded::<(i32, i32, i32, i32)>();
+    let (file_pick_tx, file_pick_rx) = crossbeam_channel::unbounded::<Vec<String>>();
 
     // Springs
     let init_notch = if config.shape_mode == ShapeMode::MacBookNotch {
@@ -213,6 +274,8 @@ pub fn run_island_loop(
     let mut sp_yield = Spring::morph(1.0);
     let mut sp_cur_light = Spring::morph(0.0);
     let mut sp_vol_hud = Spring::morph(0.0);
+    let mut sp_reach_x = Spring::morph(0.0);
+    let mut sp_reach_y = Spring::morph(0.0);
     // Water-droplet ("giọt nước rơi tỏm xuống") spring: starts at 0.0 -> drops to 1.0 on launch
     let mut sp_drop = Spring::new(0.0, 290.0, 18.5);
 
@@ -269,6 +332,20 @@ pub fn run_island_loop(
                 IslandEvent::BatteryUpdated(b) => {
                     battery = b;
                 }
+                IslandEvent::BrightnessUpdated(br) => {
+                    brightness = br;
+                }
+                IslandEvent::ClipboardUpdated(c) => {
+                    clips = c;
+                }
+                IslandEvent::OcrCompleted(_txt) => {}
+                IslandEvent::Toast { title, body } => {
+                    toast = Some(ToastState {
+                        title,
+                        body,
+                        until_sec: start_instant.elapsed().as_secs_f32() + 3.0,
+                    });
+                }
                 IslandEvent::AgentsUpdated(s) => {
                     agents.sessions = s;
                 }
@@ -289,9 +366,88 @@ pub fn run_island_loop(
             }
         }
 
+        // 2b. Handle OCR region results, dropped files, picked files & global hotkeys
+        while let Ok((x, y, w, h)) = ocr_rx.try_recv() {
+            let _ = cmd_tx.send(IslandCommand::RunOcrRect { x, y, w, h });
+        }
+        let mut all_new_files: Vec<String> = bridge.pending_drops.drain(..).collect();
+        while let Ok(picked) = file_pick_rx.try_recv() {
+            all_new_files.extend(picked);
+        }
+        if !all_new_files.is_empty() {
+            let mut added = 0usize;
+            for p in all_new_files {
+                if shelf.iter().any(|s| s.path.eq_ignore_ascii_case(&p)) {
+                    continue;
+                }
+                let path_obj = Path::new(&p);
+                let name = path_obj
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&p)
+                    .to_string();
+                let size_bytes = std::fs::metadata(path_obj).map(|m| m.len()).unwrap_or(0);
+                shelf.insert(
+                    0,
+                    ShelfItem {
+                        id: next_shelf_id,
+                        path: p,
+                        name,
+                        size_bytes,
+                    },
+                );
+                next_shelf_id += 1;
+                added += 1;
+            }
+            shelf.truncate(12);
+            if added > 0 {
+                mode = IslandMode::Expanded;
+                tab = ExpandedTab::Tools;
+                tools_sub = ToolsSubTab::Shelf;
+                toast = Some(ToastState {
+                    title: "File Shelf".into(),
+                    body: format!("Stashed {added} file(s)"),
+                    until_sec: start_instant.elapsed().as_secs_f32() + 2.8,
+                });
+            }
+        }
+        for hk in bridge.pending_hotkeys.drain(..) {
+            match hk {
+                HOTKEY_PALETTE_ID => {
+                    mode = IslandMode::Expanded;
+                    tab = ExpandedTab::Tools;
+                    tools_sub = ToolsSubTab::Palette;
+                    palette.query.clear();
+                    palette.results = palette_index.search("");
+                    palette.selected = 0;
+                    unsafe {
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                HOTKEY_OCR_ID => {
+                    spawn_region_picker(ocr_tx.clone());
+                }
+                _ => {}
+            }
+        }
+
         // 3. Handle Tray actions
         while let Some(action) = tray.poll_action() {
             match action {
+                TrayAction::OpenPalette => {
+                    mode = IslandMode::Expanded;
+                    tab = ExpandedTab::Tools;
+                    tools_sub = ToolsSubTab::Palette;
+                    palette.query.clear();
+                    palette.results = palette_index.search("");
+                    palette.selected = 0;
+                    unsafe {
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                }
+                TrayAction::TriggerOcr => {
+                    spawn_region_picker(ocr_tx.clone());
+                }
                 TrayAction::ToggleShape => {
                     config.shape_mode = match config.shape_mode {
                         ShapeMode::FloatingPill => ShapeMode::MacBookNotch,
@@ -305,6 +461,11 @@ pub fn run_island_loop(
                         MaterialMode::LiquidGlass => MaterialMode::Obsidian,
                         MaterialMode::Obsidian => MaterialMode::LiquidGlass,
                     };
+                    let _ = config.save();
+                    tray.sync_labels(&config);
+                }
+                TrayAction::ToggleVinyl => {
+                    config.vinyl_artwork = !config.vinyl_artwork;
                     let _ = config.save();
                     tray.sync_labels(&config);
                 }
@@ -326,6 +487,12 @@ pub fn run_island_loop(
                 }
                 TrayAction::ToggleFullscreenHide => {
                     config.hide_in_fullscreen = !config.hide_in_fullscreen;
+                    let _ = config.save();
+                    tray.sync_labels(&config);
+                }
+                TrayAction::ToggleStartup => {
+                    config.run_at_startup = !config.run_at_startup;
+                    let _ = cmd_tx.send(IslandCommand::SetStartup(config.run_at_startup));
                     let _ = config.save();
                     tray.sync_labels(&config);
                 }
@@ -403,6 +570,7 @@ pub fn run_island_loop(
                             z.id,
                             HitZoneId::MediaSeekBar
                                 | HitZoneId::MasterVolumeBar
+                                | HitZoneId::BrightnessBar
                                 | HitZoneId::AppVolumeBar(_)
                         ) && z.contains(dx, bridge.cursor_xy[1])
                     })
@@ -418,6 +586,11 @@ pub fn run_island_loop(
                     HitZoneId::MasterVolumeBar => {
                         audio.master_volume = frac;
                         let _ = cmd_tx.send(IslandCommand::SetMasterVolume(frac));
+                    }
+                    HitZoneId::BrightnessBar => {
+                        let lvl = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                        brightness.level = lvl;
+                        let _ = cmd_tx.send(IslandCommand::SetBrightness(lvl));
                     }
                     HitZoneId::AppVolumeBar(pid) => {
                         if let Some(s) = audio.sessions.iter_mut().find(|s| s.pid == pid) {
@@ -451,9 +624,86 @@ pub fn run_island_loop(
                         mode = IslandMode::Compact;
                     }
                     HitZoneId::TabMedia => tab = ExpandedTab::Media,
+                    HitZoneId::TabTools => tab = ExpandedTab::Tools,
                     HitZoneId::TabMixer => tab = ExpandedTab::AudioMixer,
                     HitZoneId::TabAgents => tab = ExpandedTab::Agents,
                     HitZoneId::TabSystem => tab = ExpandedTab::System,
+                    HitZoneId::ToolsSubShelf => tools_sub = ToolsSubTab::Shelf,
+                    HitZoneId::ToolsSubClips => tools_sub = ToolsSubTab::Clips,
+                    HitZoneId::ToolsSubFocus => tools_sub = ToolsSubTab::Focus,
+                    HitZoneId::ToolsSubPalette => {
+                        tools_sub = ToolsSubTab::Palette;
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                        }
+                    }
+                    HitZoneId::TriggerOcr => {
+                        mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+                        spawn_region_picker(ocr_tx.clone());
+                    }
+                    HitZoneId::PomodoroToggle => pomodoro.toggle(),
+                    HitZoneId::PomodoroReset => pomodoro.reset(),
+                    HitZoneId::PomodoroPreset(mins) => {
+                        pomodoro.set_minutes(mins);
+                        config.pomodoro_minutes = mins;
+                        let _ = config.save();
+                    }
+                    HitZoneId::ShelfAddFile => {
+                        spawn_file_picker(file_pick_tx.clone());
+                    }
+                    HitZoneId::ShelfCopyFile(id) => {
+                        if let Some(item) = shelf.iter().find(|s| s.id == id) {
+                            let _ = cmd_tx.send(IslandCommand::CopyFiles(vec![item.path.clone()]));
+                        }
+                    }
+                    HitZoneId::ShelfOpen(id) => {
+                        if let Some(item) = shelf.iter().find(|s| s.id == id) {
+                            let p = HSTRING::from(item.path.clone());
+                            unsafe {
+                                ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
+                            }
+                        }
+                    }
+                    HitZoneId::ShelfRemove(id) => {
+                        shelf.retain(|s| s.id != id);
+                    }
+                    HitZoneId::ShelfClear => {
+                        shelf.clear();
+                    }
+                    HitZoneId::ClipCopy(id) => {
+                        if let Some(c) = clips.iter().find(|c| c.id == id) {
+                            let _ = cmd_tx.send(IslandCommand::CopyText(c.full_text.clone()));
+                            toast = Some(ToastState {
+                                title: "Copied".into(),
+                                body: c.preview.clone(),
+                                until_sec: start_instant.elapsed().as_secs_f32() + 2.2,
+                            });
+                        }
+                    }
+                    HitZoneId::PaletteItem(idx) => {
+                        if let Some(entry) = palette.results.get(idx).cloned() {
+                            execute_palette_action(
+                                entry.action,
+                                &cmd_tx,
+                                &mut config,
+                                &tray,
+                                &mut mode,
+                                &mut tab,
+                                &mut tools_sub,
+                                &mut pomodoro,
+                                &media,
+                                &ocr_tx,
+                                &mut toast,
+                                start_instant.elapsed().as_secs_f32(),
+                            );
+                        }
+                    }
+                    HitZoneId::BrightnessBar => {
+                        let frac = ((cx - zone.left) / (zone.right - zone.left).max(1.0)).clamp(0.0, 1.0);
+                        let lvl = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                        brightness.level = lvl;
+                        let _ = cmd_tx.send(IslandCommand::SetBrightness(lvl));
+                    }
                     HitZoneId::MediaPrev => {
                         let _ = cmd_tx.send(IslandCommand::MediaPrev);
                     }
@@ -526,6 +776,67 @@ pub fn run_island_loop(
                         let _ = config.save();
                         tray.sync_labels(&config);
                     }
+                    HitZoneId::ToggleVinyl => {
+                        config.vinyl_artwork = !config.vinyl_artwork;
+                        let _ = config.save();
+                        tray.sync_labels(&config);
+                    }
+                    HitZoneId::ToggleStartup => {
+                        config.run_at_startup = !config.run_at_startup;
+                        let _ = cmd_tx.send(IslandCommand::SetStartup(config.run_at_startup));
+                        let _ = config.save();
+                        tray.sync_labels(&config);
+                    }
+                }
+            }
+        }
+
+        // 6b. Handle Palette keyboard events
+        bridge.keyboard_capture_active =
+            mode == IslandMode::Expanded && tab == ExpandedTab::Tools && tools_sub == ToolsSubTab::Palette;
+        let keys: Vec<KeyAction> = bridge.pending_keys.drain(..).collect();
+        for ka in keys {
+            if !bridge.keyboard_capture_active {
+                continue;
+            }
+            match ka {
+                KeyAction::Char(ch) => {
+                    palette.query.push(ch);
+                    palette.results = palette_index.search(&palette.query);
+                    palette.selected = 0;
+                }
+                KeyAction::Backspace => {
+                    palette.query.pop();
+                    palette.results = palette_index.search(&palette.query);
+                    palette.selected = 0;
+                }
+                KeyAction::Up => {
+                    palette.selected = palette.selected.saturating_sub(1);
+                }
+                KeyAction::Down => {
+                    let max_i = palette.results.len().saturating_sub(1);
+                    palette.selected = (palette.selected + 1).min(max_i);
+                }
+                KeyAction::Enter => {
+                    if let Some(entry) = palette.results.get(palette.selected).cloned() {
+                        execute_palette_action(
+                            entry.action,
+                            &cmd_tx,
+                            &mut config,
+                            &tray,
+                            &mut mode,
+                            &mut tab,
+                            &mut tools_sub,
+                            &mut pomodoro,
+                            &media,
+                            &ocr_tx,
+                            &mut toast,
+                            start_instant.elapsed().as_secs_f32(),
+                        );
+                    }
+                }
+                KeyAction::Escape => {
+                    mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
                 }
             }
         }
@@ -638,9 +949,12 @@ pub fn run_island_loop(
                 || last_hover_at.is_some_and(|t| t.elapsed() < Duration::from_millis(750)));
 
         let vol_hud_on = last_vol_hud_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
+        let now_toast_active = toast.as_ref().is_some_and(|t| now_sec < t.until_sec);
         let base_should_show = !config.auto_hide_when_idle
             || mode == IslandMode::Expanded
             || media.active
+            || pomodoro.running
+            || now_toast_active
             || agents.has_live_activity()
             || privacy.mic_active
             || privacy.cam_active
@@ -657,18 +971,18 @@ pub fn run_island_loop(
 
         let (t_w, t_h, t_r, t_top) = match mode {
             IslandMode::Expanded => (
-                if is_notch { 378.0 } else { 364.0 },
-                if is_notch { 162.0 } else { 158.0 },
+                if is_notch { 404.0 } else { 392.0 },
+                if is_notch { 178.0 } else { 174.0 },
                 if is_notch { 18.0 } else { 28.0 },
                 if is_notch { 0.0 } else { 6.0 },
             ),
             IslandMode::Compact => (
                 if is_notch {
-                    if bridge.hovered { 214.0 } else { 204.0 }
+                    if bridge.hovered { 222.0 } else { 212.0 }
                 } else if bridge.hovered {
-                    196.0
+                    204.0
                 } else {
-                    186.0
+                    194.0
                 },
                 if is_notch {
                     if bridge.hovered { 32.0 } else { 30.0 }
@@ -681,13 +995,15 @@ pub fn run_island_loop(
                 if is_notch { 0.0 } else { 4.0 },
             ),
             IslandMode::Idle | IslandMode::Parked => (
-                if is_notch {
+                if now_toast_active {
+                    if bridge.hovered { 210.0 } else { 200.0 }
+                } else if is_notch {
                     (if bridge.hovered { 148.0 } else { 138.0 })
-                        + if agents.has_live_activity() { 26.0 } else { 0.0 }
+                        + if agents.has_live_activity() || pomodoro.running { 28.0 } else { 0.0 }
                 } else if bridge.hovered {
-                    112.0
+                    104.0
                 } else {
-                    102.0
+                    94.0
                 },
                 if is_notch {
                     if bridge.hovered { 30.0 } else { 28.0 }
@@ -744,6 +1060,43 @@ pub fn run_island_loop(
         let dt = last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
         last_frame = Instant::now();
 
+        if pomodoro.tick(dt) {
+            toast = Some(ToastState {
+                title: "Focus Done!".into(),
+                body: format!("Completed {}m session", config.pomodoro_minutes),
+                until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
+            });
+        }
+
+        // Subtle Magnetic Reach toward cursor when nearby outside Floating Pill
+        let (reach_tx, reach_ty) = if config.magnetic_reach
+            && !is_notch
+            && mode != IslandMode::Expanded
+            && !tab_dodge_active
+            && sp_drop.value > 0.85
+            && has_cur
+            && !inside_island_now
+        {
+            let hw = sp_width.value * 0.5;
+            let hh = sp_height.value * 0.5;
+            let cy_base = sp_top_y.value + hh;
+            let dx_edge = (lx_cur - STAGE_W * 0.5).abs() - hw;
+            let dy_edge = (ly_cur - cy_base).abs() - hh;
+            let edge_dist = (dx_edge.max(0.0).powi(2) + dy_edge.max(0.0).powi(2)).sqrt();
+            if edge_dist > 0.0 && edge_dist < 95.0 {
+                let k = 1.0 - edge_dist / 95.0;
+                let dir_x = (lx_cur - STAGE_W * 0.5) / ((lx_cur - STAGE_W * 0.5).abs().max(24.0));
+                let dir_y = ((ly_cur - cy_base) / 36.0).clamp(-0.35, 1.0);
+                (dir_x * 2.5 * k, dir_y * 2.0 * k)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        sp_reach_x.set_target(reach_tx);
+        sp_reach_y.set_target(reach_ty);
+
         let mut animating = false;
         animating |= sp_width.step(dt);
         animating |= sp_height.step(dt);
@@ -758,6 +1111,8 @@ pub fn run_island_loop(
         animating |= sp_yield.step(dt);
         animating |= sp_cur_light.step(dt);
         animating |= sp_vol_hud.step(dt);
+        animating |= sp_reach_x.step(dt);
+        animating |= sp_reach_y.step(dt);
         animating |= sp_drop.step(dt);
 
         // Water-droplet drop-in kinematics: vertical drop + volume-preserving squash & stretch + ceiling meniscus
@@ -799,6 +1154,8 @@ pub fn run_island_loop(
             sub_radius: if drop_opacity > 0.2 { sp_sub_r.value.max(0.0) } else { 0.0 },
             metaball_k: 9.5,
             ceiling_meniscus_k: meniscus_k,
+            reach_x: sp_reach_x.value,
+            reach_y: sp_reach_y.value,
         };
 
         let accent_strength = if media.active {
@@ -820,11 +1177,13 @@ pub fn run_island_loop(
         let snap = UiSnapshot {
             mode,
             tab,
+            tools_sub,
             expand_t: sp_expand.value,
             compact_t: sp_compact.value,
             drop_opacity,
             yield_fade: sp_yield.value,
             time_sec,
+            dt_sec: dt,
             cursor_xy: bridge.cursor_xy,
             layout: &bridge.layout,
             config: &config,
@@ -832,7 +1191,15 @@ pub fn run_island_loop(
             audio: &audio,
             privacy: &privacy,
             battery: &battery,
+            brightness: &brightness,
             agents: &agents,
+            shelf: &shelf,
+            clips: &clips,
+            pomodoro: &pomodoro,
+            palette: &palette,
+            toast: toast.as_ref(),
+            active_drag_id: active_drag_zone.map(|z| z.id),
+            drag_vel_x: bridge.drag_vel_x,
             live_capture_active: false,
             volume_hud_alpha: sp_vol_hud.value,
         };
@@ -853,6 +1220,9 @@ pub fn run_island_loop(
         let active_motion = animating
             || frames_since_idle < 4
             || media.playing
+            || pomodoro.running
+            || now_toast_active
+            || bridge.keyboard_capture_active
             || (mode == IslandMode::Compact && media.active && !media.title.is_empty())
             || bridge.hovered
             || sp_cur_light.value > 0.02
@@ -872,9 +1242,143 @@ pub fn run_island_loop(
     }
 
     unsafe {
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PALETTE_ID);
+        let _ = UnregisterHotKey(Some(hwnd), HOTKEY_OCR_ID);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_palette_action(
+    action: PaletteAction,
+    cmd_tx: &Sender<IslandCommand>,
+    config: &mut Config,
+    tray: &TrayController,
+    mode: &mut IslandMode,
+    tab: &mut ExpandedTab,
+    tools_sub: &mut ToolsSubTab,
+    pomodoro: &mut PomodoroState,
+    media: &MediaState,
+    ocr_tx: &Sender<(i32, i32, i32, i32)>,
+    toast: &mut Option<ToastState>,
+    now_sec: f32,
+) {
+    match action {
+        PaletteAction::CopyText(text) => {
+            let _ = cmd_tx.send(IslandCommand::CopyText(text.clone()));
+            *toast = Some(ToastState {
+                title: "Copied Result".into(),
+                body: text,
+                until_sec: now_sec + 2.5,
+            });
+            *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+        }
+        PaletteAction::LaunchPath(path) | PaletteAction::OpenUrl(path) => {
+            let hs = HSTRING::from(path);
+            unsafe {
+                ShellExecuteW(None, w!("open"), &hs, None, None, SW_SHOWNORMAL);
+            }
+            *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+        }
+        PaletteAction::LaunchCmd(cmd) => {
+            let _ = Command::new("cmd")
+                .args(["/C", &cmd])
+                .creation_flags(0x0800_0000)
+                .spawn();
+            *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+        }
+        PaletteAction::Builtin(b) => match b {
+            BuiltinCmd::ToggleShape => {
+                config.shape_mode = match config.shape_mode {
+                    ShapeMode::FloatingPill => ShapeMode::MacBookNotch,
+                    ShapeMode::MacBookNotch => ShapeMode::FloatingPill,
+                };
+                let _ = config.save();
+                tray.sync_labels(config);
+            }
+            BuiltinCmd::ToggleMaterial => {
+                config.material_mode = match config.material_mode {
+                    MaterialMode::LiquidGlass => MaterialMode::Obsidian,
+                    MaterialMode::Obsidian => MaterialMode::LiquidGlass,
+                };
+                let _ = config.save();
+                tray.sync_labels(config);
+            }
+            BuiltinCmd::ToggleVinyl => {
+                config.vinyl_artwork = !config.vinyl_artwork;
+                let _ = config.save();
+                tray.sync_labels(config);
+            }
+            BuiltinCmd::TriggerOcr => {
+                *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+                spawn_region_picker(ocr_tx.clone());
+            }
+            BuiltinCmd::OpenShelf => {
+                *mode = IslandMode::Expanded;
+                *tab = ExpandedTab::Tools;
+                *tools_sub = ToolsSubTab::Shelf;
+            }
+            BuiltinCmd::OpenClips => {
+                *mode = IslandMode::Expanded;
+                *tab = ExpandedTab::Tools;
+                *tools_sub = ToolsSubTab::Clips;
+            }
+            BuiltinCmd::TogglePomodoro => {
+                pomodoro.toggle();
+                *tab = ExpandedTab::Tools;
+                *tools_sub = ToolsSubTab::Focus;
+            }
+            BuiltinCmd::OpenSettings => {
+                unsafe {
+                    ShellExecuteW(None, w!("open"), w!("ms-settings:"), None, None, SW_SHOWNORMAL);
+                }
+                *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+            }
+            BuiltinCmd::OpenTerminal => {
+                unsafe {
+                    ShellExecuteW(None, w!("open"), w!("wt.exe"), None, None, SW_SHOWNORMAL);
+                }
+                *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+            }
+            BuiltinCmd::OpenExplorer => {
+                unsafe {
+                    ShellExecuteW(None, w!("open"), w!("explorer.exe"), None, None, SW_SHOWNORMAL);
+                }
+                *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+            }
+            BuiltinCmd::LockWorkstation => {
+                let _ = Command::new("rundll32.exe")
+                    .args(["user32.dll,LockWorkStation"])
+                    .spawn();
+            }
+        },
+    }
+}
+
+fn spawn_file_picker(tx: Sender<Vec<String>>) {
+    std::thread::Builder::new()
+        .name("pillfer-file-picker".into())
+        .spawn(move || {
+            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $d.FileNames | ForEach-Object { $_ } }";
+            if let Ok(out) = Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .creation_flags(0x0800_0000)
+                .output()
+            {
+                if out.status.success() {
+                    let paths: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    if !paths.is_empty() {
+                        let _ = tx.send(paths);
+                    }
+                }
+            }
+        })
+        .ok();
 }
 
 fn set_clickthrough(hwnd: HWND, clickthrough: bool) {
@@ -933,7 +1437,67 @@ unsafe extern "system" fn wnd_proc(
     let st = unsafe { &mut *ptr };
 
     match msg {
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE => {
+            if st.keyboard_capture_active {
+                LRESULT(MA_ACTIVATE as isize)
+            } else {
+                LRESULT(MA_NOACTIVATE as isize)
+            }
+        }
+        WM_HOTKEY => {
+            st.pending_hotkeys.push(wparam.0 as i32);
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+            for i in 0..count {
+                let len = unsafe { DragQueryFileW(hdrop, i, None) };
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
+                    if got > 0 {
+                        let p = String::from_utf16_lossy(&buf[..got as usize]);
+                        st.pending_drops.push(p);
+                    }
+                }
+            }
+            unsafe {
+                DragFinish(hdrop);
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if st.keyboard_capture_active {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if !ch.is_control() {
+                        st.pending_keys.push(KeyAction::Char(ch));
+                    }
+                }
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+        WM_KEYDOWN => {
+            if st.keyboard_capture_active {
+                let vk = wparam.0 as u16;
+                if vk == VK_BACK.0 {
+                    st.pending_keys.push(KeyAction::Backspace);
+                } else if vk == VK_UP.0 {
+                    st.pending_keys.push(KeyAction::Up);
+                } else if vk == VK_DOWN.0 {
+                    st.pending_keys.push(KeyAction::Down);
+                } else if vk == VK_RETURN.0 {
+                    st.pending_keys.push(KeyAction::Enter);
+                } else if vk == VK_ESCAPE.0 {
+                    st.pending_keys.push(KeyAction::Escape);
+                }
+                LRESULT(0)
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
         WM_NCHITTEST => {
             let sx = (lparam.0 as i32 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as i32;
@@ -966,8 +1530,10 @@ unsafe extern "system" fn wnd_proc(
             let ly = (((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as f32) / st.dpi_scale;
             let now = Instant::now();
             let dt = now.duration_since(st.last_cursor_sample.2).as_secs_f32().max(0.004);
-            let dist = ((lx - st.last_cursor_sample.0).powi(2) + (ly - st.last_cursor_sample.1).powi(2)).sqrt();
+            let dx = lx - st.last_cursor_sample.0;
+            let dist = (dx.powi(2) + (ly - st.last_cursor_sample.1).powi(2)).sqrt();
             st.cursor_speed_px_s = st.cursor_speed_px_s * 0.4 + (dist / dt) * 0.6;
+            st.drag_vel_x = st.drag_vel_x * 0.45 + (dx / dt) * 0.55;
             st.last_cursor_sample = (lx, ly, now);
             st.cursor_xy = [lx, ly];
             st.hovered = true;
@@ -993,6 +1559,7 @@ unsafe extern "system" fn wnd_proc(
             st.tracking_leave = false;
             st.mouse_down = false;
             st.cursor_speed_px_s = 0.0;
+            st.drag_vel_x = 0.0;
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {

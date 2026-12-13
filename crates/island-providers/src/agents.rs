@@ -190,6 +190,7 @@ pub fn spawn_agent_workers(
         .spawn(move || {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
             let mut last_signature = String::new();
+            let mut prev_statuses: HashMap<String, AgentStatus> = HashMap::new();
             loop {
                 let mut sessions = scan_recent_transcripts(&home);
                 if let Ok(mut m) = hook_sessions.lock() {
@@ -203,6 +204,19 @@ pub fn spawn_agent_workers(
                             sessions.push(sess.clone());
                         }
                     }
+                }
+                for sess in &sessions {
+                    if let Some(prev) = prev_statuses.get(&sess.id) {
+                        if matches!(prev, AgentStatus::Working | AgentStatus::Waiting)
+                            && sess.status == AgentStatus::Done
+                        {
+                            let _ = event_tx.send(IslandEvent::Toast {
+                                title: format!("{} Done", sess.kind.label()),
+                                body: sess.workspace.clone(),
+                            });
+                        }
+                    }
+                    prev_statuses.insert(sess.id.clone(), sess.status);
                 }
                 let sig = format!(
                     "{:?}",

@@ -106,7 +106,12 @@ impl GlassPass {
     ) {
         let params = GlassParams {
             stage_info: [STAGE_W, STAGE_H, OVERSCAN_PX, dpi_scale],
-            pill_rect: [layout.center_x, layout.top_y, layout.width, layout.height],
+            pill_rect: [
+                layout.center_x + layout.reach_x,
+                layout.top_y + layout.reach_y,
+                layout.width,
+                layout.height,
+            ],
             pill_shape: [
                 layout.corner_radius,
                 layout.ear_radius,
