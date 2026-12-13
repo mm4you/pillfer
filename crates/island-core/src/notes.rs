@@ -159,11 +159,12 @@ impl Notes {
             self.draft.remove(self.cursor);
         }
     }
-    pub fn editor_text(&self) -> String {
-        let mut text = self.draft.clone();
-        text.insert(self.cursor, '|');
-        text
+    pub fn set_input(&mut self, text: String, caret: usize) {
+        self.cursor = caret.min(text.len());
+        while !text.is_char_boundary(self.cursor) { self.cursor -= 1; }
+        self.draft = text;
     }
+
     pub fn cursor(&self) -> usize {
         self.cursor
     }

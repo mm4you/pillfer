@@ -167,19 +167,35 @@ pub fn spawn_system_watcher(event_tx: Sender<IslandEvent>, activity: Receiver<Pr
         .ok();
 }
 
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+pub fn startup_registered() -> Result<bool> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let command = hkcu.open_subkey(RUN_KEY)
+        .and_then(|key| key.get_value::<String, _>("Pillfer"));
+    match command {
+        Ok(value) => Ok(!value.trim().is_empty()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub fn set_run_at_startup(enabled: bool) -> Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let run = hkcu.open_subkey_with_flags(
-        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
-        KEY_SET_VALUE,
-    )?;
     if enabled {
+        let (run, _) = hkcu.create_subkey(RUN_KEY)?;
         let exe = std::env::current_exe()?;
-        let val = format!("\"{}\"", exe.display());
-        run.set_value("Pillfer", &val)?;
+        run.set_value("Pillfer", &format!(r#""{}""#, exe.display()))?;
     } else {
-        let _ = run.delete_value("Pillfer");
+        let result = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+            .and_then(|key| key.delete_value("Pillfer"));
+        if let Err(err) = result {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err.into());
+            }
+        }
     }
+    anyhow::ensure!(startup_registered()? == enabled, "Startup registration verification failed");
     Ok(())
 }
 

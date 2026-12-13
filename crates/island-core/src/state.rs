@@ -190,6 +190,7 @@ pub enum BuiltinCmd {
     OpenShelf,
     OpenClips,
     TogglePomodoro,
+    OpenClocks,
     OpenQuickActions,
     OpenSettings,
     OpenTerminal,
@@ -199,6 +200,10 @@ pub enum BuiltinCmd {
 
 #[derive(Debug, Clone)]
 pub enum PaletteAction {
+    Lookup(crate::conversion::Lookup),
+    Waiting(u64),
+    Noop,
+    StartTimer(crate::clocks::TimerSpec),
     CopyText(String),
     LaunchPath(String),
     LaunchCmd(String),
@@ -237,7 +242,7 @@ pub struct MediaState {
     pub position_ms: i64,
     pub duration_ms: i64,
     pub last_updated: Option<Instant>,
-    pub artwork_rgba: Option<Vec<u8>>,
+    pub artwork_rgba: Option<std::sync::Arc<[u8]>>,
     pub artwork_w: u32,
     pub artwork_h: u32,
     pub artwork_rev: u64,

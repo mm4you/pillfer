@@ -139,13 +139,14 @@ pub struct PaletteIndex {
 }
 
 impl PaletteIndex {
-    pub fn build(locale: &crate::i18n::Locale) -> Self {
+    pub fn builtins(locale: &crate::i18n::Locale) -> Self {
         use BuiltinCmd::*;
         let tools = [
             (OpenNotes, "cmd_notes", "notes todo task checklist ghi chu viec can lam nhac viec", "notes"),
             (OpenShelf, "cmd_shelf", "file shelf drop stash ke file giu tep", "shelf"),
             (OpenClips, "cmd_clips", "clipboard clips paste history lich su sao chep dan", "clips"),
-            (TogglePomodoro, "cmd_focus", "pomodoro focus timer start pause tap trung hen gio", "focus"),
+            (OpenClocks, "cmd_clocks", "stopwatch timer world clock bam gio hen gio mui gio dong ho the gioi", "focus"),
+            (TogglePomodoro, "cmd_focus", "pomodoro focus start pause tap trung", "focus"),
             (TriggerOcr, "cmd_ocr", "ocr screenshot snip text capture quet chu chup man hinh", "ocr"),
             (OpenQuickActions, "cmd_quick_actions", "caffeine keep awake sleep chong ngu giu sang man hinh microphone mute tat mic bat mic micro", "system"),
             (ToggleShape, "cmd_shape", "notch pill shape macbook floating hinh dang tai tho", "system"),
@@ -156,28 +157,56 @@ impl PaletteIndex {
             (OpenSettings, "cmd_settings", "settings system control cai dat", "cmd_app"),
             (LockWorkstation, "cmd_lock", "lock screen workstation khoa may", "system"),
         ];
-        let mut items = tools.into_iter().map(|(cmd, key, aliases, hint)| IndexedItem {
+        let items = tools.into_iter().map(|(cmd, key, aliases, hint)| IndexedItem {
             name: locale.t(key).into(),
             lower: aliases.into(),
             subtitle: if cmd == TriggerOcr { "Ctrl+Shift+O" } else { locale.t(hint) }.into(),
             action: PaletteAction::Builtin(cmd),
         }).collect::<Vec<_>>();
 
+        Self { items }
+    }
+
+    /// Reading Start Menu folders may block on redirected profiles. Call off the UI thread.
+    pub fn scan_apps() -> Self {
+        let mut items = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
         for root in start_menu_roots() {
             scan_lnk_dir(&root, 0, &mut items, &mut seen);
         }
-        for item in &mut items {
-            if matches!(item.action, PaletteAction::LaunchPath(_)) {
-                item.subtitle = locale.t("cmd_app").into();
-            }
-        }
         Self { items }
+    }
+
+    pub fn install_apps(&mut self, mut apps: Self, locale: &crate::i18n::Locale) {
+        self.items.retain(|item| !matches!(item.action, PaletteAction::LaunchPath(_)));
+        for app in &mut apps.items {
+            app.subtitle = locale.t("cmd_app").into();
+        }
+        self.items.append(&mut apps.items);
+    }
+
+    pub fn relocalize(&mut self, locale: &crate::i18n::Locale) {
+        let mut apps = std::mem::replace(self, Self::builtins(locale));
+        apps.items.retain(|item| matches!(item.action, PaletteAction::LaunchPath(_)));
+        self.install_apps(apps, locale);
     }
 
     pub fn search(&self, query: &str, locale: &crate::i18n::Locale) -> Vec<PaletteEntry> {
         let q = query.trim();
         let mut out = Vec::with_capacity(4);
+
+        if let Some(entry) = crate::conversion::parse(q,locale) {
+            return vec![entry];
+        }
+        if let Some(spec) = crate::clocks::TimerSpec::parse(q) {
+            let time = crate::clocks::duration_text(spec.seconds);
+            let name = if spec.label.is_empty() { locale.t("timer") } else { &spec.label };
+            return vec![PaletteEntry {
+                title: format!("{name} · {time}"),
+                subtitle: locale.t("timer_start").into(),
+                action: PaletteAction::StartTimer(spec),
+            }];
+        }
 
         if let Some(val) = eval_math(q) {
             let formatted = if (val.fract()).abs() < 1e-9 {
@@ -298,8 +327,11 @@ fn scan_lnk_dir(
         return;
     };
     for entry in rd.flatten() {
+        if out.len() >= 180 { break; }
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() { continue; }
         let p = entry.path();
-        if p.is_dir() {
+        if kind.is_dir() {
             scan_lnk_dir(&p, depth + 1, out, seen);
         } else if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
             let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
@@ -339,8 +371,9 @@ mod tests {
     fn vietnamese_queries_find_tools_in_both_languages() {
         for code in ["vi", "en"] {
             let locale = crate::i18n::Locale::load(code, 0);
-            let index = PaletteIndex::build(&locale);
+            let index = PaletteIndex::builtins(&locale);
             for (q, cmd) in [
+                ("bấm giờ", BuiltinCmd::OpenClocks),
                 ("ghi chu", BuiltinCmd::OpenNotes),
                 ("Kệ file", BuiltinCmd::OpenShelf),
                 ("lich su sao chep", BuiltinCmd::OpenClips),
@@ -355,6 +388,25 @@ mod tests {
                 }), "{code} {q}");
             }
         }
+    }
+
+    #[test]
+    fn app_index_survives_language_change_without_duplicating_shortcuts() {
+        let en = crate::i18n::Locale::load("en", 0);
+        let vi = crate::i18n::Locale::load("vi", 0);
+        let mut index = PaletteIndex::builtins(&en);
+        let apps = || PaletteIndex { items: vec![IndexedItem {
+            name: "SamplePad".into(), lower: "samplepad".into(), subtitle: String::new(),
+            action: PaletteAction::LaunchPath("SamplePad.lnk".into()),
+        }] };
+        index.install_apps(apps(), &en);
+        index.install_apps(apps(), &en);
+        index.relocalize(&vi);
+        let entries = index.search("samplepad", &vi);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].subtitle, vi.t("cmd_app"));
+        assert!(matches!(&entries[0].action, PaletteAction::LaunchPath(path) if path == "SamplePad.lnk"));
+        assert_eq!(index.search("ghi chu", &vi)[0].title, vi.t("cmd_notes"));
     }
 
     #[test]

@@ -1,4 +1,7 @@
 mod audio_output;
+mod lookup;
+mod snapshots;
+pub use snapshots::Snapshots;
 pub mod agents;
 pub mod audio;
 pub mod brightness;
@@ -15,6 +18,8 @@ use island_core::ProviderActivity;
 
 pub struct ProviderHandles {
     pub cmd_tx: Sender<IslandCommand>,
+    pub snapshots: Snapshots,
+    pub updates: updater::UpdateChecks,
 }
 
 pub fn start_all_providers(hook_port: u16, event_tx: Sender<IslandEvent>) -> ProviderHandles {
@@ -33,17 +38,19 @@ pub fn start_all_providers(hook_port: u16, event_tx: Sender<IslandEvent>) -> Pro
     let (fft_tx, fft_rx) = crossbeam_channel::unbounded();
     let (system_tx, system_rx) = crossbeam_channel::unbounded();
     let rt_handle = rt.handle().clone();
+    let updates = updater::UpdateChecks::start(&rt_handle);
 
+    let (publisher, snapshots) = snapshots::channel(event_tx.clone());
     media::spawn_media_worker(
-        event_tx.clone(),
+        publisher.clone(),
         media_rx,
         rt_handle,
     );
-    audio::spawn_audio_workers(event_tx.clone(), audio_rx, fft_rx);
+    audio::spawn_audio_workers(publisher.clone(), audio_rx, fft_rx);
     system::spawn_system_watcher(event_tx.clone(), system_rx);
-    clipboard::spawn_clipboard_watcher(event_tx.clone());
+    clipboard::spawn_clipboard_watcher(publisher);
     agents::spawn_agent_workers(hook_port, event_tx.clone(), agent_rx);
-    spawn_misc_worker(event_tx, misc_rx);
+    spawn_misc_worker(event_tx, misc_rx, rt.handle().clone());
 
     // Command router owning the Tokio runtime alive
     std::thread::Builder::new()
@@ -54,10 +61,10 @@ pub fn start_all_providers(hook_port: u16, event_tx: Sender<IslandEvent>) -> Pro
         })
         .ok();
 
-    ProviderHandles { cmd_tx }
+    ProviderHandles { cmd_tx, snapshots, updates }
 }
 
-fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>) {
+fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>, rt: tokio::runtime::Handle) {
     std::thread::Builder::new()
         .name("pillfer-misc-cmd".into())
         .spawn(move || {
@@ -65,6 +72,12 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>)
             let _ = event_tx.send(IslandEvent::BrightnessUpdated(init_b));
             while let Ok(cmd) = rx.recv() {
                 match cmd {
+                    IslandCommand::Lookup(id, request) => {
+                        let tx = event_tx.clone();
+                        rt.spawn(async move {
+                            let _ = tx.send(IslandEvent::LookupResult(id, lookup::run(request).await));
+                        });
+                    }
                     IslandCommand::SetBrightness(lvl) => {
                         let st = brightness::set_brightness(lvl);
                         let _ = event_tx.send(IslandEvent::BrightnessUpdated(st));
@@ -85,9 +98,10 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>)
                         ocr::spawn_region_ocr(x, y, w, h, event_tx.clone());
                     }
                     IslandCommand::SetStartup(enabled) => {
-                        if let Err(e) = system::set_run_at_startup(enabled) {
-                            tracing::warn!("SetStartup failed: {e}");
-                        }
+                        let result = system::set_run_at_startup(enabled)
+                            .map(|_| enabled)
+                            .map_err(|err| tracing::warn!("SetStartup failed: {err}"));
+                        let _ = event_tx.send(IslandEvent::StartupChanged(result));
                     }
                     _ => {}
                 }
@@ -131,6 +145,7 @@ fn route_commands(
             }
             IslandCommand::SetBrightness(_)
             | IslandCommand::CopyImage(_)
+            | IslandCommand::Lookup(_, _)
             | IslandCommand::CopyText(_)
             | IslandCommand::CopyFiles(_)
             | IslandCommand::RunOcrRect { .. }
@@ -140,3 +155,5 @@ fn route_commands(
         }
     }
 }
+
+pub mod updater;

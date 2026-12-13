@@ -13,6 +13,7 @@ image.workspace = true
 island-core.workspace = true
 reqwest.workspace = true
 rustfft.workspace = true
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

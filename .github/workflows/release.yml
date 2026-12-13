@@ -25,20 +25,42 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --locked
 
+      - name: Test rendering offscreen
+        run: cargo test --workspace --locked software_ -- --ignored --test-threads=1
+
       - name: Build release binary
         run: cargo build --release --locked
 
       - name: Package release artifacts
         shell: pwsh
-        run: ./scripts/package-release.ps1 -Destination dist
+        run: |
+          $inno = Join-Path $env:RUNNER_TEMP 'pillfer-inno-6.7.3'
+          $innoSetup = "$inno.exe"
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe' -OutFile $innoSetup
+          if ((Get-FileHash -LiteralPath $innoSetup).Hash -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') {
+            throw 'Inno Setup SHA-256 mismatch.'
+          }
+          $arguments = '/PORTABLE=1 /CURRENTUSER /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="{0}"' -f $inno
+          $process = Start-Process -FilePath $innoSetup -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
+          if ($process.ExitCode -ne 0) { throw "Inno Setup failed ($($process.ExitCode))." }
+          ./scripts/package-release.ps1 -Destination dist -InnoCompiler (Join-Path $inno 'ISCC.exe')
+
+      - name: Upload packaged files
+        uses: actions/upload-artifact@v4
+        with:
+          name: pillfer-win-x64
+          path: dist/
+          if-no-files-found: error
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         if: startsWith(github.ref, 'refs/tags/')
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
-          generate_release_notes: true
+          body_path: RELEASE-NOTES.md
+          fail_on_unmatched_files: true
           files: |
             dist/pillfer-win-x64.exe
             dist/pillfer-win-x64.zip
+            dist/pillfer-setup-x64.exe
             dist/SHA256SUMS.txt

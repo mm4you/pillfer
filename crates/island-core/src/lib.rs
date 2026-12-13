@@ -1,6 +1,8 @@
 pub mod audio_output;
 pub mod bus;
 pub mod config;
+pub mod conversion;
+pub mod clocks;
 pub mod geometry;
 pub mod i18n;
 pub mod notification;

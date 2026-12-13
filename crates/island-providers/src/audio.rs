@@ -1,4 +1,4 @@
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::Receiver;
 use island_core::{AppAudioSession, AudioState, IslandCommand, IslandEvent};
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ fn audio_interval(activity: ProviderActivity) -> Duration {
 }
 
 pub fn spawn_audio_workers(
-    event_tx: Sender<IslandEvent>,
+    event_tx: crate::snapshots::Publisher,
     cmd_rx: Receiver<IslandCommand>,
     spectrum: Receiver<bool>,
 ) {
@@ -337,7 +337,7 @@ pub fn process_name(pid: u32) -> Option<String> {
     Some(file.strip_suffix(".exe").unwrap_or(file).to_string())
 }
 
-fn run_loopback_fft_loop(event_tx: Sender<IslandEvent>, spectrum: Receiver<bool>) {
+fn run_loopback_fft_loop(event_tx: crate::snapshots::Publisher, spectrum: Receiver<bool>) {
     let Ok(enumerator): windows_core::Result<IMMDeviceEnumerator> =
         (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
     else {

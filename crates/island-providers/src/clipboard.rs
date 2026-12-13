@@ -1,5 +1,4 @@
 use anyhow::Result;
-use crossbeam_channel::Sender;
 use image::{ImageDecoder, codecs::bmp::BmpDecoder};
 use island_core::ClipImage;
 use island_core::{ClipEntry, IslandEvent};
@@ -55,7 +54,25 @@ impl Drop for Owner {
     }
 }
 
-pub fn spawn_clipboard_watcher(event_tx: Sender<IslandEvent>) {
+#[derive(Default)]
+struct Retry {
+    sequence: Option<u32>,
+    failures: u8,
+}
+
+impl Retry {
+    fn after_busy(&mut self, sequence: u32) -> Duration {
+        if self.sequence != Some(sequence) {
+            self.sequence = Some(sequence);
+            self.failures = 0;
+        }
+        let delay = (50u64 << self.failures.min(5)).min(1000);
+        self.failures = self.failures.saturating_add(1);
+        Duration::from_millis(delay)
+    }
+}
+
+pub fn spawn_clipboard_watcher(event_tx: crate::snapshots::Publisher) {
     std::thread::Builder::new()
         .name("pillfer-clipboard".into())
         .spawn(move || {
@@ -63,6 +80,7 @@ pub fn spawn_clipboard_watcher(event_tx: Sender<IslandEvent>) {
             let listening = owner
                 .as_ref()
                 .is_some_and(|w| unsafe { AddClipboardFormatListener(w.0).is_ok() });
+            let mut retry = Retry::default();
             let (mut history, mut next_id, mut last) = (Vec::new(), 1, None);
             loop {
                 let seq = unsafe { GetClipboardSequenceNumber() };
@@ -84,7 +102,30 @@ pub fn spawn_clipboard_watcher(event_tx: Sender<IslandEvent>) {
                             break;
                         }
                     } else {
-                        std::thread::sleep(Duration::from_millis(100));
+                        // New clipboard notifications should wake us during backoff.
+                        let wait = retry.after_busy(seq);
+                        if listening {
+                            unsafe {
+                                let _ = MsgWaitForMultipleObjectsEx(
+                                    None,
+                                    wait.as_millis() as u32,
+                                    QS_ALLINPUT,
+                                    MWMO_INPUTAVAILABLE,
+                                );
+                                let mut msg = MSG::default();
+                                for _ in 0..32 {
+                                    if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                                        break;
+                                    }
+                                    if msg.message == WM_QUIT {
+                                        return;
+                                    }
+                                    DispatchMessageW(&msg);
+                                }
+                            }
+                        } else {
+                            std::thread::sleep(wait);
+                        }
                         continue;
                     }
                 }
@@ -105,14 +146,20 @@ pub fn spawn_clipboard_watcher(event_tx: Sender<IslandEvent>) {
 }
 
 pub fn format_clip_preview(text: &str) -> String {
-    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single.chars();
-    let head: String = chars.by_ref().take(46).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
+    let mut preview = String::with_capacity(50);
+    let mut remaining = 46;
+    for word in text.split_whitespace() {
+        let separator = (!preview.is_empty()).then_some(' ');
+        for ch in separator.into_iter().chain(word.chars()) {
+            if remaining == 0 {
+                preview.push('…');
+                return preview;
+            }
+            preview.push(ch);
+            remaining -= 1;
+        }
     }
+    preview
 }
 
 pub fn push_clip(history: &mut Vec<ClipEntry>, next_id: &mut u64, full_text: String) -> bool {
@@ -148,37 +195,44 @@ enum Content {
 
 // Only copy the raw bytes while holding the system clipboard.
 fn read_formats() -> Option<Content> {
-    unsafe {
+    let (image, text) = unsafe {
         OpenClipboard(None).ok()?;
-        let result = if let Some(data) = read_block(CF_DIBV5, MAX_BYTES) {
-            Content::Image(data, true)
-        } else if let Some(data) = read_block(CF_DIB, MAX_BYTES) {
-            Content::Image(data, false)
-        } else if let Some(data) = read_block(CF_UNICODETEXT, 65536) {
-            let words: Vec<_> = data
-                .chunks_exact(2)
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .take_while(|w| *w != 0)
-                .collect();
-            Content::Text(String::from_utf16_lossy(&words))
+        let image = read_block(CF_DIBV5, MAX_BYTES)
+            .map(|bytes| (bytes, true))
+            .or_else(|| read_block(CF_DIB, MAX_BYTES).map(|bytes| (bytes, false)));
+        let text = if image.is_none() {
+            read_block(CF_UNICODETEXT, 65536)
         } else {
-            Content::Other
+            None
         };
         let _ = CloseClipboard();
-        Some(result)
-    }
+        (image, text)
+    };
+    Some(match (image, text) {
+        (Some((data, v5)), _) => Content::Image(data, v5),
+        (_, Some(data)) => Content::Text(decode_text(&data)),
+        _ => Content::Other,
+    })
+}
+
+fn decode_text(bytes: &[u8]) -> String {
+    let words = bytes
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .take_while(|w| *w != 0);
+    char::decode_utf16(words)
+        .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 pub fn paste_text() -> Option<String> {
-    unsafe {
+    let data = unsafe {
         OpenClipboard(None).ok()?;
         let data = read_block(CF_UNICODETEXT, 65536);
         let _ = CloseClipboard();
-        let data = data?;
-        let words: Vec<_> = data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .take_while(|w| *w != 0).collect();
-        Some(String::from_utf16_lossy(&words))
-    }
+        data?
+    };
+    Some(decode_text(&data))
 }
 
 fn read_block(format: u32, limit: usize) -> Option<Vec<u8>> {
@@ -313,6 +367,35 @@ fn write_bytes(format: u32, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_clipboard_backs_off_and_resets_for_new_copy() {
+        let mut retry = Retry::default();
+        assert_eq!(retry.after_busy(1), Duration::from_millis(50));
+        assert_eq!(retry.after_busy(1), Duration::from_millis(100));
+        for _ in 0..300 {
+            retry.after_busy(1);
+        }
+        assert_eq!(retry.after_busy(1), Duration::from_secs(1));
+        assert_eq!(retry.after_busy(2), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn unicode_preview_and_text_decode_match_clipboard_boundaries() {
+        let data: Vec<u8> = "Gọi mẹ \u{1f4dd}\0unused"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_text(&data), "Gọi mẹ \u{1f4dd}");
+        assert_eq!(decode_text(&[0x00, 0xd8, 0]), "�");
+        let line = "ế".repeat(46);
+        assert_eq!(format_clip_preview(&format!("  {line}   ")), line);
+        assert_eq!(
+            format_clip_preview(&format!("{line} x")),
+            format!("{line}…")
+        );
+        assert_eq!(format_clip_preview("  Gọi   mẹ  "), "Gọi mẹ");
+    }
 
     #[test]
     fn clip_history_dedups_and_truncates_preview() {

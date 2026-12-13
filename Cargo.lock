@@ -954,7 +954,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "island-app"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -970,7 +970,7 @@ dependencies = [
 
 [[package]]
 name = "island-core"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "anyhow",
  "dirs",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "island-platform"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -992,11 +992,12 @@ dependencies = [
  "tray-icon",
  "windows",
  "windows-core",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "island-providers"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1007,6 +1008,7 @@ dependencies = [
  "island-core",
  "reqwest",
  "rustfft",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -1020,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "island-render"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 dependencies = [
  "anyhow",
  "image",

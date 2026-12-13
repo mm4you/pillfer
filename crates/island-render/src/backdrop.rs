@@ -175,12 +175,36 @@ pub struct SharedBackdropRect {
     pub interval_ms: Arc<AtomicU32>,
 }
 
+#[derive(Default)]
+struct CaptureDemand {
+    last: Option<(u32, Instant)>,
+}
+
+impl CaptureDemand {
+    // The UI refreshes its request each loop. If it stops pumping messages,
+    // do not keep submitting work to the compositor on its behalf.
+    fn active(&mut self, pulse: u32, now: Instant) -> bool {
+        if let Some((last, time)) = self.last {
+            if last == pulse {
+                return now.duration_since(time) < Duration::from_millis(500);
+            }
+        }
+        self.last = Some((pulse, now));
+        true
+    }
+}
+
 pub struct BackdropCaptureThread {
+    pulse: Arc<AtomicU32>,
+    pending_hwnd: Option<isize>,
+    retry_guard: bool,
+    used_guard_retry: bool,
+    wallpaper_bgra: Arc<Mutex<(u64, Vec<u8>)>>,
     latest_bgra: Arc<Mutex<(u64, Vec<u8>)>>,
     thread_id: Arc<AtomicU32>,
     rect: SharedBackdropRect,
     stop: Arc<AtomicBool>,
-    mag_working: Arc<AtomicBool>,
+    successful_captures: Arc<AtomicU32>,
 }
 
 impl BackdropCaptureThread {
@@ -196,41 +220,68 @@ impl BackdropCaptureThread {
         let _ = fs::remove_file(Self::pending_file());
     }
 
-    pub fn spawn(
+    pub fn new(
         island_hwnd: isize,
         rect: SharedBackdropRect,
         initial_fallback: Vec<u8>,
     ) -> Self {
-        let latest_bgra = Arc::new(Mutex::new((1u64, initial_fallback)));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mag_working = Arc::new(AtomicBool::new(false));
+        Self {
+            pulse: Arc::new(AtomicU32::new(0)),
+            pending_hwnd: Some(island_hwnd),
+            retry_guard: false,
+            used_guard_retry: false,
+            wallpaper_bgra: Arc::new(Mutex::new((1, initial_fallback))),
+            latest_bgra: Arc::new(Mutex::new((0, Vec::new()))),
+            thread_id: Arc::new(AtomicU32::new(0)),
+            rect,
+            stop: Arc::new(AtomicBool::new(false)),
+            successful_captures: Arc::new(AtomicU32::new(0)),
+        }
+    }
 
+    pub fn load_wallpaper(&self, geometry: [i32; 6]) {
+        let output = Arc::downgrade(&self.wallpaper_bgra);
+        let _ = std::thread::Builder::new().name("pillfer-wallpaper".into()).spawn(move || {
+            let [mw, mh, x, y, w, h] = geometry;
+            let Some(pixels) = build_wallpaper_fallback(mw, mh, x, y, w, h) else { return };
+            let Some(output) = output.upgrade() else { return };
+            if let Ok(mut frame) = output.lock() {
+                *frame = (3, pixels);
+            }
+        });
+    }
+
+    // No magnifier worker, DLL load or crash marker until a visible glass frame requests capture.
+    fn start(&mut self, island_hwnd: isize) {
+        let retry = std::mem::take(&mut self.retry_guard);
         let can_try_mag = {
             let pending = Self::pending_file();
             let disabled = Self::disabled_file();
             if pending.exists() {
-                let _ = fs::write(&disabled, "Disabled after unexpected termination inside Magnification.dll");
-                let _ = fs::remove_file(&pending);
+                let _ = fs::write(&disabled, "Disabled after an unclean shutdown during a live capture session");
+                if disabled.exists() {
+                    let _ = fs::remove_file(&pending);
+                }
             }
-            if disabled.exists() {
-                tracing::warn!("Magnification.dll disabled by crash-guard file; using wallpaper fallback");
-                false
-            } else {
-                let _ = fs::create_dir_all(Config::app_dir());
-                let _ = fs::write(&pending, "active");
-                true
+            if pending.exists() || (disabled.exists() && !retry) {
+                tracing::warn!("Magnification.dll paused by crash guard; explicitly enable Live to retry");
+                return;
             }
+            self.used_guard_retry |= retry && disabled.exists();
+            let _ = fs::create_dir_all(Config::app_dir());
+            // Keep the disabled marker until a new capture has actually succeeded.
+            fs::write(&pending, "active").is_ok()
         };
 
-        let out_buf = Arc::clone(&latest_bgra);
-        let rect_clone = rect.clone();
-        let stop_clone = Arc::clone(&stop);
-        let working_clone = Arc::clone(&mag_working);
+        let out_buf = Arc::clone(&self.latest_bgra);
+        let rect_clone = self.rect.clone();
+        let stop_clone = Arc::clone(&self.stop);
+        let captures = Arc::clone(&self.successful_captures);
+        let pulse = Arc::clone(&self.pulse);
 
-        let thread_id = Arc::new(AtomicU32::new(0));
-        let worker_id = thread_id.clone();
+        let worker_id = self.thread_id.clone();
         if can_try_mag {
-            std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("aether-magnifier".into())
                 .spawn(move || {
                     let Some(api) = (unsafe { load_mag_api() }) else {
@@ -248,7 +299,6 @@ impl BackdropCaptureThread {
                     let mut mag_hwnd = HWND::default();
                     let mut mag_w: i32 = 0;
                     let mut mag_h: i32 = 0;
-                    let mut good_grabs: u32 = 0;
                     let exclude_hwnd = HWND(island_hwnd as *mut c_void);
 
                     use windows::Win32::UI::WindowsAndMessaging::{
@@ -256,11 +306,13 @@ impl BackdropCaptureThread {
                     };
                     use windows::Win32::System::Threading::GetCurrentThreadId;
                     worker_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+                    let mut demand = CaptureDemand::default();
                     let mut last_grab = Instant::now() - Duration::from_secs(1);
                     while !stop_clone.load(Ordering::Acquire) {
                         // Pump any STA messages required by Magnification
                         let mut msg = MSG::default();
-                        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+                        for _ in 0..64 {
+                            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() { break; }
                             unsafe {
                                 let _ = TranslateMessage(&msg);
                                 DispatchMessageW(&msg);
@@ -271,6 +323,8 @@ impl BackdropCaptureThread {
                         let interval = rect_clone.interval_ms.load(Ordering::Acquire);
                         let wait_ms = if interval == 0 {
                             1000
+                        } else if !demand.active(pulse.load(Ordering::Acquire), Instant::now()) {
+                            250
                         } else {
                             interval.saturating_sub(last_grab.elapsed().as_millis() as u32)
                         };
@@ -379,13 +433,11 @@ impl BackdropCaptureThread {
                                 if let Ok(mut guard) = out_buf.lock() {
                                     if guard.1 != s.downsampled {
                                         guard.1.clone_from(&s.downsampled);
-                                        guard.0 += 1;
+                                        guard.0 += 2;
                                     }
                                 }
-                                working_clone.store(true, Ordering::Relaxed);
-                                good_grabs = good_grabs.saturating_add(1);
-                                if good_grabs == 15 {
-                                    Self::mark_clean();
+                                if captures.fetch_add(1, Ordering::Relaxed) == 0 && retry {
+                                    let _ = fs::remove_file(Self::disabled_file());
                                 }
                             }
                         }
@@ -398,17 +450,18 @@ impl BackdropCaptureThread {
                         }
                     }
                     Self::mark_clean();
-                })
-                .ok();
+                });
+            if worker.is_ok() {
+                self.pending_hwnd = None;
+            } else {
+                Self::mark_clean();
+            }
         }
+    }
 
-        Self {
-            latest_bgra,
-            thread_id,
-            rect,
-            stop,
-            mag_working,
-        }
+    pub fn set_enabled(&mut self, enabled: bool) {
+        self.rect.enabled.store(enabled, Ordering::Release);
+        self.retry_guard = enabled && self.pending_hwnd.is_some() && !self.used_guard_retry;
     }
 
     fn wake(&self) {
@@ -419,22 +472,42 @@ impl BackdropCaptureThread {
         }
     }
 
-    pub fn set_interval(&self, ms: u32) {
-        if self.rect.interval_ms.swap(ms, Ordering::AcqRel) != ms {
+    pub fn set_interval(&mut self, ms: u32) {
+        let ms = if self.rect.enabled.load(Ordering::Acquire) { ms } else { 0 };
+        if ms > 0 {
+            self.pulse.fetch_add(1, Ordering::Release);
+        }
+        let changed = self.rect.interval_ms.swap(ms, Ordering::AcqRel) != ms;
+        if ms > 0 && (changed || self.retry_guard) {
+            if let Some(hwnd) = self.pending_hwnd {
+                self.start(hwnd);
+                return;
+            }
+        }
+        if changed {
             self.wake();
         }
     }
 
+    fn active_frame(&self) -> &Mutex<(u64, Vec<u8>)> {
+        if self.is_live_working() { &self.latest_bgra } else { &self.wallpaper_bgra }
+    }
+
     pub fn has_update(&self, gpu: &BackdropGpuPipeline) -> bool {
-        self.latest_bgra.try_lock().is_ok_and(|frame| frame.0 != gpu.last_uploaded_rev)
+        self.active_frame().try_lock().is_ok_and(|frame| frame.0 != gpu.last_uploaded_rev)
+    }
+
+    pub fn capture_count(&self) -> u32 {
+        self.successful_captures.load(Ordering::Relaxed)
     }
 
     pub fn is_live_working(&self) -> bool {
-        self.mag_working.load(Ordering::Relaxed) && self.rect.enabled.load(Ordering::Relaxed)
+        self.capture_count() != 0 && self.rect.enabled.load(Ordering::Relaxed)
+            && self.thread_id.load(Ordering::Acquire) != 0
     }
 
     pub fn try_read_latest(&self, last_rev: &mut u64, dst: &mut Vec<u8>) -> bool {
-        if let Ok(guard) = self.latest_bgra.try_lock() {
+        if let Ok(guard) = self.active_frame().try_lock() {
             if guard.0 != *last_rev {
                 *last_rev = guard.0;
                 dst.resize(guard.1.len(), 255);
@@ -446,11 +519,68 @@ impl BackdropCaptureThread {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn stalled_ui_pauses_capture_until_next_request() {
+    let now = Instant::now();
+    let mut demand = CaptureDemand::default();
+    assert!(demand.active(1, now));
+    assert!(demand.active(1, now + Duration::from_millis(499)));
+    assert!(!demand.active(1, now + Duration::from_millis(500)));
+    assert!(!demand.active(1, now + Duration::from_secs(30)));
+    assert!(demand.active(2, now + Duration::from_secs(30)));
+}
+
+#[cfg(test)]
+#[test]
+fn inactive_capture_never_starts_the_magnifier() {
+    let rect = SharedBackdropRect {
+        left: Arc::new(AtomicIsize::new(0)),
+        top: Arc::new(AtomicIsize::new(0)),
+        width: Arc::new(AtomicU32::new(100)),
+        height: Arc::new(AtomicU32::new(100)),
+        enabled: Arc::new(AtomicBool::new(false)),
+        interval_ms: Arc::new(AtomicU32::new(0)),
+    };
+    let mut capture = BackdropCaptureThread::new(1, rect, Vec::new());
+    capture.set_interval(25);
+    assert_eq!(capture.rect.interval_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(capture.pending_hwnd, Some(1));
+    capture.rect.enabled.store(true, Ordering::Relaxed);
+    capture.set_interval(0);
+    assert_eq!(capture.pending_hwnd, Some(1));
+    assert_eq!(capture.thread_id.load(Ordering::Relaxed), 0);
+
+    *capture.wallpaper_bgra.lock().unwrap() = (3, vec![33]);
+    *capture.latest_bgra.lock().unwrap() = (2, vec![22]);
+    let mut rev = 0;
+    let mut pixels = Vec::new();
+    assert!(capture.try_read_latest(&mut rev, &mut pixels));
+    assert_eq!(pixels, [33]);
+    capture.successful_captures.store(1, Ordering::Relaxed);
+    capture.thread_id.store(1, Ordering::Relaxed);
+    assert!(capture.try_read_latest(&mut rev, &mut pixels));
+    assert_eq!(pixels, [22]);
+    capture.set_enabled(false);
+    assert!(capture.try_read_latest(&mut rev, &mut pixels));
+    assert_eq!(pixels, [33]);
+    capture.set_enabled(true);
+    assert!(capture.retry_guard);
+    capture.used_guard_retry = true;
+    capture.set_enabled(true);
+    assert!(!capture.retry_guard);
+    assert!(capture.try_read_latest(&mut rev, &mut pixels));
+    assert_eq!(pixels, [22]);
+    capture.thread_id.store(0, Ordering::Relaxed);
+}
+
 impl Drop for BackdropCaptureThread {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.wake();
-        Self::mark_clean();
+        if self.pending_hwnd.is_none() && self.thread_id.load(Ordering::Acquire) != 0 {
+            Self::mark_clean();
+        }
     }
 }
 
@@ -477,7 +607,6 @@ pub struct BackdropGpuPipeline {
     pub srv_frost: ID3D11ShaderResourceView,
     last_uploaded_rev: u64,
     scratch_bgra: Vec<u8>,
-    last_wallpaper_check: Instant,
 }
 
 impl BackdropGpuPipeline {
@@ -548,7 +677,6 @@ impl BackdropGpuPipeline {
             srv_frost,
             last_uploaded_rev: 0,
             scratch_bgra: initial_bgra.to_vec(),
-            last_wallpaper_check: Instant::now(),
         })
     }
 
@@ -610,7 +738,6 @@ impl BackdropGpuPipeline {
             ctx.PSSetShaderResources(0, Some(&empty));
             ctx.OMSetRenderTargets(None, None);
         }
-        let _ = self.last_wallpaper_check;
         let _ = (&self.tex_temp, &self.tex_clear, &self.tex_frost);
     }
 
@@ -729,15 +856,15 @@ pub fn compile_shader(source: &str, target: &str) -> Result<windows::Win32::Grap
     code.ok_or_else(|| anyhow::anyhow!("D3DCompile succeeded with empty blob"))
 }
 
-/// Loads Windows desktop wallpaper top-center band (with lush aurora gradient fallback).
-pub fn build_wallpaper_fallback(
+/// Decode on the wallpaper worker. Sample only the top band, without a second full RGBA buffer.
+fn build_wallpaper_fallback(
     mon_w: i32,
     mon_h: i32,
     stage_left_rel: i32,
     stage_top_rel: i32,
     stage_w_phys: i32,
     stage_h_phys: i32,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; (BACKDROP_W * BACKDROP_H * 4) as usize];
     let mut path_buf = [0u16; 512];
     let ok = unsafe {
@@ -752,9 +879,15 @@ pub fn build_wallpaper_fallback(
         let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
         if len > 0 {
             let path = String::from_utf16_lossy(&path_buf[..len]);
-            if let Ok(img) = image::open(&path) {
-                let rgb = img.to_rgba8();
-                let (iw, ih) = rgb.dimensions();
+            use image::GenericImageView;
+            let mut reader = image::ImageReader::open(&path).ok()?.with_guessed_format().ok()?;
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(8192);
+            limits.max_image_height = Some(8192);
+            limits.max_alloc = Some(96 * 1024 * 1024);
+            reader.limits(limits);
+            if let Ok(img) = reader.decode() {
+                let (iw, ih) = img.dimensions();
                 if iw > 4 && ih > 4 && mon_w > 0 && mon_h > 0 {
                     // Cover-fit wallpaper to monitor dimensions, then sample stage overscan rect
                     let scale = (mon_w as f32 / iw as f32).max(mon_h as f32 / ih as f32);
@@ -769,7 +902,7 @@ pub fn build_wallpaper_fallback(
                         for x in 0..BACKDROP_W {
                             let wx = stage_left_rel as f32 + (x as f32 / BACKDROP_W as f32) * stage_w_phys as f32;
                             let sx = (((wx + off_x) / scale) as u32).min(iw - 1);
-                            let px = rgb.get_pixel(sx, sy);
+                            let px = img.get_pixel(sx, sy);
                             let o = ((y * BACKDROP_W + x) * 4) as usize;
                             buf[o] = px[2];
                             buf[o + 1] = px[1];
@@ -777,13 +910,17 @@ pub fn build_wallpaper_fallback(
                             buf[o + 3] = 255;
                         }
                     }
-                    return buf;
+                    return Some(buf);
                 }
             }
         }
     }
 
-    // Fallback: rich macOS/iOS-style vibrant dark aurora gradient
+    None
+}
+
+pub fn initial_background() -> Vec<u8> {
+    let mut buf = vec![0u8; (BACKDROP_W * BACKDROP_H * 4) as usize];
     for y in 0..BACKDROP_H {
         let fy = y as f32 / BACKDROP_H as f32;
         for x in 0..BACKDROP_W {

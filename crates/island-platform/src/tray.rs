@@ -28,6 +28,9 @@ pub enum TrayAction {
     PinMonitor(usize),
     DemoSplit,
     DemoPermission,
+    CheckUpdates,
+    InstallUpdate,
+    OpenReleases,
     OpenConfig,
     Quit,
 }
@@ -131,6 +134,9 @@ impl TrayItems {
         }
         menu.append(&language)?;
         for (key, action) in [
+            ("tray_check_updates", CheckUpdates),
+            ("tray_install_update", InstallUpdate),
+            ("tray_releases", OpenReleases),
             ("tray_config", OpenConfig),
             ("tray_demo_split", DemoSplit),
             ("tray_demo_perm", DemoPermission),

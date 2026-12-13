@@ -1,5 +1,7 @@
 use crate::monitors;
-use crate::fullscreen::{ensure_topmost, is_foreground_fullscreen};
+use crate::responsiveness::{Progress, Step};
+use crate::fullscreen::ensure_topmost;
+use crate::fullscreen_probe::FullscreenProbe;
 use crate::region_picker::spawn_region_picker;
 use crate::tab_guard::{TabGuard, has_top_bar_window_under};
 use crate::tray::{TrayAction, TrayController};
@@ -23,7 +25,7 @@ use island_core::shelf::{Shelf, SuctionAnimState};
 use std::process::Command;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT};
 use windows::Win32::Graphics::Gdi::{
     HBRUSH,
     ScreenToClient,
@@ -32,7 +34,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, SetCapture, ReleaseCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, UnregisterHotKey, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_RETURN,
     VK_SPACE, VK_UP,
 };
@@ -40,12 +42,12 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP, ShellExecute
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE,
     GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, PM_REMOVE,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, LoadCursorW, MA_ACTIVATE, MA_NOACTIVATE, MSG, PM_REMOVE,
     PeekMessageW, PostQuitMessage, RegisterClassW, SW_HIDE, SW_SHOWNORMAL, SW_SHOWNOACTIVATE,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_CHAR, WM_COMMAND, EN_CHANGE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
     WM_QUIT, WM_SETCURSOR, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -90,6 +92,8 @@ struct WindowBridgeState {
     wheel_remainder: i32,
     pending_reposition: bool,
     keyboard_capture_active: bool,
+    text_targets: Vec<HitZone>,
+    edit_changed: bool,
     high_surrogate: Option<u16>,
     pending_keys: Vec<KeyAction>,
     pending_drops: Vec<String>,
@@ -119,6 +123,8 @@ impl WindowBridgeState {
             wheel_remainder: 0,
             pending_reposition: false,
             keyboard_capture_active: false,
+            text_targets: Vec::new(),
+            edit_changed: false,
             high_surrogate: None,
             pending_keys: Vec::new(),
             pending_drops: Vec::new(),
@@ -133,7 +139,10 @@ pub fn run_island_loop(
     mut config: Config,
     event_rx: Receiver<IslandEvent>,
     cmd_tx: Sender<IslandCommand>,
-) -> Result<()> {
+    snapshots: island_providers::Snapshots,
+    updates: island_providers::updater::UpdateChecks,
+) -> Result<Option<island_providers::updater::InstalledUpdate>> {
+    let progress = Progress::start();
     let ole = drop_target::Apartment::init().ok();
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }?.into();
     let class_name = w!("PillferOverlayClass");
@@ -231,6 +240,7 @@ pub fn run_island_loop(
 
     let mon_w = mon_rect.right - mon_rect.left;
     let mon_h = mon_rect.bottom - mon_rect.top;
+    progress.mark(Step::Graphics);
     let mut renderer = Renderer::new(
         hwnd,
         mon_w,
@@ -245,6 +255,9 @@ pub fn run_island_loop(
 
     let ui_language = unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() };
     let mut locale = island_core::i18n::Locale::load(&config.language, ui_language);
+    if let Ok(registered) = island_providers::system::startup_registered() {
+        config.run_at_startup = registered;
+    }
     let mut tray = TrayController::new(&config, &locale, &displays)?;
     let mut active_drag_zone: Option<HitZone> = None;
 
@@ -269,6 +282,9 @@ pub fn run_island_loop(
         ExpandedTab::Media
     };
     let mut tools_sub = ToolsSubTab::Shelf;
+    let mut note_input = crate::note_input::NoteInput::new(hwnd)?;
+    let mut note_focused = false;
+    let mut note_anchor = None;
     let mut notes = island_core::notes::Notes::load(Config::app_dir().join("notes.md"));
     let mut shelf_page = ToolPage::default();
     let mut clips_page = ToolPage::default();
@@ -287,8 +303,17 @@ pub fn run_island_loop(
     let mut persisted = config.remember_shelf;
     let mut shelf_drag: Option<(u64, f32, f32)> = None;
     let mut clips: Vec<ClipEntry> = Vec::new();
+    let mut clocks = island_core::clocks::Clocks::default();
+    let mut reading = clocks.read(Instant::now());
     let mut pomodoro = PomodoroState::new(config.pomodoro_minutes);
-    let mut palette_index = PaletteIndex::build(&locale);
+    let mut palette_index = PaletteIndex::builtins(&locale);
+    let (apps_tx, apps_rx) = crossbeam_channel::bounded(1);
+    if let Err(err) = std::thread::Builder::new().name("pillfer-shortcuts".into()).spawn(move || {
+        let _ = apps_tx.send(PaletteIndex::scan_apps());
+    }) {
+        tracing::warn!("Shortcut indexing unavailable: {err}");
+    }
+    let mut apps_pending = true;
     let mut palette = PaletteState {
         query: String::new(),
         results: palette_index.search("", &locale),
@@ -337,12 +362,22 @@ pub fn run_island_loop(
 
     let start_instant = Instant::now();
     let mut banner = Banner::default();
+    let mut available_update: Option<island_providers::updater::Update> = None;
+    let mut installing: Option<island_providers::updater::UpdateInstall> = None;
+    let mut installed_update = None;
+    let mut download_percent = None;
     let mut subscription: Option<Subscription> = None;
     let mut start_listener = config.live_notifications.then_some(false);
     let welcome_until = Instant::now() + Duration::from_secs(4);
     let mut last_hover_at: Option<Instant> = None;
     let mut last_frame = Instant::now();
-    let mut last_fs_check = Instant::now();
+    let mut last_timer_tick = last_frame;
+    let mut last_pointer = None;
+    let mut last_caret = false;
+    let mut last_feedback = (false, false, false);
+    let mut frame_zones = Vec::with_capacity(32);
+    let mut latest = Vec::with_capacity(5);
+    let mut fullscreen = FullscreenProbe::start(hwnd);
     let mut last_topmost = Instant::now();
     let mut last_vol_hud_at: Option<Instant> = None;
     let mut prev_lbutton_down = false;
@@ -351,6 +386,10 @@ pub fn run_island_loop(
     let trace_frames = std::env::var_os("PILLFER_TRACE_FRAMES").is_some();
     let mut frame_sample = Instant::now();
     let mut presentations = 0u32;
+    let mut trace_state = None;
+    let mut capture_start = 0u32;
+    let mut dropped = 0u32;
+    let mut failed = 0u32;
     let mut activity = ProviderActivity::Idle;
     let mut update_activity = |next| {
         if activity != next {
@@ -365,11 +404,39 @@ pub fn run_island_loop(
     tracing::info!("Pillfer overlay loop running (DPI scale: {dpi_scale:.2})");
 
     'main_loop: loop {
+        let mut request_update = false;
+        progress.mark(Step::Messages);
         // 1. Pump Win32 messages
+        let mut note_activity = false;
         let mut msg = MSG::default();
-        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+        // Service input and background updates fairly even when either queue floods.
+        for _ in 0..128 {
+            if !unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() { break; }
             if msg.message == WM_QUIT {
+                if installing.is_some() {
+                    continue;
+                }
+                note_input.pull(&mut notes);
                 break 'main_loop;
+            }
+            if note_input.active && msg.hwnd == note_input.hwnd {
+                if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+                    note_input.ime.finish(note_input.hwnd);
+                }
+                note_input.route_pointer(&mut msg);
+                note_activity |= msg.hwnd == note_input.hwnd;
+                if msg.message == WM_KEYDOWN && !note_input.ime.composing.get() {
+                    let key = msg.wParam.0 as u16;
+                    let action = if key == VK_RETURN.0 { Some(KeyAction::Enter) }
+                        else if key == VK_ESCAPE.0 { Some(KeyAction::Escape) }
+                        else if key == VK_UP.0 { Some(KeyAction::Up) }
+                        else if key == VK_DOWN.0 { Some(KeyAction::Down) }
+                        else { None };
+                    if let Some(action) = action {
+                        bridge.pending_keys.push(action);
+                        continue;
+                    }
+                }
             }
             unsafe {
                 let _ = TranslateMessage(&msg);
@@ -377,7 +444,19 @@ pub fn run_island_loop(
             }
         }
 
-        let mut dirty = bridge.pending_reposition
+        if !bridge.pending_clicks.is_empty() || !bridge.pending_hotkeys.is_empty() {
+            note_input.ime.finish(note_input.hwnd);
+        }
+        let ime_changed = note_input.ime.changed.replace(false);
+        if ime_changed {
+            note_input.preview = note_input.ime.preview.take();
+        }
+        let changed = std::mem::take(&mut bridge.edit_changed);
+        let request_note_focus = !bridge.pending_clicks.is_empty()
+            || bridge.pending_hotkeys.contains(&HOTKEY_NOTES_ID);
+        let mut dirty = ((changed || note_activity || ime_changed) && note_input.pull(&mut notes))
+            || ime_changed
+            || bridge.pending_reposition
             || !bridge.pending_clicks.is_empty()
             || !bridge.pending_keys.is_empty()
             || !bridge.pending_hotkeys.is_empty()
@@ -385,10 +464,37 @@ pub fn run_island_loop(
             || bridge.pending_drag_pos.is_some()
             || active_drag_zone.is_some();
         let mut refreshed_outputs = None;
+        // Use wall time for the timer, not the animation step (capped at 50 ms).
+        let tick = Instant::now();
+        let previous_secs = pomodoro.remaining_secs;
+        if pomodoro.tick(tick.duration_since(last_timer_tick).as_secs_f32()) {
+            toast = Some(ToastState {
+                title: locale.t("focus_done").into(),
+                body: locale.format("completed", &[("mins", &config.pomodoro_minutes.to_string())]),
+                until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
+            });
+        }
+
+        last_timer_tick = tick;
+        dirty |= previous_secs != pomodoro.remaining_secs;
+        progress.mark(Step::Events);
+        if apps_pending {
+            match apps_rx.try_recv() {
+                Ok(apps) => {
+                    // Preserve the displayed results until the next edit, so indexes
+                    // cannot change under an in-flight click or a pending lookup.
+                    palette_index.install_apps(apps, &locale);
+                    apps_pending = false;
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => apps_pending = false,
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+            }
+        }
         // 2. Drain provider events
-        while let Ok(ev) = event_rx.try_recv() {
+        snapshots.take_into(&mut latest);
+        for ev in latest.drain(..).chain(event_rx.try_iter().take(128)) {
             dirty |= match &ev {
-                IslandEvent::SpectrumUpdated(_) => media.playing,
+                IslandEvent::SpectrumUpdated(_) => media_motion(mode, tab, media.playing),
                 IslandEvent::AudioSessionsUpdated(_) => {
                     mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer
                 }
@@ -398,7 +504,21 @@ pub fn run_island_loop(
                 _ => true,
             };
             match ev {
+                IslandEvent::LookupResult(id, answer) => {
+                    if let Some(entry) = palette.results.iter_mut().find(|e| matches!(e.action, PaletteAction::Waiting(request) if request == id)) {
+                        if let Some(result) = answer {
+                            entry.title = result.text.clone();
+                            entry.subtitle = format!("{} · {}",result.source,locale.t("copy"));
+                            entry.action = PaletteAction::CopyText(result.text);
+                        } else {
+                            entry.title = locale.t("lookup_failed").into();
+                            entry.subtitle.clear();
+                            entry.action = PaletteAction::Noop;
+                        }
+                    }
+                }
                 IslandEvent::MediaUpdated(m) => {
+                    renderer.retain_artwork(m.artwork_rev);
                     media = m;
                 }
                 IslandEvent::SpectrumUpdated(spec) => {
@@ -448,8 +568,22 @@ pub fn run_island_loop(
                     brightness = br;
                 }
                 IslandEvent::ClipboardUpdated(c) => {
+                    renderer.retain_thumbnails(&c);
                     clips = c;
                     clips_page = ToolPage::default();
+                }
+                IslandEvent::StartupChanged(result) => {
+                    if let Ok(enabled) = result {
+                        config.run_at_startup = enabled;
+                        let _ = config.save();
+                    } else {
+                        toast = Some(ToastState {
+                            title: locale.t("tray_start").into(),
+                            body: locale.t("startup_error").into(),
+                            until_sec: start_instant.elapsed().as_secs_f32() + 3.0,
+                        });
+                    }
+                    tray.sync_labels(&config, &displays);
                 }
                 IslandEvent::ClipboardWritten(ok) => {
                     let now = start_instant.elapsed().as_secs_f32();
@@ -488,6 +622,7 @@ pub fn run_island_loop(
             }
         }
 
+        progress.mark(Step::Files);
         // 2b. Handle OCR region results, dropped files, picked files & global hotkeys
         while let Ok((x, y, w, h)) = ocr_rx.try_recv() {
             let _ = cmd_tx.send(IslandCommand::RunOcrRect { x, y, w, h });
@@ -569,10 +704,63 @@ pub fn run_island_loop(
             }
         }
 
+        progress.mark(Step::Tray);
         // 3. Handle Tray actions
         let mut change_caffeine = caffeine.expired(Instant::now()).then_some(None);
         let mut next_language = None;
         let mut select_display = None;
+        if let Some(pending) = &installing {
+            let result = match pending.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(crossbeam_channel::TryRecvError::Empty) => None,
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    Some(Err(anyhow::anyhow!("Update worker stopped")))
+                }
+            };
+            if let Some(result) = result {
+                installing = None;
+                match result {
+                    Ok(update) => {
+                        installed_update = Some(update);
+                        note_input.pull(&mut notes);
+                        break 'main_loop;
+                    }
+                    Err(error) => {
+                        tracing::warn!("Install update failed: {error:#}");
+                        if !is_parked {
+                            banner.push(update_notice(locale.t("update_install_failed").into(), locale.t("update_open_releases")));
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (manual, result) in updates.results.try_iter() {
+            let (title, body) = match result {
+                Ok(Some(update)) => {
+                    let title = format!("{} v{}", locale.t("update_available"), update.version);
+                    let body = locale.t("update_install_hint");
+                    available_update = Some(update);
+                    (title, body)
+                }
+                Ok(None) => {
+                    available_update = None;
+                    if !manual { continue; }
+                    (locale.t("update_current").into(), "")
+                }
+                Err(error) => {
+                    tracing::warn!("Update check failed: {error}");
+                    if !manual { continue; }
+                    (locale.t("update_check_failed").into(), "")
+                }
+            };
+            if !is_parked {
+                banner.push(update_notice(title, body));
+                dirty = true;
+            }
+        }
+
         while let Some(action) = tray.poll_action() {
             dirty = true;
             match action {
@@ -609,6 +797,7 @@ pub fn run_island_loop(
                 TrayAction::LiveCapture(value) => {
                     config.live_backdrop_capture = value;
                     renderer.set_live_capture(config.live_backdrop_capture);
+                    dirty = true;
                     let _ = config.save();
                     tray.sync_labels(&config, &displays);
                 }
@@ -674,10 +863,7 @@ pub fn run_island_loop(
                     }
                 }
                 TrayAction::ToggleStartup => {
-                    config.run_at_startup = !config.run_at_startup;
-                    let _ = cmd_tx.send(IslandCommand::SetStartup(config.run_at_startup));
-                    let _ = config.save();
-                    tray.sync_labels(&config, &displays);
+                    let _ = cmd_tx.send(IslandCommand::SetStartup(!config.run_at_startup));
                 }
                 TrayAction::DemoSplit => {
                     agents.demo_split_active = !agents.demo_split_active;
@@ -695,6 +881,16 @@ pub fn run_island_loop(
                     mode = IslandMode::Expanded;
                     tab = ExpandedTab::Agents;
                 }
+                TrayAction::CheckUpdates => updates.check_now(),
+                TrayAction::InstallUpdate => request_update = true,
+                TrayAction::OpenReleases => {
+                    let page = available_update.as_ref().map_or_else(
+                        || island_providers::updater::RELEASES_PAGE.to_owned(),
+                        |update| update.page(),
+                    );
+                    let page = HSTRING::from(page);
+                    unsafe { ShellExecuteW(None, w!("open"), &page, None, None, SW_SHOWNORMAL); }
+                }
                 TrayAction::OpenConfig => {
                     let _ = config.save();
                     let p = HSTRING::from(Config::config_path().to_string_lossy().to_string());
@@ -702,7 +898,15 @@ pub fn run_island_loop(
                         ShellExecuteW(None, w!("open"), &p, None, None, SW_SHOWNORMAL);
                     }
                 }
-                TrayAction::Quit => break 'main_loop,
+                TrayAction::Quit => {
+                    if installing.is_none() {
+                        break 'main_loop;
+                    }
+                    if !is_parked {
+                        banner.push(update_notice(locale.t("update_downloading").into(), ""));
+                        dirty = true;
+                    }
+                }
             }
         }
 
@@ -745,6 +949,7 @@ pub fn run_island_loop(
             });
         }
 
+        progress.mark(Step::Displays);
         // A display change invalidates the previous HMONITOR handles and menu indices.
         let refresh = std::mem::take(&mut bridge.pending_reposition);
         if refresh {
@@ -776,13 +981,13 @@ pub fn run_island_loop(
                 bridge.stage_left = sl;
                 bridge.stage_top = st;
                 bridge.dpi_scale = dpi;
-                renderer.update_stage_screen_rect(sl, st, dpi)?;
+                renderer.update_stage_screen_rect(sl, st, dpi);
                 dirty = true;
                 if moved {
                     bridge.hovered = false;
                     sp_drop = Spring::new(0.0, 290.0, 18.5);
                     last_fg_check = Instant::now() - Duration::from_secs(1);
-                    last_fs_check = last_fg_check;
+                    fullscreen.invalidate();
                 }
             }
         }
@@ -809,9 +1014,17 @@ pub fn run_island_loop(
             }
         }
 
+        progress.mark(Step::Controls);
         // 6. Handle live slider drag-scrubbing and Clicks on HitZones
         if let Some((x, y)) = bridge.press_origin.take() {
             pressed_zone = hit_zones.iter().rev().find(|z| z.contains(x, y)).map(|z| z.id);
+            note_anchor = None;
+            if pressed_zone == Some(HitZoneId::NoteInput) && note_input.active {
+                note_input.focus();
+                let at = renderer.note_position(x);
+                note_input.select(at, at, &mut notes);
+                note_anchor = Some(at);
+            }
             shelf_drag = pressed_zone.and_then(|pressed| {
                 if let HitZoneId::ShelfRow(id) = pressed { Some((id, x, y)) } else { None }
             });
@@ -819,6 +1032,11 @@ pub fn run_island_loop(
         if !bridge.mouse_down {
             shelf_drag = None;
             active_drag_zone = None;
+        }
+        if let Some(anchor) = note_anchor {
+            if let Some((x, _)) = bridge.pending_drag_pos.take() {
+                note_input.select(anchor, renderer.note_position(x), &mut notes);
+            }
         }
         if let Some((dx, dy)) = bridge.pending_drag_pos.take() {
             if let (Some((id, x, y)), Some(reg)) = (shelf_drag, &registration) {
@@ -880,6 +1098,10 @@ pub fn run_island_loop(
         let clicks: Vec<(f32, f32)> = bridge.pending_clicks.drain(..).collect();
         for (cx, cy) in clicks {
             let pressed = pressed_zone.take();
+            if let Some(anchor) = note_anchor.take() {
+                note_input.select(anchor, renderer.note_position(cx), &mut notes);
+                continue;
+            }
             let hit = hit_zones
                 .iter()
                 .rev()
@@ -961,6 +1183,25 @@ pub fn run_island_loop(
                         mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
                         spawn_region_picker(ocr_tx.clone());
                     }
+                    HitZoneId::OpenClocks => {
+                        mode = IslandMode::Expanded;
+                        tab = ExpandedTab::Tools;
+                        tools_sub = ToolsSubTab::Focus;
+                    }
+                    HitZoneId::TimerToggle => {
+                        if clocks.timer().is_some() {
+                            clocks.toggle_timer(Instant::now());
+                        } else {
+                            tools_sub = ToolsSubTab::Palette;
+                            palette.query.clear();
+                            palette.results = palette_index.search("", &locale);
+                            palette.selected = 0;
+                            unsafe { let _ = SetForegroundWindow(hwnd); }
+                        }
+                    }
+                    HitZoneId::TimerClear => clocks.clear(),
+                    HitZoneId::WatchToggle => clocks.stopwatch.toggle(Instant::now()),
+                    HitZoneId::WatchReset => clocks.stopwatch.reset(),
                     HitZoneId::PomodoroToggle => pomodoro.toggle(),
                     HitZoneId::PomodoroReset => pomodoro.reset(),
                     HitZoneId::PomodoroPreset(mins) => {
@@ -1018,6 +1259,8 @@ pub fn run_island_loop(
                                 &mut mode,
                                 &mut tab,
                                 &mut tools_sub,
+                                &mut palette, &locale,
+                                &mut clocks,
                                 &mut pomodoro,
                                 &media,
                                 &ocr_tx,
@@ -1123,6 +1366,7 @@ pub fn run_island_loop(
                     HitZoneId::ToggleLiveCapture => {
                         config.live_backdrop_capture = !config.live_backdrop_capture;
                         renderer.set_live_capture(config.live_backdrop_capture);
+                        dirty = true;
                         let _ = config.save();
                         tray.sync_labels(&config, &displays);
                     }
@@ -1143,11 +1387,9 @@ pub fn run_island_loop(
                             _ => "auto",
                         });
                     }
+                    HitZoneId::CheckUpdates => request_update = true,
                     HitZoneId::ToggleStartup => {
-                        config.run_at_startup = !config.run_at_startup;
-                        let _ = cmd_tx.send(IslandCommand::SetStartup(config.run_at_startup));
-                        let _ = config.save();
-                        tray.sync_labels(&config, &displays);
+                        let _ = cmd_tx.send(IslandCommand::SetStartup(!config.run_at_startup));
                     }
                 }
             }
@@ -1193,7 +1435,7 @@ pub fn run_island_loop(
         if let Some(code) = next_language {
             config.language = code.to_owned();
             locale = island_core::i18n::Locale::load(code, ui_language);
-            palette_index = PaletteIndex::build(&locale);
+            palette_index.relocalize(&locale);
             palette.results = palette_index.search(&palette.query, &locale);
             palette.selected = 0;
             renderer.clear_text_cache();
@@ -1203,6 +1445,7 @@ pub fn run_island_loop(
             let _ = config.save();
         }
 
+        progress.mark(Step::Notes);
         // 6b. Only the active text tool receives keyboard events.
         bridge.keyboard_capture_active =
             mode == IslandMode::Expanded && tab == ExpandedTab::Tools && matches!(tools_sub, ToolsSubTab::Palette | ToolsSubTab::Notes);
@@ -1270,6 +1513,8 @@ pub fn run_island_loop(
                             &mut mode,
                             &mut tab,
                             &mut tools_sub,
+                            &mut palette, &locale,
+                            &mut clocks,
                             &mut pomodoro,
                             &media,
                             &ocr_tx,
@@ -1313,12 +1558,35 @@ pub fn run_island_loop(
         if mode != IslandMode::Expanded || tab != ExpandedTab::Tools || tools_sub != ToolsSubTab::Notes {
             if !notes.draft.is_empty() || notes.editing.is_some() { notes.commit(); }
         }
+        if request_update && installing.is_none() {
+            let title = if let Some(update) = available_update.clone() {
+                installing = Some(updates.install(update));
+                locale.t("update_downloading")
+            } else {
+                updates.check_now();
+                locale.t("update_checking")
+            };
+            if !is_parked {
+                banner.push(update_notice(title.into(), ""));
+                dirty = true;
+            }
+        }
+        let next_percent = installing.as_ref().map(|pending| pending.percent());
+        dirty |= tab == ExpandedTab::System && next_percent != download_percent;
+        download_percent = next_percent;
+
+        let notes_open = mode == IslandMode::Expanded && tab == ExpandedTab::Tools
+            && tools_sub == ToolsSubTab::Notes;
+        note_input.sync(notes_open, request_note_focus, &notes);
+        let focused = notes_open && note_input.focused();
+        dirty |= focused != note_focused;
+        note_focused = focused;
         notes.flush();
 
+        progress.mark(Step::Fullscreen);
         // 8. Fullscreen detector & Topmost upkeep
-        if last_fs_check.elapsed() >= Duration::from_millis(400) {
-            last_fs_check = Instant::now();
-            let should_park = config.hide_in_fullscreen && is_foreground_fullscreen(hwnd);
+        {
+            let should_park = fullscreen.poll(config.hide_in_fullscreen, Instant::now());
             if should_park && !is_parked {
                 is_parked = true;
                 banner = Banner::default();
@@ -1342,12 +1610,16 @@ pub fn run_island_loop(
         }
 
         if is_parked {
-            std::thread::sleep(Duration::from_millis(120));
+            trace_state = Some(SampleState::Mixed);
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, 120, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
             last_frame = Instant::now();
             continue;
         }
 
         // 9. Top-edge hover wake, Smart Tab-Strip Auto-Dodge & 1:1 SDF click-through logic
+        progress.mark(Step::Layout);
         let mut cur_pt = POINT::default();
         let (lx_cur, ly_cur, has_cur) = if unsafe { GetCursorPos(&mut cur_pt) }.is_ok() {
             let _ = unsafe { ScreenToClient(hwnd, &mut cur_pt) };
@@ -1403,6 +1675,24 @@ pub fn run_island_loop(
                 || last_hover_at.is_some_and(|t| t.elapsed() < Duration::from_millis(750)));
 
         let vol_hud_on = last_vol_hud_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
+        let clock_now = Instant::now();
+        if clocks.tick(clock_now) {
+            let body = clocks.timer().map(|spec| {
+                if spec.label.is_empty() { island_core::clocks::duration_text(spec.seconds) }
+                else { spec.label.clone() }
+            }).unwrap_or_default();
+            toast = Some(ToastState {
+                title: locale.t("timer_done").into(), body,
+                until_sec: now_sec + 5.0,
+            });
+            dirty = true;
+        }
+        let showing_clocks = mode == IslandMode::Expanded && tab == ExpandedTab::Tools && tools_sub == ToolsSubTab::Focus;
+        if showing_clocks || clocks.active() {
+            let next = clocks.read(clock_now);
+            dirty |= next != reading && (mode != IslandMode::Expanded || showing_clocks);
+            reading = next;
+        }
         let now_toast_active = toast.as_ref().is_some_and(|t| now_sec < t.until_sec);
         let show_notice = mode != IslandMode::Expanded && !drop_ready && suction.is_none();
         banner.tick(last_frame.elapsed().as_secs_f32().min(0.1),
@@ -1412,6 +1702,7 @@ pub fn run_island_loop(
             || mode == IslandMode::Expanded
             || media.active
             || pomodoro.running
+            || clocks.active()
             || now_toast_active
             || agents.has_live_activity()
             || notes.pinned().is_some()
@@ -1435,8 +1726,9 @@ pub fn run_island_loop(
                 (if is_notch { 178.0 } else { 174.0 })
                     + match tab {
                         ExpandedTab::AudioMixer => 50.0,
-                        ExpandedTab::System => 34.0,
+                        ExpandedTab::System => 65.0,
                         ExpandedTab::Tools if tools_sub == ToolsSubTab::Notes => 42.0,
+                        ExpandedTab::Tools if tools_sub == ToolsSubTab::Focus => 88.0,
                         _ => 0.0,
                     },
                 if is_notch { 18.0 } else { 28.0 },
@@ -1492,7 +1784,8 @@ pub fn run_island_loop(
             let mic_width = if privacy.mic_active || mic_muted == Some(true) { 46.0 } else { 0.0 };
             let cup_width = if caffeine.minutes().is_some() { 28.0 } else { 0.0 };
             let pin_width = if notes.pinned().is_some() { 132.0 } else { 0.0 };
-            (t_w + shelf_width + mic_width + cup_width + pin_width, t_h, t_r)
+            let clock_width = 82.0 * (u8::from(clocks.timer_running()) + u8::from(clocks.stopwatch.running())) as f32;
+            (t_w + shelf_width + mic_width + cup_width + pin_width + clock_width, t_h, t_r)
         } else {
             (t_w, t_h, t_r)
         };
@@ -1538,14 +1831,6 @@ pub fn run_island_loop(
 
         let dt = last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
         last_frame = Instant::now();
-
-        if pomodoro.tick(dt) {
-            toast = Some(ToastState {
-                title: locale.t("focus_done").into(),
-                body: locale.format("completed", &[("mins", &config.pomodoro_minutes.to_string())]),
-                until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
-            });
-        }
 
         // Subtle Magnetic Reach toward cursor when nearby outside Floating Pill
         let (reach_tx, reach_ty) = if drop_ready {
@@ -1667,6 +1952,9 @@ pub fn run_island_loop(
             tab,
             tools_sub,
             notes: &notes,
+            note_focused,
+            note_selection: note_input.selection,
+            note_preview: note_input.preview.as_ref().map(|(s, pos)| (s.as_str(), *pos)),
             tool_page: match tools_sub {
                 ToolsSubTab::Clips => clips_page,
                 ToolsSubTab::Notes => notes.page,
@@ -1688,6 +1976,8 @@ pub fn run_island_loop(
             privacy: &privacy,
             mic_muted,
             caffeine: caffeine.minutes(),
+            update_version: available_update.as_ref().map(|update| update.tag()),
+            download_percent,
             battery: &battery,
             brightness: &brightness,
             agents: &agents,
@@ -1696,6 +1986,8 @@ pub fn run_island_loop(
             drop_count: preview.count,
             suction,
             clips: &clips,
+            clocks: &clocks,
+            reading,
             pomodoro: &pomodoro,
             palette: &palette,
             toast: toast.as_ref(),
@@ -1715,53 +2007,101 @@ pub fn run_island_loop(
             ProviderActivity::Idle
         } else if mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer {
             ProviderActivity::Mixer
-        } else if media.playing && (mode == IslandMode::Compact
-            || (mode == IslandMode::Expanded && tab == ExpandedTab::Media)) {
+        } else if media_motion(mode, tab, media.playing) {
             ProviderActivity::Spectrum
         } else if interactive {
             ProviderActivity::Active
         } else {
             ProviderActivity::Idle
         });
+        progress.mark(Step::Capture);
         dirty |= renderer.update_capture(
-            visible && config.material_mode != MaterialMode::Obsidian,
+            visible && frames.misses < 4 && !frames.failed && config.material_mode != MaterialMode::Obsidian,
             interactive,
         );
+        let pointer = (bridge.hovered || sp_cur_light.value > 0.02).then_some(bridge.cursor_xy);
+        let caret = bridge.keyboard_capture_active && tools_sub == ToolsSubTab::Palette
+            && (time_sec * 2.0) as u32 % 2 == 0;
+        let feedback = (now_toast_active, snap.copy_feedback.is_some(),
+            outputs.feedback.as_ref().is_some_and(|(_, _, end)| time_sec < *end));
+        dirty |= pointer != last_pointer || caret != last_caret || feedback != last_feedback;
+        last_pointer = pointer;
+        last_caret = caret;
+        last_feedback = feedback;
         let active_motion = notice.is_some() || drop_ready || animating
-            || media.playing
-            || pomodoro.running
-            || now_toast_active
-            || (mode != IslandMode::Expanded && notes.pinned().is_some_and(|n| n.text.chars().count() > 13))
-            || (bridge.keyboard_capture_active && tools_sub == ToolsSubTab::Palette)
-            || (media.active && !media.title.is_empty()
-                && (mode == IslandMode::Compact
-                    || (mode == IslandMode::Expanded && tab == ExpandedTab::Media)))
-            || bridge.hovered
-            || sp_cur_light.value > 0.02
-            || has_split
-            || vol_hud_on;
-        if frames.needs_render(visible, dirty, active_motion) {
-            if renderer.render_frame(
+            || media_motion(mode, tab, media.playing)
+            || renderer.has_scrolling_text()
+            || has_split;
+        if frames.needs_render(visible, dirty, active_motion)
+            && frames.ready(Instant::now())
+        {
+            progress.mark(Step::Render);
+            let result = renderer.render_frame(
                 &snap,
                 sp_mat.value.clamp(0.0, 1.0),
                 bridge.cursor_xy,
                 sp_cur_light.value.clamp(0.0, 1.0),
                 accent_rgb,
                 accent_strength,
-                &mut hit_zones,
-            ).is_ok() {
+                &mut frame_zones,
+            );
+            if matches!(result, Ok(true)) {
+                std::mem::swap(&mut hit_zones, &mut frame_zones);
                 frames.presented(visible, active_motion);
                 presentations = presentations.saturating_add(1);
+                if notes_open {
+                    let zone = hit_zones.iter().find(|z| visible && z.id == HitZoneId::NoteInput);
+                    note_input.place(zone, bridge.dpi_scale);
+                }
+                bridge.text_targets.clear();
+                bridge.text_targets.extend(hit_zones.iter().filter(|z| matches!(z.id,
+                    HitZoneId::ToolsSubNotes | HitZoneId::ToolsSubPalette | HitZoneId::NoteInput
+                )).cloned());
                 bridge.over_interactive_widget = hit_zones.iter().rev().any(|z| {
                     z.id != HitZoneId::IslandBody && z.contains(bridge.cursor_xy[0], bridge.cursor_xy[1])
                 });
             } else {
-                frames = FrameState::default();
+                // Preserve hit targets from the last displayed frame and retry even if static.
+                if let Err(err) = &result {
+                    if !frames.failed { tracing::warn!("Frame failed: {err}"); }
+                }
+                if result.is_err() { failed = failed.saturating_add(1); }
+                else { dropped = dropped.saturating_add(1); }
+                frames.defer(Instant::now(), result.is_err());
+                // A removed device may never signal its latency handle again.
+                if result.is_err() || frames.misses >= 10 {
+                    renderer.check_device();
+                }
             }
         }
 
+        if trace_frames {
+            let next = if animating || drop_ready || now_toast_active || notice.is_some()
+                || has_split || pomodoro.running || bridge.hovered || vol_hud_on {
+                SampleState::Mixed
+            } else if !visible && !media.playing && !should_show {
+                SampleState::HiddenIdle
+            } else if visible && mode == IslandMode::Compact && media.active && media.playing {
+                SampleState::CompactPlayback
+            } else if visible && mode == IslandMode::Expanded && config.material_mode == MaterialMode::LiquidGlass {
+                SampleState::ExpandedLiquidGlass
+            } else if visible && config.material_mode == MaterialMode::Obsidian && !active_motion
+                && mode == IslandMode::Idle && !media.playing {
+                SampleState::ObsidianIdle
+            } else {
+                SampleState::Mixed
+            };
+            trace_state = Some(next.merge(trace_state));
+        }
         if trace_frames && frame_sample.elapsed() >= Duration::from_secs(2) {
+            let total = renderer.capture_count();
+            let captured = total.wrapping_sub(capture_start);
+            capture_start = total;
+            let scenario = trace_state.take().unwrap_or(SampleState::Mixed);
+            let elapsed_ms = frame_sample.elapsed().as_millis() as u64;
             tracing::info!(
+                process_id = std::process::id(), ?scenario, elapsed_ms, captured,
+                presentations, dropped, failed, material = ?config.material_mode,
                 ?mode, ?tab, visible, animating, dirty, has_split, active_motion,
                 hover = bridge.hovered, media = media.active, playing = media.playing,
                 toast = now_toast_active, timer = pomodoro.running,
@@ -1770,15 +2110,20 @@ pub fn run_island_loop(
             );
             frame_sample = Instant::now();
             presentations = 0;
+            dropped = 0;
+            failed = 0;
         }
-        if active_motion && (visible || should_show) {
+        progress.mark(Step::Wait);
+        // Never wait indefinitely for the desktop compositor on the UI thread.
+        let wait_ms = if frames.failed || frames.misses >= 4 {
+            32
+        } else if active_motion && (visible || should_show) {
+            8u32.saturating_sub(last_frame.elapsed().as_millis().min(8) as u32)
+        } else if in_stage_box { 12 } else { 32 };
+        if wait_ms != 0 {
             unsafe {
-                let _ = DwmFlush();
+                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             }
-        } else if in_stage_box {
-            std::thread::sleep(Duration::from_millis(12));
-        } else {
-            std::thread::sleep(Duration::from_millis(32));
         }
     }
 
@@ -1792,7 +2137,18 @@ pub fn run_island_loop(
         let _ = UnregisterHotKey(Some(hwnd), HOTKEY_MIC_ID);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     }
-    Ok(())
+    Ok(installed_update)
+}
+
+fn update_notice(title: String, body: &str) -> island_core::notification::Notice {
+    island_core::notification::Notice {
+        id: u32::MAX,
+        app_id: "pillfer-update".into(),
+        app: "Pillfer".into(),
+        title,
+        body: body.into(),
+        created_ticks: 0,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1805,11 +2161,30 @@ fn execute_palette_action(
     mode: &mut IslandMode,
     tab: &mut ExpandedTab,
     tools_sub: &mut ToolsSubTab,
+    palette: &mut PaletteState,
+    locale: &island_core::i18n::Locale,
+    clocks: &mut island_core::clocks::Clocks,
     pomodoro: &mut PomodoroState,
     media: &MediaState,
     ocr_tx: &Sender<(i32, i32, i32, i32)>,
 ) {
     match action {
+        PaletteAction::Waiting(_) | PaletteAction::Noop => {}
+        PaletteAction::Lookup(request) => {
+            use std::sync::atomic::{AtomicU64,Ordering};
+            static NEXT:AtomicU64 = AtomicU64::new(1);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            if let Some(entry) = palette.results.first_mut() {
+                entry.action = PaletteAction::Waiting(id);
+                entry.title = locale.t("lookup_wait").into();
+                entry.subtitle.clear();
+                let _ = cmd_tx.send(IslandCommand::Lookup(id, request));
+            }
+        }
+        PaletteAction::StartTimer(spec) => {
+            clocks.start(spec, Instant::now());
+            *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+        }
         PaletteAction::CopyText(text) => {
             let _ = cmd_tx.send(IslandCommand::CopyText(text));
             *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
@@ -1872,6 +2247,11 @@ fn execute_palette_action(
                 *mode = IslandMode::Expanded;
                 *tab = ExpandedTab::Tools;
                 *tools_sub = ToolsSubTab::Clips;
+            }
+            BuiltinCmd::OpenClocks => {
+                *mode = IslandMode::Expanded;
+                *tab = ExpandedTab::Tools;
+                *tools_sub = ToolsSubTab::Focus;
             }
             BuiltinCmd::TogglePomodoro => {
                 pomodoro.toggle();
@@ -2005,8 +2385,19 @@ unsafe extern "system" fn wnd_proc(
     let st = unsafe { &mut *ptr };
 
     match msg {
+        WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => {
+            st.edit_changed = true;
+            LRESULT(0)
+        }
         WM_MOUSEACTIVATE => {
-            if st.keyboard_capture_active {
+            // Activate on the first click, before the next frame opens the editor.
+            let mut pt = POINT::default();
+            let text_target = unsafe { GetCursorPos(&mut pt) }.is_ok()
+                && st.text_targets.iter().any(|z| z.contains(
+                    (pt.x - st.stage_left) as f32 / st.dpi_scale,
+                    (pt.y - st.stage_top) as f32 / st.dpi_scale,
+                ));
+            if st.keyboard_capture_active || text_target {
                 LRESULT(MA_ACTIVATE as isize)
             } else {
                 LRESULT(MA_NOACTIVATE as isize)
@@ -2082,7 +2473,10 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_SETCURSOR => {
-            let cursor_id = if st.over_interactive_widget {
+            let cursor_id = if st.text_targets.iter().any(|z| z.id == HitZoneId::NoteInput
+                && z.contains(st.cursor_xy[0], st.cursor_xy[1])) {
+                IDC_IBEAM
+            } else if st.over_interactive_widget {
                 IDC_HAND
             } else {
                 IDC_ARROW
@@ -2127,6 +2521,9 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             st.hovered = false;
             st.tracking_leave = false;
+            if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() } == hwnd {
+                unsafe { let _ = ReleaseCapture(); }
+            }
             st.mouse_down = false;
             st.cursor_speed_px_s = 0.0;
             st.drag_vel_x = 0.0;
@@ -2135,6 +2532,9 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let lx = ((lparam.0 as i32 & 0xFFFF) as i16 as f32) / st.dpi_scale;
             let ly = (((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as f32) / st.dpi_scale;
+            if st.text_targets.iter().any(|z| z.id == HitZoneId::NoteInput && z.contains(lx, ly)) {
+                unsafe { let _ = SetCapture(hwnd); }
+            }
             st.mouse_down = true;
             st.press_origin = Some((lx, ly));
             st.pending_drag_pos = Some((lx, ly));
@@ -2168,19 +2568,68 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleState {
+    HiddenIdle,
+    CompactPlayback,
+    ExpandedLiquidGlass,
+    ObsidianIdle,
+    Mixed,
+}
+
+impl SampleState {
+    fn merge(self, previous: Option<Self>) -> Self {
+        if previous.is_some_and(|state| state != self) { Self::Mixed } else { self }
+    }
+}
+
+fn media_motion(mode: IslandMode, tab: ExpandedTab, playing: bool) -> bool {
+    playing && (mode == IslandMode::Compact || (mode == IslandMode::Expanded && tab == ExpandedTab::Media))
+}
+
 #[derive(Default)]
 struct FrameState {
+    retry_after: Option<Instant>,
+    misses: u8,
+    failed: bool,
     visible: Option<bool>,
     moving: bool,
 }
 
 impl FrameState {
+    fn ready(&self, now: Instant) -> bool {
+        self.retry_after.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn defer(&mut self, now: Instant, failed: bool) {
+        self.misses = self.misses.saturating_add(1);
+        let delay = if failed {
+            match self.misses {
+                1..=3 => 500,
+                4..=6 => 2_000,
+                _ => 10_000,
+            }
+        } else {
+            match self.misses {
+                1..=3 => 8,
+                4..=6 => 32,
+                7..=9 => 100,
+                _ => 500,
+            }
+        };
+        self.retry_after = Some(now + Duration::from_millis(delay));
+        self.failed = failed;
+    }
+
     fn needs_render(&self, visible: bool, dirty: bool, moving: bool) -> bool {
         // Clear once on hide and present the final settled position after motion.
-        self.visible != Some(visible) || (visible && (dirty || moving || self.moving))
+        self.retry_after.is_some() || self.visible != Some(visible) || (visible && (dirty || moving || self.moving))
     }
 
     fn presented(&mut self, visible: bool, moving: bool) {
+        self.retry_after = None;
+        self.misses = 0;
+        self.failed = false;
         self.visible = Some(visible);
         self.moving = moving;
     }
@@ -2188,7 +2637,62 @@ impl FrameState {
 
 #[cfg(test)]
 mod frame_tests {
-    use super::FrameState;
+    use super::{FrameState, IslandMode, ExpandedTab, media_motion};
+
+    #[test]
+    fn extended_gpu_pressure_backs_off_and_resets_on_success() {
+        let mut frames = FrameState::default();
+        let mut now = Instant::now();
+        for delay in [8,8,8,32,32,32,100,100,100,500,500] {
+            frames.defer(now, false);
+            now += Duration::from_millis(delay);
+            assert!(!frames.ready(now - Duration::from_millis(1)));
+            assert!(frames.ready(now));
+        }
+        frames.presented(true, false);
+        assert_eq!(frames.misses, 0);
+        frames.defer(now, false);
+        assert!(frames.ready(now + Duration::from_millis(8)));
+    }
+
+    #[test]
+    fn a_transition_invalidates_the_whole_sample() {
+        use super::SampleState::*;
+        let stable = HiddenIdle.merge(None);
+        assert_eq!(HiddenIdle.merge(Some(stable)), HiddenIdle);
+        assert_eq!(ExpandedLiquidGlass.merge(Some(stable)), Mixed);
+        assert_eq!(HiddenIdle.merge(Some(Mixed)), Mixed);
+    }
+
+    #[test]
+    fn playback_only_animates_the_visible_player() {
+        assert!(media_motion(IslandMode::Compact, ExpandedTab::Tools, true));
+        assert!(media_motion(IslandMode::Expanded, ExpandedTab::Media, true));
+        assert!(!media_motion(IslandMode::Expanded, ExpandedTab::Tools, true));
+        assert!(!media_motion(IslandMode::Expanded, ExpandedTab::Media, false));
+        assert!(!media_motion(IslandMode::Idle, ExpandedTab::Media, true));
+    }
+
+    use std::time::{Instant, Duration};
+
+    #[test]
+    fn retry_a_dropped_static_frame_without_spinning_or_losing_last_presentation() {
+        let mut frames = FrameState::default();
+        let now = Instant::now();
+        frames.presented(true, false);
+        frames.defer(now, false);
+        assert_eq!(frames.visible, Some(true));
+        assert!(frames.needs_render(true, false, false));
+        assert!(!frames.ready(now + Duration::from_millis(7)));
+        assert!(frames.ready(now + Duration::from_millis(8)));
+        frames.defer(now, true);
+        assert!(!frames.ready(now + Duration::from_millis(499)));
+        assert!(frames.ready(now + Duration::from_millis(500)));
+        assert!(frames.needs_render(false, false, false));
+        frames.presented(false, false);
+        assert!(!frames.needs_render(false, false, false));
+        assert!(!frames.failed);
+    }
 
     #[test]
     fn hide_clears_once_and_wake_redraws() {

@@ -1,5 +1,6 @@
 use anyhow::Result;
 mod notes;
+mod clocks;
 use island_core::{
     AgentState, AgentStatus, AudioState, BatteryState, BrightnessState, ClipEntry, Config,
     ExpandedTab, HitZone, HitZoneId, IslandMode, MaterialMode, MediaState, PaletteState,
@@ -34,6 +35,9 @@ pub struct UiSnapshot<'a> {
     pub tab: ExpandedTab,
     pub tools_sub: ToolsSubTab,
     pub tool_page: ToolPage,
+    pub note_focused: bool,
+    pub note_selection: (u32, u32),
+    pub note_preview: Option<(&'a str, u32)>,
     pub notes: &'a island_core::notes::Notes,
     pub expand_t: f32,
     pub compact_t: f32,
@@ -51,6 +55,8 @@ pub struct UiSnapshot<'a> {
     pub privacy: &'a PrivacyState,
     pub mic_muted: Option<bool>,
     pub caffeine: Option<u16>,
+    pub update_version: Option<&'a str>,
+    pub download_percent: Option<u8>,
     pub battery: &'a BatteryState,
     pub brightness: &'a BrightnessState,
     pub agents: &'a AgentState,
@@ -59,6 +65,8 @@ pub struct UiSnapshot<'a> {
     pub drop_count: u32,
     pub suction: Option<island_core::shelf::SuctionAnimState>,
     pub clips: &'a [ClipEntry],
+    pub clocks: &'a island_core::clocks::Clocks,
+    pub reading: island_core::clocks::Reading,
     pub pomodoro: &'a PomodoroState,
     pub palette: &'a PaletteState,
     pub toast: Option<&'a ToastState>,
@@ -83,6 +91,7 @@ struct DrawContext<'a> {
     device: &'a ID2D1DeviceContext,
     dwrite: &'a IDWriteFactory,
     layouts: &'a std::cell::RefCell<Vec<CachedLayout>>,
+    scrolling: &'a std::cell::Cell<bool>,
     solid: &'a ID2D1SolidColorBrush,
 }
 
@@ -124,7 +133,25 @@ impl DrawContext<'_> {
     }
 }
 
+// Only the visible page and the most recently visited thumbnails need GPU storage.
+const THUMBNAIL_LIMIT: usize = 6;
+fn thumbnail<T: Clone>(cache: &mut Vec<(u64, T)>, id: u64, create: impl FnOnce() -> Option<T>) -> Option<T> {
+    let item = if let Some(index) = cache.iter().position(|entry| entry.0 == id) {
+        cache.remove(index)
+    } else {
+        let bitmap = create()?;
+        if cache.len() == THUMBNAIL_LIMIT { cache.remove(0); }
+        (id, bitmap)
+    };
+    let bitmap = item.1.clone();
+    cache.push(item);
+    Some(bitmap)
+}
+
 pub struct UiPass {
+    pub(crate) scrolling: std::cell::Cell<bool>,
+    note_line: std::cell::RefCell<Option<(IDWriteTextLayout, f32)>>,
+    note_scroll: std::cell::Cell<f32>,
     layouts: std::cell::RefCell<Vec<CachedLayout>>,
     solid: Option<ID2D1SolidColorBrush>,
     dwrite: IDWriteFactory,
@@ -142,6 +169,18 @@ pub struct UiPass {
 }
 
 impl UiPass {
+    pub(crate) fn retain_thumbnails(&mut self, clips: &[ClipEntry]) {
+        self.thumbnails.get_mut().retain(|(id, _)| {
+            clips.iter().any(|clip| clip.id == *id && clip.image.is_some())
+        });
+    }
+
+    pub(crate) fn retain_artwork(&mut self, revision: u64) {
+        if self.artwork_cache.as_ref().is_some_and(|(rev, _)| *rev != revision) {
+            self.artwork_cache = None;
+        }
+    }
+
     pub(crate) fn clear_text_cache(&mut self) {
         self.layouts.get_mut().clear();
     }
@@ -182,6 +221,9 @@ impl UiPass {
         };
 
         Ok(Self {
+            note_line: Default::default(),
+            note_scroll: Default::default(),
+            scrolling: Default::default(),
             layouts: std::cell::RefCell::new(Vec::with_capacity(64)),
             solid: None,
             dwrite: dwrite.clone(),
@@ -212,6 +254,7 @@ impl UiPass {
         self.artwork_cache = None;
         let rgba = media.artwork_rgba.as_ref()?;
         let bmp_base = Self::bitmap(ctx, rgba, media.artwork_w, media.artwork_h)?;
+        tracing::info!("Direct2D artwork ready (revision {})", media.artwork_rev);
         self.artwork_cache = Some((media.artwork_rev, bmp_base.clone()));
         Some(bmp_base)
     }
@@ -264,7 +307,11 @@ impl UiPass {
         if snap.media.active && snap.media.playing {
             self.vinyl_angle_deg = (self.vinyl_angle_deg + snap.dt_sec.clamp(0.0, 0.05) * 24.0) % 360.0;
         }
+        self.scrolling.set(false);
         zones.clear();
+        if self.note_line.get_mut().take().is_none() {
+            self.note_scroll.set(0.);
+        }
         let l = snap.layout;
         let left = l.center_x + l.reach_x - l.width * 0.5;
         let right = l.center_x + l.reach_x + l.width * 0.5;
@@ -292,6 +339,7 @@ impl UiPass {
             device: ctx,
             dwrite: &self.dwrite,
             layouts: &self.layouts,
+            scrolling: &self.scrolling,
             solid,
         };
 
@@ -390,6 +438,9 @@ impl UiPass {
                 draw_text(ctx, label, &self.font_small_center, D2D_RECT_F { left: x + 10.0, top, right: x + 40.0, bottom }, ink);
                 zones.push(zone);
                 content_right = x;
+            }
+            if snap.clocks.active() {
+                content_right = self.draw_clock_badges(ctx, snap, compact_a, content_right, top, bottom, zones);
             }
             if let Some(reminder) = snap.notes.pinned() {
                 let x = content_right - 132.0;
@@ -744,8 +795,10 @@ impl UiPass {
         // Centered minimalist 5-tab segmented pill bar
         let tab_y0 = top + top_offset;
         let tab_y1 = tab_y0 + 18.0;
+        let status = if snap.media.playing { "now_playing" }
+            else if snap.media.active { "media_paused" } else { "media" };
         let tabs = [
-            (ExpandedTab::Media, HitZoneId::TabMedia, snap.locale.t("media"), 45.0),
+            (ExpandedTab::Media, HitZoneId::TabMedia, snap.locale.t(status), 72.0),
             (ExpandedTab::Tools, HitZoneId::TabTools, snap.locale.t("tools"), 54.0),
             (ExpandedTab::AudioMixer, HitZoneId::TabMixer, snap.locale.t("mixer"), 63.0),
             (ExpandedTab::Agents, HitZoneId::TabAgents, snap.locale.t("agents"), 50.0),
@@ -1939,14 +1992,10 @@ impl UiPass {
                         fill_round_rect(ctx, left, y, right, y + 20.0, 6.0, color(1.0, 1.0, 1.0, if ch { 0.17 } else { 0.08 } * alpha));
                         let mut label_left = left + 8.0;
                         if let Some(image) = &clip.image {
-                            let mut cache = self.thumbnails.borrow_mut();
-                            cache.retain(|(id, _)| snap.clips.iter().any(|c| c.id == *id));
-                            if !cache.iter().any(|(id, _)| *id == clip.id) {
-                                if let Some(bmp) = Self::bitmap(ctx, &image.thumbnail, image.width, image.height) {
-                                    cache.push((clip.id, bmp));
-                                }
-                            }
-                            if let Some((_, bmp)) = cache.iter().find(|(id, _)| *id == clip.id) {
+                            let bitmap = thumbnail(&mut self.thumbnails.borrow_mut(), clip.id, || {
+                                Self::bitmap(ctx, &image.thumbnail, image.width, image.height)
+                            });
+                            if let Some(bmp) = bitmap.as_ref() {
                                 let scale = 16.0 / image.width.max(image.height) as f32;
                                 let w = image.width as f32 * scale;
                                 let h = image.height as f32 * scale;
@@ -2009,6 +2058,7 @@ impl UiPass {
                     zones.push(HitZone { id: HitZoneId::PomodoroPreset(mins), left: px, top: cy, right: px + 54.0, bottom: cy + 22.0 });
                     px += 60.0;
                 }
+                self.draw_clocks(ctx, snap, alpha, left, body_t + 87.0, right, zones);
             }
             ToolsSubTab::Palette => {
                 fill_round_rect(ctx, left, body_t, right, body_t + 22.0, 7.0, color(1.0, 1.0, 1.0, 0.12 * alpha));
@@ -2208,6 +2258,41 @@ impl UiPass {
                 bottom: y1,
             });
         }
+
+        let update_top = py3 + 6.0;
+        let update_bottom = update_top + 25.0;
+        let zone = HitZone {
+            id: HitZoneId::CheckUpdates,
+            left,
+            top: update_top,
+            right,
+            bottom: update_bottom,
+        };
+        let label = if let Some(percent) = snap.download_percent {
+            if percent == 100 {
+                t("update_verifying").to_owned()
+            } else {
+                format!("{} {percent}%", t("update_downloading"))
+            }
+        } else if let Some(version) = snap.update_version {
+            format!("{} · {version}", t("update_install_short"))
+        } else {
+            t("tray_check_updates").to_owned()
+        };
+        let hover = snap.download_percent.is_none() && zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
+        fill_round_rect(ctx, left, update_top, right, update_bottom, 10.0,
+            color(1.0, 1.0, 1.0, if hover { 0.20 } else { 0.11 } * alpha));
+        if let Some(percent) = snap.download_percent.filter(|p| *p > 0) {
+            let progress_right = left + (right - left) * f32::from(percent) / 100.0;
+            fill_round_rect(ctx, left, update_top, progress_right, update_bottom, 10.0,
+                color(1.0, 1.0, 1.0, 0.12 * alpha));
+        }
+        draw_text(ctx, &label, &self.font_small_center,
+            D2D_RECT_F { left, top: update_top, right, bottom: update_bottom },
+            color(1.0, 1.0, 1.0, 0.94 * alpha));
+        if snap.download_percent.is_none() {
+            zones.push(zone);
+        }
     }
 }
 
@@ -2252,7 +2337,7 @@ fn draw_rounded_bitmap(
         radiusY: r,
     };
     if let Ok(geom) = unsafe { factory.CreateRoundedRectangleGeometry(&rr) } {
-        let params = D2D1_LAYER_PARAMETERS1 {
+        let mut params = D2D1_LAYER_PARAMETERS1 {
             contentBounds: dest,
             geometricMask: ManuallyDrop::new(Some(geom.into())),
             maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -2272,6 +2357,7 @@ fn draw_rounded_bitmap(
                 None,
             );
             ctx.PopLayer();
+            ManuallyDrop::drop(&mut params.geometricMask);
         }
     } else {
         unsafe {
@@ -2450,7 +2536,7 @@ fn draw_vinyl_artwork(
                 M31: cx - cx * c + cy * s,
                 M32: cy - cx * s - cy * c,
             };
-            let params = D2D1_LAYER_PARAMETERS1 {
+            let mut params = D2D1_LAYER_PARAMETERS1 {
                 contentBounds: dest,
                 geometricMask: ManuallyDrop::new(Some(geom.into())),
                 maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -2474,6 +2560,7 @@ fn draw_vinyl_artwork(
                 );
                 ctx.SetTransform(&prev);
                 ctx.PopLayer();
+                ManuallyDrop::drop(&mut params.geometricMask);
             }
         }
     } else {
@@ -2713,6 +2800,7 @@ fn draw_marquee_text(
         return;
     }
 
+    ctx.scrolling.set(true);
     // Apple-style seamless continuous dual-copy marquee ticker
     let gap = 36.0f32;
     let loop_dist = measured_w + gap;
@@ -2784,6 +2872,25 @@ fn fmt_ms(ms: i64) -> String {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn recent_thumbnail_survives_and_evicted_bitmap_drops() {
+        use std::rc::Rc;
+        let mut cache = Vec::new();
+        for id in 1..=THUMBNAIL_LIMIT as u64 {
+            thumbnail(&mut cache, id, || Some(Rc::new(id))).unwrap();
+        }
+        let first = Rc::downgrade(&cache[0].1);
+        let second = Rc::downgrade(&cache[1].1);
+        thumbnail(&mut cache, 1, || panic!("cached image was re-uploaded")).unwrap();
+        assert!(thumbnail(&mut cache, 100, || None).is_none());
+        assert!(second.upgrade().is_some());
+        thumbnail(&mut cache, 100, || Some(Rc::new(100))).unwrap();
+        assert_eq!(cache.len(), THUMBNAIL_LIMIT);
+        assert!(first.upgrade().is_some());
+        assert!(second.upgrade().is_none());
+    }
+
     use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory};
 
     #[test]
@@ -2804,13 +2911,14 @@ mod layout_tests {
         for code in ["en", "vi"] {
             let locale = island_core::i18n::Locale::load(code, 0);
             for (key, width) in [
-                ("media", 45.0), ("tools", 54.0), ("mixer", 63.0),
+                ("media", 72.0), ("now_playing", 72.0), ("media_paused", 72.0), ("tools", 54.0), ("mixer", 63.0),
                 ("agents", 50.0), ("system", 63.0),
             ] {
                 measure(locale.t(key), &ui.font_tab, width - 4.0)?;
             }
             for (key, width) in [
                 ("shelf", 49.0), ("clips", 59.0), ("notes", 52.0), ("focus", 60.0), ("palette", 66.0),
+                ("timer_clear", 60.0), ("timer_new", 120.0), ("timer_start", 112.0),
                 ("note_task", 64.0), ("note_unpin", 53.0), ("note_save", 48.0), ("note_add", 48.0),
                 ("ocr", 54.0), ("copy", 40.0), ("open", 40.0), ("pause", 58.0),
                 ("start", 58.0), ("reset", 60.0), ("clear", 54.0), ("add", 58.0), ("audio_master", 64.0), ("audio_muted", 64.0), ("remember_shelf", 57.0), ("saved_shelf", 57.0),
