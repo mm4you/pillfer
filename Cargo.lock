@@ -990,7 +990,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "island-app"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1006,7 +1006,7 @@ dependencies = [
 
 [[package]]
 name = "island-core"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "island-platform"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "island-providers"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "island-render"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "image",
