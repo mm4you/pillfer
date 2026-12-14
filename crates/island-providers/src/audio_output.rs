@@ -17,7 +17,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows_core::{GUID, HRESULT, HSTRING, IUnknown_Vtbl, Interface, PCWSTR, PWSTR, Result};
 
-fn take_string(value: PWSTR) -> Result<String> {
+pub(super) fn take_string(value: PWSTR) -> Result<String> {
     unsafe {
         let text = value
             .to_string()

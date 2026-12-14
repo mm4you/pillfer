@@ -8,7 +8,7 @@ pub enum IslandEvent {
     LookupResult(u64,Option<crate::conversion::Answer>),
     MediaUpdated(MediaState),
     SpectrumUpdated([f32; 24]),
-    MasterAudioUpdated { volume: f32, muted: bool },
+    MasterAudioUpdated { volume: f32, muted: bool, feedback: bool },
     AudioSessionsUpdated(AudioState),
     OutputsUpdated(Vec<crate::audio_output::AudioOutput>),
     MicUpdated { muted: Option<bool>, feedback: bool },

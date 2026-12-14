@@ -1,3 +1,5 @@
+pub mod hardware;
+pub mod booth;
 mod audio_output;
 mod lookup;
 mod snapshots;

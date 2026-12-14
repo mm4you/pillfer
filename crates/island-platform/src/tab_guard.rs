@@ -12,8 +12,11 @@ pub fn has_top_bar_window_under(island_hwnd: HWND, mon_rect: RECT, center_screen
     let mut cls = [0u16; 64];
     let len = unsafe { GetClassNameW(fg, &mut cls) };
     if len > 0 {
-        let name = String::from_utf16_lossy(&cls[..len as usize]);
-        if matches!(name.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+        let name = &cls[..len as usize];
+        if ["Progman", "WorkerW", "Shell_TrayWnd"]
+            .iter()
+            .any(|shell_class| name.iter().copied().eq(shell_class.bytes().map(u16::from)))
+        {
             return false;
         }
     }
@@ -49,6 +52,10 @@ impl TabGuard {
 
     pub fn is_dodging(&self) -> bool {
         self.dodging
+    }
+
+    pub fn needs_top_bar(&self, cursor_y: f32, inside_island: bool, enabled: bool) -> bool {
+        enabled && (cursor_y <= 62.0 || inside_island || self.dodging)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -169,6 +176,19 @@ impl TabGuard {
 #[cfg(test)]
 mod tests {
     use super::TabGuard;
+
+    #[test]
+    fn foreground_probe_only_runs_when_tab_dodge_can_use_it() {
+        let mut guard = TabGuard::new();
+        assert!(!guard.needs_top_bar(80.0, false, true));
+        assert!(!guard.needs_top_bar(18.0, false, false));
+        assert!(guard.needs_top_bar(62.0, false, true));
+        assert!(guard.needs_top_bar(80.0, true, true));
+        assert!(guard.step(0.0, 380.0, 20.0, 380.0, 93.0, true, false, true, true, false, true));
+        assert!(guard.needs_top_bar(80.0, false, true));
+        assert!(!guard.step(0.1, 380.0, 80.0, 380.0, 93.0, false, false, true, true, false, false));
+        assert!(!guard.needs_top_bar(80.0, false, true));
+    }
 
     #[test]
     fn direct_slow_vertical_approach_does_not_dodge() {

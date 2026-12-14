@@ -63,48 +63,77 @@ if ($trace[-1].Scenario -ne $Scenario) {
     throw "Benchmark expected $Scenario but the latest trace is $($trace[-1].Scenario)."
 }
 
-$pattern = "*pid_$($process.Id)_*"
-$cpuStart = $process.TotalProcessorTime.TotalSeconds
-$started = [DateTimeOffset]::UtcNow
-$timer = [Diagnostics.Stopwatch]::StartNew()
 $ram = [Collections.Generic.List[double]]::new()
 $privateBytes = [Collections.Generic.List[double]]::new()
-$gpu = [Collections.Generic.List[double]]::new()
-Get-Counter -Counter '\GPU Engine(*)\Utilization Percentage' -SampleInterval 1 -MaxSamples $Seconds -ErrorAction SilentlyContinue |
-    ForEach-Object {
+$gpuJob = $null
+$startJob = if (Get-Command Start-ThreadJob -ErrorAction SilentlyContinue) { 'Start-ThreadJob' } else { 'Start-Job' }
+try {
+    # Keep GPU collection independent so unavailable counters cannot suppress CPU or RAM samples.
+    $gpuJob = & $startJob -ArgumentList $process.Id, ($Seconds + 2) -ScriptBlock {
+        param([int]$TargetProcessId, [int]$SampleCount)
+        $pattern = "*pid_${TargetProcessId}_*"
+        Get-Counter -Counter '\GPU Engine(*)\Utilization Percentage' -SampleInterval 1 -MaxSamples $SampleCount -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $engines = @($_.CounterSamples | Where-Object { $_.InstanceName -like $pattern -and $_.Status -in 0,1 })
+                [pscustomobject]@{
+                    Timestamp = [DateTimeOffset]$_.Timestamp
+                    BusiestEngine = if ($engines.Count) { ($engines | Measure-Object -Property CookedValue -Maximum).Maximum } else { $null }
+                }
+            }
+    }
+
+    $process.Refresh()
+    if ($process.HasExited) { throw 'Pillfer exited before measurement.' }
+    $cpuStart = $process.TotalProcessorTime.TotalSeconds
+    $started = [DateTimeOffset]::UtcNow
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
         $process.Refresh()
         if ($process.HasExited) { throw 'Pillfer exited during measurement.' }
         $ram.Add($process.WorkingSet64 / 1MB)
         $privateBytes.Add($process.PrivateMemorySize64 / 1MB)
-        $engines = @($_.CounterSamples | Where-Object { $_.InstanceName -like $pattern -and $_.Status -in 0,1 })
-        if ($engines.Count) {
-            $gpu.Add(($engines | Measure-Object -Property CookedValue -Maximum).Maximum)
-        }
-    }
-$timer.Stop()
-$ended = [DateTimeOffset]::UtcNow
-$process.Refresh()
-if ($process.HasExited) { throw 'Pillfer exited during measurement.' }
-$cpuEnd = $process.TotalProcessorTime.TotalSeconds
-if (!$ram.Count) { throw 'No performance samples. Check the GPU Engine counter name on this Windows installation.' }
+        $remaining = $Seconds * 1000 - $timer.ElapsedMilliseconds
+        if ($remaining -gt 0) { Start-Sleep -Milliseconds ([math]::Min(250, $remaining)) }
+    } while ($remaining -gt 0)
+    $cpuEnd = $process.TotalProcessorTime.TotalSeconds
+    $ended = [DateTimeOffset]::UtcNow
+    $timer.Stop()
+
+    $null = Wait-Job -Job $gpuJob -Timeout 3
+    $gpuWindows = @(Receive-Job -Job $gpuJob -ErrorAction SilentlyContinue | Where-Object {
+        # A GPU counter value describes the interval ending at its timestamp.
+        $_.Timestamp -ge $started.AddSeconds(1) -and $_.Timestamp -le $ended
+    })
+    $gpu = @($gpuWindows | Where-Object { $null -ne $_.BusiestEngine } | ForEach-Object BusiestEngine)
+} finally {
+    if ($gpuJob) { Remove-Job -Job $gpuJob -Force }
+}
 Start-Sleep -Milliseconds 2250
 $verified = @(Measure-VerifiedFrameSamples -Samples @(Read-PillferFrameSamples -Path $TracePath -ProcessId $process.Id) -Start $started -End $ended -Expected $Scenario)
 $cpu = 100 * ($cpuEnd - $cpuStart) / $timer.Elapsed.TotalSeconds / [Environment]::ProcessorCount
+$traceSeconds = ($verified | ForEach-Object { ($_.End - $_.Start).TotalSeconds } | Measure-Object -Sum).Sum
+$captured = ($verified | Measure-Object Captured -Sum).Sum
+$presented = ($verified | Measure-Object Presented -Sum).Sum
 [PSCustomObject]@{
     Scenario = $Scenario
     Build = $Build
     LogicalProcessors = [Environment]::ProcessorCount
     Seconds = [math]::Round($timer.Elapsed.TotalSeconds, 2)
     CpuPercent = [math]::Round($cpu, 3)
+    MemorySamples = $ram.Count
     WorkingSetMiB = [math]::Round(($ram | Measure-Object -Average).Average, 2)
     PeakWorkingSetMiB = [math]::Round(($ram | Measure-Object -Maximum).Maximum, 2)
     PrivateBytesMiB = [math]::Round(($privateBytes | Measure-Object -Average).Average, 2)
     PeakPrivateBytesMiB = [math]::Round(($privateBytes | Measure-Object -Maximum).Maximum, 2)
     CompleteFrameSamples = $verified.Count
-    PresentedFrames = ($verified | Measure-Object Presented -Sum).Sum
-    CapturedFrames = ($verified | Measure-Object Captured -Sum).Sum
+    FrameTraceSeconds = [math]::Round($traceSeconds, 3)
+    PresentedFrames = $presented
+    PresentedFramesPerSecond = if ($traceSeconds -gt 0) { [math]::Round($presented / $traceSeconds, 2) } else { $null }
+    CapturedFrames = $captured
+    CapturedFramesPerSecond = if ($traceSeconds -gt 0) { [math]::Round($captured / $traceSeconds, 2) } else { $null }
     DeferredFrames = ($verified | Measure-Object Deferred -Sum).Sum
     FailedFrames = ($verified | Measure-Object Failed -Sum).Sum
+    GpuCounterWindows = $gpuWindows.Count
     GpuSamples = $gpu.Count
     BusiestGpuEnginePercent = if ($gpu.Count) { [math]::Round(($gpu | Measure-Object -Average).Average, 3) } else { $null }
 }

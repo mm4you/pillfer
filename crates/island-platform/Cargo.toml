@@ -11,6 +11,6 @@ island-providers.workspace = true
 island-render.workspace = true
 tracing.workspace = true
 tray-icon.workspace = true
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_Security"] }
 windows-core.workspace = true
 windows-sys = { version = "0.61.2", features = ["Win32_UI_Input_Ime"] }

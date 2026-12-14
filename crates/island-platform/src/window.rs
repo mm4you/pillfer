@@ -24,7 +24,11 @@ use island_providers::notifications::{Subscription, Update};
 use island_core::shelf::{Shelf, SuctionAnimState};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::System::Threading::{
+    CancelWaitableTimer, CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+    SYNCHRONIZATION_SYNCHRONIZE, TIMER_MODIFY_STATE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT};
 use windows::Win32::Graphics::Gdi::{
     HBRUSH,
@@ -38,7 +42,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     TrackMouseEvent, UnregisterHotKey, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_RETURN,
     VK_SPACE, VK_UP,
 };
-use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, HDROP, ShellExecuteW};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryPoint, HDROP, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_EXSTYLE,
     GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW, GetWindowRect, HTCLIENT, HTTRANSPARENT,
@@ -97,12 +101,17 @@ struct WindowBridgeState {
     high_surrogate: Option<u16>,
     pending_keys: Vec<KeyAction>,
     pending_drops: Vec<String>,
+    pending_drop_origin: Option<[f32; 2]>,
     probe_drop: bool,
     press_origin: Option<(f32, f32)>,
     pending_hotkeys: Vec<i32>,
 }
 
 impl WindowBridgeState {
+    fn screen_to_stage(&self, [x, y]: [i32; 2]) -> [f32; 2] {
+        [(x - self.stage_left) as f32 / self.dpi_scale, (y - self.stage_top) as f32 / self.dpi_scale]
+    }
+
     fn new(dpi_scale: f32, stage_left: i32, stage_top: i32) -> Self {
         Self {
             layout: PillLayout::default(),
@@ -128,6 +137,7 @@ impl WindowBridgeState {
             high_surrogate: None,
             pending_keys: Vec::new(),
             pending_drops: Vec::new(),
+            pending_drop_origin: None,
             probe_drop: false,
             press_origin: None,
             pending_hotkeys: Vec::new(),
@@ -282,6 +292,9 @@ pub fn run_island_loop(
         ExpandedTab::Media
     };
     let mut tools_sub = ToolsSubTab::Shelf;
+    let mut hardware: Option<island_providers::hardware::Monitor> = None;
+    let mut drive_page = 0usize;
+    let mut booth = island_providers::booth::Booth::default();
     let mut note_input = crate::note_input::NoteInput::new(hwnd)?;
     let mut note_focused = false;
     let mut note_anchor = None;
@@ -362,6 +375,7 @@ pub fn run_island_loop(
 
     let start_instant = Instant::now();
     let mut banner = Banner::default();
+    let mut update_banner = Banner::default();
     let mut shelf_zip_busy = false;
     let mut available_update: Option<island_providers::updater::Update> = None;
     let mut deferred_update = None;
@@ -402,8 +416,9 @@ pub fn run_island_loop(
         }
     };
     let mut tab_guard = TabGuard::new();
-    let mut last_fg_check = Instant::now() - Duration::from_secs(1);
+    let mut last_fg_check = None::<Instant>;
     let mut window_under_top = false;
+    let animation_timer = AnimationTimer::new();
 
     tracing::info!("Pillfer overlay loop running (DPI scale: {dpi_scale:.2})");
 
@@ -528,7 +543,10 @@ pub fn run_island_loop(
                 IslandEvent::SpectrumUpdated(spec) => {
                     audio.spectrum = spec;
                 }
-                IslandEvent::MasterAudioUpdated { volume, muted } => {
+                IslandEvent::MasterAudioUpdated { volume, muted, feedback } => {
+                    if feedback && !is_parked {
+                        last_vol_hud_at = Some(Instant::now());
+                    }
                     audio.master_volume = volume;
                     audio.master_muted = muted;
                 }
@@ -655,16 +673,12 @@ pub fn run_island_loop(
         }
         let preview = registration.as_ref().map(|r| r.preview()).unwrap_or_default();
         let drop_ready = preview.count > 0;
-        let to_stage = |[x, y]: [i32; 2]| [
-            (x - bridge.stage_left) as f32 / bridge.dpi_scale,
-            (y - bridge.stage_top) as f32 / bridge.dpi_scale,
-        ];
-        let drop_cursor = to_stage(preview.screen);
-        let mut origin = None;
+        let drop_cursor = bridge.screen_to_stage(preview.screen);
+        let mut origin = bridge.pending_drop_origin.take();
         let mut all_new_files = std::mem::take(&mut bridge.pending_drops);
         if let Some(reg) = &registration {
             for batch in reg.drops.try_iter() {
-                origin = Some(to_stage(batch.screen));
+                origin = Some(bridge.screen_to_stage(batch.screen));
                 all_new_files.extend(batch.paths);
             }
         }
@@ -754,7 +768,7 @@ pub fn run_island_loop(
                     Err(error) => {
                         tracing::warn!("Install update failed: {error:#}");
                         if !is_parked {
-                            banner.push(update_notice(locale.t("update_install_failed").into(), locale.t("update_open_releases")));
+                            update_banner.push(update_notice(locale.t("update_install_failed").into(), locale.t("update_open_releases")));
                             dirty = true;
                         }
                     }
@@ -771,7 +785,7 @@ pub fn run_island_loop(
                     staging_update = None;
                     match result {
                         Ok(()) if advertise => {
-                            banner.push(update_notice(locale.t("update_staged").into(), ""));
+                            update_banner.push(update_notice(locale.t("update_staged").into(), ""));
                             dirty = true;
                         }
                         Ok(()) => {}
@@ -808,10 +822,8 @@ pub fn run_island_loop(
                     (locale.t("update_check_failed").into(), "")
                 }
             };
-            if !is_parked {
-                banner.push(update_notice(title, body));
-                dirty = true;
-            }
+            update_banner.push(update_notice(title, body));
+            dirty = true;
         }
 
         while let Some(action) = tray.poll_action() {
@@ -956,7 +968,7 @@ pub fn run_island_loop(
                         break 'main_loop;
                     }
                     if !is_parked {
-                        banner.push(update_notice(locale.t("update_downloading").into(), ""));
+                        update_banner.push(update_notice(locale.t("update_downloading").into(), ""));
                         dirty = true;
                     }
                 }
@@ -1039,7 +1051,7 @@ pub fn run_island_loop(
                 if moved {
                     bridge.hovered = false;
                     sp_drop = Spring::new(0.0, 290.0, 18.5);
-                    last_fg_check = Instant::now() - Duration::from_secs(1);
+                    last_fg_check = None;
                     fullscreen.invalidate();
                 }
             }
@@ -1057,7 +1069,7 @@ pub fn run_island_loop(
                         palette.selected = palette.selected.saturating_add_signed(-steps as isize)
                             .min(palette.results.len().saturating_sub(1));
                     }
-                    ToolsSubTab::Focus => {}
+                    ToolsSubTab::Focus | ToolsSubTab::Camera => {}
                 }
             } else {
                 let next_vol = (audio.master_volume + steps as f32 * 0.05).clamp(0.0, 1.0);
@@ -1082,8 +1094,39 @@ pub fn run_island_loop(
                 if let HitZoneId::ShelfRow(id) = pressed { Some((id, x, y)) } else { None }
             });
         }
-        if !bridge.mouse_down {
+        // A no-activate overlay may lose WM_MOUSEMOVE as soon as the pointer
+        // crosses its transparent edge. Only track presses originating on a row.
+        if let (Some((id, x, y)), Some(reg)) = (shelf_drag, &registration) {
+            let down = unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+            let mut pt = POINT::default();
+            let cursor = if down && unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                Some(bridge.screen_to_stage([pt.x, pt.y]))
+            } else { None };
+            let pending_release = !bridge.pending_clicks.is_empty();
+            if start_shelf_export([x, y], cursor, pending_release) {
+                shelf_drag = None;
+                pressed_zone = None;
+                bridge.mouse_down = false;
+                bridge.pending_drag_pos = None;
+                let paths = shelf.paths_for(id);
+                if !paths.is_empty() {
+                    if let Err(err) = reg.export(&paths) {
+                        tracing::warn!("File drag failed: {err}");
+                    }
+                }
+                // OLE dispatches window messages while it owns the gesture.
+                bridge.pending_clicks.clear();
+                continue;
+            }
+            if !down || pending_release {
+                shelf_drag = None;
+                bridge.mouse_down = false;
+                if !pending_release { pressed_zone = None; }
+            }
+        } else if !bridge.mouse_down {
             shelf_drag = None;
+        }
+        if !bridge.mouse_down {
             active_drag_zone = None;
         }
         if let Some(anchor) = note_anchor {
@@ -1091,21 +1134,7 @@ pub fn run_island_loop(
                 note_input.select(anchor, renderer.note_position(x), &mut notes);
             }
         }
-        if let Some((dx, dy)) = bridge.pending_drag_pos.take() {
-            if let (Some((id, x, y)), Some(reg)) = (shelf_drag, &registration) {
-                if (dx - x).hypot(dy - y) >= 5.0 {
-                    shelf_drag = None;
-                    bridge.mouse_down = false;
-                    let paths = shelf.paths_for(id);
-                    if !paths.is_empty() {
-                        if let Err(err) = reg.export(&paths) {
-                            tracing::warn!("File drag failed: {err}");
-                        }
-                    }
-                    bridge.pending_clicks.clear();
-                    continue;
-                }
-            }
+        if let Some((dx, _)) = bridge.pending_drag_pos.take() {
             if active_drag_zone.is_none() {
                 active_drag_zone = hit_zones
                     .iter()
@@ -1161,10 +1190,17 @@ pub fn run_island_loop(
                 .find(|z| z.contains(cx, cy))
                 .copied();
             if let Some(zone) = hit {
+                if !accept_release(pressed, zone.id) {
+                    continue;
+                }
                 match zone.id {
-                    HitZoneId::DismissNotification(id) => { banner.dismiss(id); }
+                    HitZoneId::DismissNotification(id) => {
+                        if id == UPDATE_NOTICE_ID { update_banner.dismiss(id); } else { banner.dismiss(id); }
+                        dirty = true;
+                    }
                     HitZoneId::OpenNotification(id) => {
-                        if let Some(notice) = banner.dismiss(id) {
+                        let source = if id == UPDATE_NOTICE_ID { &mut update_banner } else { &mut banner };
+                        if let Some(notice) = source.dismiss(id) {
                             if notice.is_pillfer_update() {
                                 mode = IslandMode::Expanded;
                                 tab = ExpandedTab::System;
@@ -1227,6 +1263,14 @@ pub fn run_island_loop(
                         tab = ExpandedTab::Tools;
                         tools_sub = ToolsSubTab::Shelf;
                     }
+                    HitZoneId::ToolsCamera => {
+                        tools_sub = ToolsSubTab::Camera;
+                        if booth.view.phase == island_core::booth::Phase::Off { booth.open(); }
+                    }
+                    HitZoneId::CameraStart => booth.open(),
+                    HitZoneId::CameraShutter => booth.shoot(),
+                    HitZoneId::CameraFilter(i) => booth.choose(i),
+                    HitZoneId::CameraSave => booth.save(),
                     HitZoneId::ToolsSubClips => tools_sub = ToolsSubTab::Clips,
                     HitZoneId::ToolsSubFocus => tools_sub = ToolsSubTab::Focus,
                     HitZoneId::TriggerOcr => {
@@ -1442,6 +1486,13 @@ pub fn run_island_loop(
                         let _ = config.save();
                         tray.sync_labels(&config, &displays);
                     }
+                    HitZoneId::Hardware => {
+                        drive_page = 0;
+                        if hardware.take().is_none() {
+                            hardware = Some(island_providers::hardware::Monitor::open());
+                        }
+                    }
+                    HitZoneId::HardwareNext => drive_page = drive_page.wrapping_add(1),
                     HitZoneId::CycleLanguage => {
                         next_language = Some(match config.language.as_str() {
                             "auto" => "vi",
@@ -1459,7 +1510,7 @@ pub fn run_island_loop(
                                     tracing::warn!("Could not save skipped update: {error}");
                                 }
                             }
-                            banner.dismiss(UPDATE_NOTICE_ID);
+                            update_banner.dismiss(UPDATE_NOTICE_ID);
                             dirty = true;
                         }
                     }
@@ -1641,7 +1692,7 @@ pub fn run_island_loop(
                 locale.t("update_checking")
             };
             if !is_parked {
-                banner.push(update_notice(title.into(), ""));
+                update_banner.push(update_notice(title.into(), ""));
                 dirty = true;
             }
         }
@@ -1678,6 +1729,19 @@ pub fn run_island_loop(
             }
         }
 
+        let camera_visible = !is_parked && mode == IslandMode::Expanded && tab == ExpandedTab::Tools
+            && tools_sub == ToolsSubTab::Camera && !drop_ready;
+        if !camera_visible && booth.view.phase != island_core::booth::Phase::Off {
+            booth.close();
+            renderer.clear_camera();
+            dirty = true;
+        }
+        dirty |= booth.poll();
+        if is_parked || mode != IslandMode::Expanded || tab != ExpandedTab::System || drop_ready {
+            hardware = None;
+        }
+        if let Some(monitor) = &mut hardware { dirty |= monitor.poll(); }
+
         if !is_parked && last_topmost.elapsed() >= Duration::from_millis(1000) {
             last_topmost = Instant::now();
             ensure_topmost(hwnd);
@@ -1709,10 +1773,22 @@ pub fn run_island_loop(
         let cursor_in_top_zone = has_cur && (lx_cur - STAGE_W * 0.5).abs() <= 90.0 && (-2.0..=14.0).contains(&ly_cur);
         let inside_island_now = has_cur && sp_drop.value > 0.15 && sdf_island(lx_cur, ly_cur, &bridge.layout) <= 1.0;
 
-        if last_fg_check.elapsed() >= Duration::from_millis(80) {
-            last_fg_check = Instant::now();
-            let center_sx = bridge.stage_left + (STAGE_W * 0.5 * bridge.dpi_scale).round() as i32;
-            window_under_top = has_top_bar_window_under(hwnd, mon_rect, center_sx);
+        let tab_guard_enabled = TabGuard::enabled_for_drag(config.cursor_yield, preview.count);
+        if has_cur
+            && tab_guard.needs_top_bar(
+                ly_cur,
+                inside_island_now,
+                tab_guard_enabled && mode != IslandMode::Expanded,
+            )
+        {
+            if last_fg_check.is_none_or(|last| last.elapsed() >= Duration::from_millis(80)) {
+                last_fg_check = Some(Instant::now());
+                let center_sx = bridge.stage_left + (STAGE_W * 0.5 * bridge.dpi_scale).round() as i32;
+                window_under_top = has_top_bar_window_under(hwnd, mon_rect, center_sx);
+            }
+        } else {
+            last_fg_check = None;
+            window_under_top = false;
         }
         let lbutton_down_now = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000) != 0;
         let alt_down_now = (unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } as u16 & 0x8000) != 0;
@@ -1732,7 +1808,7 @@ pub fn run_island_loop(
                 bridge.layout.width * 0.5,
                 inside_island_now,
                 mode == IslandMode::Expanded,
-                TabGuard::enabled_for_drag(config.cursor_yield, preview.count),
+                tab_guard_enabled,
                 window_under_top,
                 lbutton_down_now,
                 alt_down_now,
@@ -1757,10 +1833,30 @@ pub fn run_island_loop(
             stopwatch_secs = next;
         }
         let now_toast_active = toast.as_ref().is_some_and(|t| now_sec < t.until_sec);
-        let show_notice = mode != IslandMode::Expanded && !drop_ready && suction.is_none();
-        banner.tick(last_frame.elapsed().as_secs_f32().min(0.1),
-            !show_notice || bridge.hovered || tab_dodge_active || sp_drop.value < 0.9);
-        let notice = banner.active.as_ref().filter(|_| show_notice);
+        let notice_dt = last_frame.elapsed().as_secs_f32().min(0.1);
+        let dt = last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
+        last_frame = Instant::now();
+
+        if drop_ready {
+            suction = None;
+        }
+        let mut animating = false;
+        if let Some(anim) = &mut suction {
+            if !anim.step(dt) { suction = None; }
+            animating = true;
+        }
+        let receiving = suction.is_some_and(|anim| anim.receiving());
+        let show_notice = mode != IslandMode::Expanded && !vol_hud_on && !drop_ready && suction.is_none();
+        let notice_paused = bridge.hovered || tab_dodge_active || sp_drop.value < 0.9;
+        let update_visible = !drop_ready && suction.is_none() && (mode == IslandMode::Expanded || !vol_hud_on);
+        update_banner.tick(notice_dt, !update_visible || notice_paused);
+        let update_notice = update_banner.active.as_ref().filter(|_| update_visible);
+        banner.tick(notice_dt, !show_notice || notice_paused || update_notice.is_some());
+        let expanded_update = update_notice.filter(|_| mode == IslandMode::Expanded);
+        let notice = if show_notice { update_notice.or(banner.active.as_ref()) } else { None };
+        let notice_elapsed = if update_notice.is_some() { update_banner.elapsed } else { banner.elapsed };
+        let allow_volume_footer = mode == IslandMode::Expanded && tab != ExpandedTab::AudioMixer
+            && expanded_update.is_none() && !drop_ready && suction.is_none();
         let base_should_show = notice.is_some() || drop_ready || suction.is_some() || !config.auto_hide_when_idle
             || mode == IslandMode::Expanded
             || media.active
@@ -1787,13 +1883,17 @@ pub fn run_island_loop(
             IslandMode::Expanded => (
                 if is_notch { 404.0 } else { 392.0 },
                 (if is_notch { 178.0 } else { 174.0 })
+                    + if expanded_update.is_some() { island_render::ui_pass::UPDATE_FOOTER_HEIGHT }
+                      else if allow_volume_footer && vol_hud_on { island_render::ui_pass::VOLUME_FOOTER_HEIGHT } else { 0.0 }
                     + match tab {
                         ExpandedTab::AudioMixer => 50.0,
+                        ExpandedTab::System if hardware.is_some() => 65.0,
                         ExpandedTab::System if available_update.is_some() && installing.is_none() => 96.0,
                         ExpandedTab::System => 65.0,
                         ExpandedTab::Tools if tools_sub == ToolsSubTab::Shelf && !shelf.items.is_empty() => 24.0,
                         ExpandedTab::Tools if tools_sub == ToolsSubTab::Notes => 42.0,
                         ExpandedTab::Tools if tools_sub == ToolsSubTab::Focus => 18.0,
+                        ExpandedTab::Tools if tools_sub == ToolsSubTab::Camera => 90.0,
                         _ => 0.0,
                     },
                 if is_notch { 18.0 } else { 28.0 },
@@ -1818,7 +1918,7 @@ pub fn run_island_loop(
                 if is_notch { 0.0 } else { 4.0 },
             ),
             IslandMode::Idle | IslandMode::Parked => (
-                if now_toast_active {
+                if now_toast_active || vol_hud_on {
                     if bridge.hovered { 210.0 } else { 200.0 }
                 } else if is_notch {
                     (if bridge.hovered { 148.0 } else { 138.0 })
@@ -1840,7 +1940,7 @@ pub fn run_island_loop(
             ),
         };
 
-        let (t_w, t_h, t_r) = if drop_ready {
+        let (t_w, t_h, t_r) = if drop_ready || receiving {
             (244.0, 46.0, if is_notch { 13.0 } else { 23.0 })
         } else if notice.is_some() {
             (356.0, 75.0, if is_notch { 15.0 } else { 23.0 })
@@ -1873,7 +1973,7 @@ pub fn run_island_loop(
         } else {
             0.0
         });
-        sp_expand.set_target(if mode == IslandMode::Expanded { 1.0 } else { 0.0 });
+        sp_expand.set_target(if mode == IslandMode::Expanded && !receiving && !drop_ready { 1.0 } else { 0.0 });
         sp_compact.set_target(if mode == IslandMode::Compact { 1.0 } else { 0.0 });
 
         if has_split {
@@ -1893,9 +1993,6 @@ pub fn run_island_loop(
             0.0
         });
         sp_vol_hud.set_target(if vol_hud_on { 1.0 } else { 0.0 });
-
-        let dt = last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
-        last_frame = Instant::now();
 
         // Subtle Magnetic Reach toward cursor when nearby outside Floating Pill
         let (reach_tx, reach_ty) = if drop_ready {
@@ -1929,11 +2026,6 @@ pub fn run_island_loop(
         sp_reach_x.set_target(reach_tx);
         sp_reach_y.set_target(reach_ty);
 
-        let mut animating = false;
-        if let Some(anim) = &mut suction {
-            if !anim.step(dt) { suction = None; }
-            animating = true;
-        }
         animating |= sp_width.step(dt);
         animating |= sp_height.step(dt);
         animating |= sp_top_y.step(dt);
@@ -2016,6 +2108,9 @@ pub fn run_island_loop(
             mode,
             tab,
             tools_sub,
+            booth: &booth.view,
+            hardware: hardware.as_ref().map(|m| &m.stats),
+            drive_page,
             notes: &notes,
             note_focused,
             note_selection: note_input.selection,
@@ -2058,17 +2153,21 @@ pub fn run_island_loop(
             palette: &palette,
             toast: toast.as_ref(),
             notice,
-            notice_elapsed: banner.elapsed,
+            expanded_update,
+            notice_elapsed,
             copy_feedback: copy_feedback.and_then(|(ok, until)| (time_sec < until).then_some(ok)),
             active_drag_id: active_drag_zone.map(|z| z.id),
             drag_vel_x: bridge.drag_vel_x,
             live_capture_active: false,
-            volume_hud_alpha: sp_vol_hud.value,
+            volume_hud_alpha: if mode != IslandMode::Expanded || allow_volume_footer { sp_vol_hud.value.clamp(0.0, 1.0) } else { 0.0 },
         };
 
         let visible = drop_opacity > 0.01;
-        let interactive = drop_ready || animating || bridge.hovered || active_drag_zone.is_some()
-            || mode == IslandMode::Expanded || cursor_in_top_zone;
+        // An open panel keeps its providers responsive, but a settled backdrop
+        // only needs the idle capture cadence.
+        let capture_interactive = drop_ready || animating || bridge.hovered
+            || active_drag_zone.is_some() || cursor_in_top_zone || media_motion(mode, tab, media.playing);
+        let interactive = capture_interactive || mode == IslandMode::Expanded;
         update_activity(if !visible {
             ProviderActivity::Idle
         } else if mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer {
@@ -2083,7 +2182,7 @@ pub fn run_island_loop(
         progress.mark(Step::Capture);
         dirty |= renderer.update_capture(
             visible && frames.misses < 4 && !frames.failed && config.material_mode != MaterialMode::Obsidian,
-            interactive,
+            capture_interactive,
         );
         let pointer = (bridge.hovered || sp_cur_light.value > 0.02).then_some(bridge.cursor_xy);
         let caret = bridge.keyboard_capture_active && tools_sub == ToolsSubTab::Palette
@@ -2151,7 +2250,7 @@ pub fn run_island_loop(
         if trace_frames {
             let next = if !visible && !media.playing && !should_show && !animating {
                 SampleState::HiddenIdle
-            } else if animating || drop_ready || now_toast_active || notice.is_some()
+            } else if animating || drop_ready || now_toast_active || notice.is_some() || expanded_update.is_some()
                 || has_split || pomodoro.running || bridge.hovered || vol_hud_on {
                 SampleState::Mixed
             } else if visible && mode == IslandMode::Compact && media.active && media.playing {
@@ -2188,19 +2287,17 @@ pub fn run_island_loop(
         }
         progress.mark(Step::Wait);
         // Never wait indefinitely for the desktop compositor on the UI thread.
-        let wait_ms = if frames.failed || frames.misses >= 4 {
-            32
-        } else if active_motion && (visible || should_show) {
-            8u32.saturating_sub(last_frame.elapsed().as_millis().min(8) as u32)
-        } else if in_stage_box { 12 } else { 32 };
-        let wait_ms = if visible && orb_pulse && frames.retry_after.is_none() {
-            wait_ms.min(frames.orb_pulse_wait_ms(Instant::now()))
-        } else {
-            wait_ms
-        };
-        if wait_ms != 0 {
-            unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        let moving = active_motion && (visible || should_show);
+        let (mut wait, use_timer) = frames.message_wait(moving, in_stage_box, last_frame.elapsed());
+        if visible && orb_pulse && frames.retry_after.is_none() {
+            wait = wait.min(Duration::from_millis(frames.orb_pulse_wait_ms(Instant::now()).into()));
+        }
+        if !wait.is_zero() {
+            let wait_ms = wait.as_nanos().div_ceil(1_000_000) as u32;
+            if !(use_timer && animation_timer.as_ref().is_some_and(|timer| timer.wait(wait, wait_ms))) {
+                unsafe {
+                    let _ = MsgWaitForMultipleObjectsEx(None, wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                }
             }
         }
     }
@@ -2488,7 +2585,12 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DROPFILES => {
             let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
-            st.pending_drops.extend(drop_target::read_paths(hdrop));
+            let paths = drop_target::read_paths(hdrop);
+            let mut pt = POINT::default();
+            if !paths.is_empty() && unsafe { DragQueryPoint(hdrop, &mut pt) }.as_bool() {
+                st.pending_drop_origin = Some([pt.x as f32 / st.dpi_scale, pt.y as f32 / st.dpi_scale]);
+            }
+            st.pending_drops.extend(paths);
             unsafe {
                 DragFinish(hdrop);
             }
@@ -2666,6 +2768,44 @@ fn media_motion(mode: IslandMode, tab: ExpandedTab, playing: bool) -> bool {
     playing && (mode == IslandMode::Compact || (mode == IslandMode::Expanded && tab == ExpandedTab::Media))
 }
 
+struct AnimationTimer(windows_core::Owned<HANDLE>);
+
+impl AnimationTimer {
+    fn new() -> Option<Self> {
+        // Keep the timer private to this overlay. Windows without high-resolution
+        // timer support can continue using the ordinary message wait.
+        unsafe {
+            CreateWaitableTimerExW(
+                None,
+                windows_core::PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                SYNCHRONIZATION_SYNCHRONIZE.0 | TIMER_MODIFY_STATE.0,
+            )
+            .ok()
+            .map(|timer| Self(windows_core::Owned::new(timer)))
+        }
+    }
+
+    fn wait(&self, timeout: Duration, wait_ms: u32) -> bool {
+        let handle = *self.0;
+        let due_time = -(timeout.as_nanos().div_ceil(100) as i64);
+        unsafe {
+            if SetWaitableTimer(handle, &due_time, 0, None, None, false).is_err() {
+                return false;
+            }
+            let wake = MsgWaitForMultipleObjectsEx(
+                Some(&[handle]), wait_ms + 8, QS_ALLINPUT, MWMO_INPUTAVAILABLE,
+            );
+            if wake != WAIT_OBJECT_0 {
+                // A message can wake the overlay before the timer fires. Avoid
+                // carrying an armed timer into a later idle or parked frame.
+                let _ = CancelWaitableTimer(handle);
+            }
+            wake != WAIT_FAILED
+        }
+    }
+}
+
 #[derive(Default)]
 struct FrameState {
     last_present: Option<Instant>,
@@ -2677,6 +2817,16 @@ struct FrameState {
 }
 
 impl FrameState {
+    fn message_wait(&self, moving: bool, in_stage: bool, elapsed: Duration) -> (Duration, bool) {
+        if self.failed || self.misses >= 4 {
+            (Duration::from_millis(32), false)
+        } else if moving {
+            (Duration::from_millis(8).saturating_sub(elapsed), self.retry_after.is_none())
+        } else {
+            (Duration::from_millis(if in_stage { 12 } else { 32 }), false)
+        }
+    }
+
     fn ready(&self, now: Instant) -> bool {
         self.retry_after.is_none_or(|deadline| now >= deadline)
     }
@@ -2729,8 +2879,50 @@ impl FrameState {
     }
 }
 
+fn start_shelf_export(origin: [f32; 2], cursor_while_held: Option<[f32; 2]>, released: bool) -> bool {
+    !released && cursor_while_held.is_some_and(|[x, y]| (x - origin[0]).hypot(y - origin[1]) >= 5.0)
+}
+
+fn accept_release(pressed: Option<HitZoneId>, released: HitZoneId) -> bool {
+    use HitZoneId::*;
+    // A drag ending on another row, an action button, or a replacement
+    // notification must never perform the action under the release point.
+    let paired = |id| matches!(id, ShelfRow(_) | ShelfRemove(_) | ShelfOpen(_) | ShelfCopyFile(_)
+        | ShelfClear | ShelfAddFile | ShelfRemember | ShelfCopyPaths | ShelfOpenFolder | ShelfZip
+        | OpenNotification(_) | DismissNotification(_) | ToolsCamera | CameraStart
+        | CameraFilter(_) | CameraShutter | CameraSave);
+    pressed == Some(released) || !(pressed.is_some_and(paired) || paired(released))
+}
+
 #[cfg(test)]
 mod frame_tests {
+    #[test]
+    fn shelf_drag_uses_screen_position_even_outside_the_window() {
+        use super::start_shelf_export;
+        let stage = super::WindowBridgeState::new(1.5, -1920, -90);
+        let origin = stage.screen_to_stage([-1890, -15]);
+        assert_eq!(origin, [20., 50.]);
+        assert!(!start_shelf_export(origin, Some([21., 54.]), false));
+        assert!(start_shelf_export(origin, Some([17., 54.]), false));
+        assert!(start_shelf_export(origin, Some([-430., 700.]), false));
+        assert!(!start_shelf_export(origin, None, false));
+        assert!(!start_shelf_export(origin, Some([-430., 700.]), true));
+    }
+
+    #[test]
+    fn shelf_and_banner_clicks_require_matching_press_and_release() {
+        use super::{accept_release, HitZoneId::*};
+        for action in [ShelfRow(1), ShelfOpen(1), ShelfRemove(1), ShelfClear, ShelfZip,
+                       OpenNotification(1), DismissNotification(1)] {
+            assert!(accept_release(Some(action), action));
+            assert!(!accept_release(None, action));
+            assert!(!accept_release(Some(ShelfRow(2)), action));
+            assert!(!accept_release(Some(action), TabTools));
+        }
+        assert!(!accept_release(Some(OpenNotification(1)), OpenNotification(2)));
+        assert!(accept_release(Some(MasterVolumeBar), MasterVolumeBar));
+    }
+
     #[test]
     fn only_background_reminders_for_the_exact_version_are_suppressed() {
         use super::offer_update;
@@ -2741,6 +2933,21 @@ mod frame_tests {
     }
 
     use super::{FrameState, IslandMode, ExpandedTab, media_motion};
+
+    #[test]
+    fn precise_wait_is_reserved_for_active_frames_without_backpressure() {
+        let mut frames = FrameState::default();
+        let elapsed = Duration::from_micros(3750);
+        assert_eq!(frames.message_wait(true, true, elapsed), (Duration::from_micros(4250), true));
+        assert_eq!(frames.message_wait(true, true, Duration::from_millis(9)), (Duration::ZERO, true));
+        assert_eq!(frames.message_wait(false, true, elapsed), (Duration::from_millis(12), false));
+        assert_eq!(frames.message_wait(false, false, elapsed), (Duration::from_millis(32), false));
+        let now = Instant::now();
+        frames.defer(now, false);
+        assert_eq!(frames.message_wait(true, true, elapsed), (Duration::from_micros(4250), false));
+        for _ in 0..3 { frames.defer(now, false); }
+        assert_eq!(frames.message_wait(true, true, elapsed), (Duration::from_millis(32), false));
+    }
 
     #[test]
     fn extended_gpu_pressure_backs_off_and_resets_on_success() {

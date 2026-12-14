@@ -10,6 +10,30 @@ pub struct Shelf {
     next_id: u64,
 }
 
+impl ShelfItem {
+    /// Keep a bare filename unless another shelf entry would look identical.
+    /// Compare the entire shelf, including rows on other pages.
+    pub fn display_path(&self, shelf: &[Self]) -> &str {
+        let mut shared = 0;
+        for other in shelf {
+            if self.id != other.id && self.name.eq_ignore_ascii_case(&other.name) {
+                let common = self.path.rsplit(['/', '\\'])
+                    .zip(other.path.rsplit(['/', '\\']))
+                    .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+                    .count();
+                shared = shared.max(common);
+            }
+        }
+        if shared == 0 {
+            return &self.name;
+        }
+        match self.path.rmatch_indices(['/', '\\']).nth(shared) {
+            Some((i, _)) => &self.path[i + 1..],
+            None => &self.path,
+        }
+    }
+}
+
 impl Shelf {
     pub fn restore(enabled: bool) -> Self {
         Self::restore_from(&Config::app_dir(), enabled)
@@ -123,42 +147,80 @@ impl Shelf {
 
 #[derive(Clone, Copy)]
 pub struct SuctionAnimState {
-    pub origin: [f32; 2],
-    pub count: usize,
-    pub t: f32,
-    pub spring: Spring,
+    origin: [f32; 2],
+    cards: usize,
+    elapsed: f32,
+    spring: Spring,
 }
 
 impl SuctionAnimState {
+    const FLIGHT: f32 = 0.28;
+    const STAGGER: f32 = 0.028;
+    const IMPACT: f32 = 0.235;
+    const RIPPLE: f32 = 0.34;
+
     pub fn new(origin: [f32; 2], count: usize) -> Self {
-        let mut spring = Spring::new(0.0, 320.0, 19.0);
-        spring.set_target(1.0);
         Self {
             origin,
-            count,
-            t: 0.0,
-            spring,
+            cards: count.clamp(1, 6),
+            elapsed: 0.0,
+            // Work in percent so the spring's settling tolerance stays subpixel.
+            spring: Spring::new(0.0, 520.0, 21.0),
         }
     }
 
+    pub fn cards(&self) -> usize {
+        self.cards
+    }
+
+    pub fn receiving(&self) -> bool {
+        self.elapsed < Self::FLIGHT + (self.cards - 1) as f32 * Self::STAGGER
+    }
+
     pub fn step(&mut self, dt: f32) -> bool {
-        self.t = (self.t + dt / 0.58).min(1.0);
-        self.spring.step(dt) || self.t < 1.0
+        let end = self.elapsed + dt.clamp(0.0, 0.05);
+        // Split at contact times so a slow frame cannot skip or duplicate a hit.
+        for i in 0..self.cards {
+            let hit = Self::IMPACT + i as f32 * Self::STAGGER;
+            if self.elapsed < hit && hit <= end {
+                self.spring.step(hit - self.elapsed);
+                self.elapsed = hit;
+                self.spring.velocity += if i == 0 { 310.0 } else { 75.0 };
+            }
+        }
+        let moving = self.spring.step(end - self.elapsed);
+        self.elapsed = end;
+        moving || self.elapsed < Self::IMPACT + Self::RIPPLE
     }
 
     pub fn squash(&self) -> f32 {
-        let v = self.spring.value;
-        0.32 * v * (1.0 - v)
+        (self.spring.value * 0.01).clamp(-0.05, 0.12)
+    }
+
+    pub fn ripple(&self) -> f32 {
+        if self.elapsed < Self::IMPACT {
+            1.0 // shader's inactive value
+        } else {
+            ((self.elapsed - Self::IMPACT) / Self::RIPPLE).min(1.0)
+        }
     }
 
     pub fn card(&self, i: usize, center: [f32; 2]) -> [f32; 3] {
-        let u = ((self.t - i as f32 * 0.045) / 0.60).clamp(0.0, 1.0);
-        let angle = i as f32 * 2.4 + u * 4.6;
-        let radius = 4.0 * u * (1.0 - u) * (22.0 + i as f32 * 3.0);
+        let u = ((self.elapsed - i as f32 * Self::STAGGER) / Self::FLIGHT).clamp(0.0, 1.0);
+        if u >= 1.0 {
+            return [center[0], center[1], 0.0];
+        }
+        // Lift away from the pointer, fan out, then accelerate into the throat.
+        let side = if self.origin[0] <= center[0] { -1.0 } else { 1.0 };
+        let fan = if i % 2 == 0 { side } else { -side };
+        let arc = 4.0 * u * (1.0 - u);
+        let pull = u * u;
+        let dx = center[0] - self.origin[0];
+        let dy = center[1] - self.origin[1];
         [
-            self.origin[0] + (center[0] - self.origin[0]) * u + angle.cos() * radius,
-            self.origin[1] + (center[1] - self.origin[1]) * u + angle.sin() * radius * 0.55,
-            1.0 - u * u,
+            self.origin[0] + dx * pull + fan * arc * (14.0 + i as f32 * 3.0),
+            self.origin[1] + dy * pull + arc * (12.0 + i as f32 * 2.0),
+            (1.0 - pull * u) * (1.0 + 0.09 * arc),
         ]
     }
 }
@@ -166,6 +228,24 @@ impl SuctionAnimState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shelf_shows_only_enough_parent_folders_to_distinguish_names() {
+        let mut files = [
+            r"C:\Nhạc\Bản A\Mix\demo.wav",
+            r"C:\Nhạc\Bản B\Mix\DEMO.wav",
+            r"C:\Nhạc\Gốc\demo.wav",
+            r"C:\Nhạc\Gốc\ảnh.png",
+        ].map(|path| ShelfItem {
+            id: 0, path: path.into(), name: path.rsplit('\\').next().unwrap().into(), size_bytes: 0,
+        });
+        for (i, item) in files.iter_mut().enumerate() { item.id = i as u64; }
+        assert_eq!(files[0].display_path(&files), r"Bản A\Mix\demo.wav");
+        assert_eq!(files[1].display_path(&files), r"Bản B\Mix\DEMO.wav");
+        assert_eq!(files[2].display_path(&files), r"Gốc\demo.wav");
+        assert_eq!(files[3].display_path(&files), "ảnh.png");
+        assert_eq!(files[0].display_path(&files[..1]), "demo.wav");
+    }
 
     #[test]
     fn persistence_is_optional_and_never_deletes_source_files() -> anyhow::Result<()> {
@@ -196,6 +276,32 @@ mod tests {
         fs::remove_file(a)?;
         fs::remove_dir(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn suction_holds_the_tray_until_contact_and_bounds_batched_impacts() {
+        for hz in [24, 60, 120, 144] {
+            for count in [1, 2, 6, 500] {
+                let mut anim = SuctionAnimState::new([192., 1.], count);
+                assert_eq!(anim.cards(), count.min(6));
+                let mut peak = 0.0f32;
+                let mut seen_wave = false;
+                for _ in 0..hz {
+                    anim.step(1.0 / hz as f32);
+                    if anim.elapsed < SuctionAnimState::IMPACT {
+                        assert_eq!(anim.squash(), 0.0);
+                        assert_eq!(anim.ripple(), 1.0);
+                    }
+                    let last = anim.card(anim.cards() - 1, [100., 23.]);
+                    assert_eq!(anim.receiving(), last[2] > 0.0);
+                    peak = peak.max(anim.squash());
+                    seen_wave |= anim.ripple() < 1.0;
+                }
+                assert!(seen_wave && (0.06..=0.12).contains(&peak));
+                assert!(!anim.receiving());
+                assert!(!anim.step(0.016));
+            }
+        }
     }
 
     #[test]

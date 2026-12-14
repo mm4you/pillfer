@@ -76,6 +76,7 @@ mod tests {
             publisher.send(SpectrumUpdated([i as f32; 24])).unwrap();
             publisher
                 .send(MasterAudioUpdated {
+                    feedback: true,
                     volume: 0.1,
                     muted: true,
                 })
@@ -85,6 +86,7 @@ mod tests {
                 .unwrap();
             publisher
                 .send(MasterAudioUpdated {
+                    feedback: true,
                     volume: 0.9,
                     muted: false,
                 })

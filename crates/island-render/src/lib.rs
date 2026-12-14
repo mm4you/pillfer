@@ -160,6 +160,8 @@ impl Renderer {
         self.ui_pass.retain_artwork(revision);
     }
 
+    pub fn clear_camera(&mut self) { self.ui_pass.camera.borrow_mut().take(); }
+
     pub fn clear_text_cache(&mut self) {
         self.ui_pass.clear_text_cache();
     }
@@ -236,7 +238,7 @@ impl Renderer {
                 snap.yield_fade,
                 snap.time_sec,
                 [if snap.drop_count > 0 { 1.0 } else { 0.0 },
-                 snap.suction.map_or(1.0, |anim| anim.t), 0.0, 0.0],
+                 snap.suction.map_or(1.0, |anim| anim.ripple()), 0.0, 0.0],
                 self.backdrop_gpu.as_ref(),
             );
         }

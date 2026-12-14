@@ -20,6 +20,7 @@ pub enum ExpandedTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolsSubTab {
     Shelf,
+    Camera,
     Clips,
     Focus,
     Notes,

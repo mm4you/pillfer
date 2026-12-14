@@ -1,19 +1,19 @@
-# Pillfer v0.2.10
+# Pillfer 0.2.11
 
-Bản cập nhật cho Windows 10/11 x64. Nếu đang dùng v0.2.9, mở **Hệ thống** hoặc menu khay, chọn **Kiểm tra cập nhật**, rồi chọn **Cập nhật và khởi động lại**.
+## Tiếng Việt
 
-## Thay đổi
+- Thanh Công cụ gom sáu biểu tượng đơn sắc vào một khung bo tròn. Nền sáng đánh dấu công cụ đang mở.
+- Photo Booth có sáu lựa chọn màu, xem lại và lưu PNG vào Ảnh → Pillfer. Camera chỉ mở khi bạn chọn biểu tượng máy ảnh. Đã thử bằng ảnh mẫu, chưa kiểm tra với webcam thật.
+- Vào Hệ thống → Phần cứng để xem tải CPU, GPU, RAM, tốc độ mạng và dung lượng từng ổ. Dấu — cho biết chưa có số đo. Nhiệt độ phụ thuộc vào cảm biến và trình điều khiển. Đóng bảng để dừng lấy mẫu.
+- Đảo hiển thị mức âm lượng khi bạn dùng phím âm lượng. Hiệu ứng thả tệp và cách phân biệt tệp trùng tên trong Kệ file cũng được cải tiến.
 
-- Thông báo cập nhật dùng logo Pillfer và mở thẳng tab Hệ thống khi bấm vào.
-- Tab Công cụ gọn hơn. Tập trung có nút − và + để chỉnh phút Pomodoro. Đồng hồ bấm giờ vẫn ở trong tab. Alt + Space mở tìm nhanh.
-- Kệ file có chép đường dẫn, mở thư mục chứa tệp và nén các tệp đã chọn thành ZIP.
-- Giảm bộ nhớ nền ở Obsidian, giải phóng vùng chụp Live khi nghỉ và giảm bộ nhớ lưu ảnh Clipboard bằng nén không mất dữ liệu. Mức giảm RAM cả phiên còn phụ thuộc tác vụ và cần đo thêm.
-- Có thể để sau hoặc bỏ qua một bản cập nhật. Chế độ tải sẵn để áp dụng ở lần mở kế tiếp có thể bật trong cấu hình và mặc định tắt.
-
-Nếu cài lần đầu, chọn `pillfer-setup-x64.exe` để cài hoặc `pillfer-win-x64.exe` để chạy trực tiếp. Dùng `SHA256SUMS.txt` để đối chiếu tệp tải về.
+Chọn pillfer-setup-x64.exe để cài đặt hoặc pillfer-win-x64.exe để chạy trực tiếp. Các tệp chưa được ký số. Đối chiếu SHA256SUMS.txt trước khi chạy.
 
 ## English
 
-Windows 10/11 x64 update. From v0.2.9, check for updates in System or in the tray, then select Update and restart.
+- Tools now groups six monochrome icons in a single rounded bar with a highlighted selection.
+- Photo Booth offers six color presets, review and PNG export to Pictures → Pillfer. Tested with sample frames only. Physical webcam testing is pending.
+- System → Hardware shows CPU and GPU activity, RAM, network speeds and drive usage. Temperatures depend on available sensors. A dash marks unavailable readings. Sampling stops when the panel closes.
+- Keyboard volume changes appear on the island. File drops and duplicate filenames are easier to follow.
 
-This version adds the Pillfer logo to update notifications, minute controls to Focus, and path, folder and ZIP actions to the file shelf. It reduces retained memory for live capture and clipboard images. Total working-set savings depend on the workload and are still being measured. Updates can be deferred or skipped. Background download remains opt-in.
+Use pillfer-setup-x64.exe to install or pillfer-win-x64.exe to run directly. The binaries are unsigned. Check SHA256SUMS.txt before running.

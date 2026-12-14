@@ -22,7 +22,11 @@ Pillfer là thanh điều khiển nhỏ ở giữa cạnh trên màn hình Windo
 | Lấy chữ từ màn hình | Nhấn **Ctrl + Shift + O** hoặc chọn **Quét chữ**. Kéo chọn vùng chứa chữ rồi nhấn Ctrl + V ở nơi cần dán. |
 | Giữ file để dùng sau | Vào **Công cụ → Kệ file → Thêm file**. Chọn **Chép** rồi dán vào ứng dụng đích. Dọn kệ chỉ bỏ mục khỏi danh sách, file gốc vẫn còn. |
 | Dùng lại ảnh hoặc văn bản vừa sao chép | Mở **Công cụ → Clipboard**, chọn dòng cần chép, sau đó dán bằng Ctrl + V. |
+| Phần cứng | Trong **Hệ thống**, xem CPU, GPU, RAM, mạng và dung lượng từng ổ. Dấu — xuất hiện khi chưa có số đo. Đóng bảng để dừng lấy mẫu. |
+| Photo Booth | Mở **Công cụ**, chọn biểu tượng máy ảnh bên cạnh **Tập trung**, chọn màu rồi bấm **Chụp ảnh**. Chọn **Chụp lại** hoặc **Lưu ảnh** để ghi PNG vào thư mục **Ảnh → Pillfer**. |
 | Tập trung | Mở **Công cụ → Tập trung**, chọn 15, 25 hoặc 45 phút rồi bấm **Bắt đầu**. |
+
+Khi mở Camera, Windows có thể hỏi quyền dùng webcam. Photo Booth chỉ yêu cầu hình ảnh. Khung xem trước được lật ngang như gương và ảnh lưu giữ đúng chiều cùng màu đã chọn. Chụp ảnh, rời Camera hoặc thu Đảo sẽ dừng phiên camera. Hãy lưu ảnh trước khi rời khung xem lại.
 
 Kệ file giữ tối đa 12 mục và Clipboard giữ tối đa 18 mục trong RAM, gồm tối đa 6 ảnh với tổng dữ liệu ảnh gốc tối đa 64 MiB. Ảnh có hình xem trước và kích thước để dễ chọn. Dùng con lăn hoặc hai mũi tên ở cuối danh sách để lật trang. Cuộn trong **Công cụ** không đổi âm lượng. Nếu phím tắt đã được ứng dụng khác sử dụng, mở bảng lệnh hoặc quét chữ từ menu khay.
 

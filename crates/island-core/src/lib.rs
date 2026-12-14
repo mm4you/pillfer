@@ -1,3 +1,5 @@
+pub mod hardware;
+pub mod booth;
 pub mod audio_output;
 pub mod bus;
 pub mod config;

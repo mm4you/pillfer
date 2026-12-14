@@ -121,7 +121,7 @@ fn with_files<T>(data: &IDataObject, f: impl FnOnce(HDROP) -> T) -> Option<T> {
 
 pub fn read_paths(drop: HDROP) -> Vec<String> {
     let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
-    (0..count.min(12))
+    (0..count.min(island_core::shelf::CAPACITY as u32))
         .filter_map(|i| unsafe {
             let len = DragQueryFileW(drop, i, None);
             if !(1..=32767).contains(&len) {
@@ -328,6 +328,21 @@ mod tests {
         unsafe {
             DestroyWindow(hwnd)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shell_export_keeps_both_paths_when_file_names_match() -> Result<()> {
+        let _ole = Apartment::init()?;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let paths = ["island-core", "island-platform"]
+            .map(|dir| root.join(dir).join("Cargo.toml").display().to_string());
+        let mut shelf = island_core::shelf::Shelf::default();
+        assert_eq!(shelf.add(paths.to_vec()), 2);
+        shelf.toggle(shelf.items[0].id);
+        shelf.toggle(shelf.items[1].id);
+        let data = shell_data(&shelf.paths_for(shelf.items[1].id))?;
+        assert_eq!(with_files(&data, read_paths).unwrap(), paths);
         Ok(())
     }
 

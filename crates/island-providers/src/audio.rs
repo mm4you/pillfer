@@ -7,7 +7,10 @@ use island_core::ProviderActivity;
 use crossbeam_channel::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+};
+use windows::Win32::Media::Audio::AUDIO_VOLUME_NOTIFICATION_DATA;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AudioSessionStateActive,
     IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
@@ -20,6 +23,62 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows_core::{GUID, Interface, PWSTR};
+
+// Keep COM callbacks nonblocking. The worker re-reads the current default
+// endpoint, so a queued event from disconnected headphones cannot set the HUD.
+#[windows_core::implement(IAudioEndpointVolumeCallback)]
+struct VolumeWake(crossbeam_channel::Sender<()>);
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeWake_Impl {
+    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows_core::Result<()> {
+        let _ = self.0.try_send(());
+        Ok(())
+    }
+}
+
+struct VolumeWatch {
+    endpoint: IAudioEndpointVolume,
+    callback: IAudioEndpointVolumeCallback,
+}
+
+impl Drop for VolumeWatch {
+    fn drop(&mut self) {
+        unsafe { let _ = self.endpoint.UnregisterControlChangeNotify(&self.callback); }
+    }
+}
+
+#[derive(Default)]
+struct MasterMonitor {
+    id: Option<String>,
+    watch: Option<VolumeWatch>,
+}
+
+impl MasterMonitor {
+    fn sample(&mut self, devices: &IMMDeviceEnumerator, wake: &crossbeam_channel::Sender<()>)
+        -> windows_core::Result<(f32, bool, bool)>
+    {
+        let device = unsafe { devices.GetDefaultAudioEndpoint(eRender, eConsole)? };
+        let id = crate::audio_output::take_string(unsafe { device.GetId()? })?;
+        let same_output = self.id.as_ref() == Some(&id);
+        if !same_output {
+            self.watch = None;
+        }
+        let endpoint = if let Some(watch) = &self.watch {
+            watch.endpoint.clone()
+        } else {
+            let endpoint = unsafe { device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)? };
+            let callback: IAudioEndpointVolumeCallback = VolumeWake(wake.clone()).into();
+            if unsafe { endpoint.RegisterControlChangeNotify(&callback) }.is_ok() {
+                self.watch = Some(VolumeWatch { endpoint: endpoint.clone(), callback });
+            }
+            endpoint
+        };
+        let volume = unsafe { endpoint.GetMasterVolumeLevelScalar()? };
+        let muted = unsafe { endpoint.GetMute()?.as_bool() };
+        self.id = Some(id);
+        Ok((volume, muted, same_output))
+    }
+}
 
 fn audio_interval(activity: ProviderActivity) -> Duration {
     Duration::from_millis(match activity {
@@ -52,6 +111,8 @@ pub fn spawn_audio_workers(
 
             let mut last_poll = Instant::now() - Duration::from_secs(5);
             let mut activity = ProviderActivity::Idle;
+            let (wake, changes) = crossbeam_channel::bounded(1);
+            let mut monitor = MasterMonitor::default();
             let mut last_vol = -1.0f32;
             let mut last_muted = false;
             let mut last_mic = None;
@@ -60,10 +121,14 @@ pub fn spawn_audio_workers(
 
             loop {
                 let delay = audio_interval(activity).saturating_sub(last_poll.elapsed());
-                let cmd = match cmd_rx.recv_timeout(delay) {
-                    Ok(cmd) => Some(cmd),
-                    Err(RecvTimeoutError::Timeout) => None,
-                    Err(RecvTimeoutError::Disconnected) => return,
+                let mut changed = false;
+                let cmd = crossbeam_channel::select! {
+                    recv(cmd_rx) -> cmd => match cmd {
+                        Ok(cmd) => Some(cmd),
+                        Err(_) => return,
+                    },
+                    recv(changes) -> _ => { changed = true; None },
+                    default(delay) => None,
                 };
                 for cmd in cmd.into_iter().chain(cmd_rx.try_iter()) {
                     match cmd {
@@ -92,6 +157,7 @@ pub fn spawn_audio_workers(
                                 last_vol = clamped;
                                 last_muted = muted;
                                 let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
+                                    feedback: false,
                                     volume: clamped,
                                     muted,
                                 });
@@ -116,6 +182,7 @@ pub fn spawn_audio_workers(
                                 last_vol = vol;
                                 last_muted = !cur;
                                 let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
+                                    feedback: false,
                                     volume: vol,
                                     muted: !cur,
                                 });
@@ -129,28 +196,30 @@ pub fn spawn_audio_workers(
                     }
                 }
 
-                if last_poll.elapsed() >= audio_interval(activity) {
+                let poll = last_poll.elapsed() >= audio_interval(activity);
+                if poll {
                     last_poll = Instant::now();
                     let mic = microphone(&enumerator, MicAction::Read);
                     if last_mic != mic {
                         last_mic = mic;
                         let _ = tx_core.send(IslandEvent::MicUpdated { muted: mic, feedback: false });
                     }
-                    let (vol, muted) = default_endpoint_volume(&enumerator)
-                        .map(|ep| unsafe {
-                            (
-                                ep.GetMasterVolumeLevelScalar().unwrap_or(0.5),
-                                ep.GetMute().map(|b| b.as_bool()).unwrap_or(false),
-                            )
-                        })
-                        .unwrap_or((0.5, false));
-
-                    if (vol - last_vol).abs() > 0.005 || muted != last_muted {
-                        last_vol = vol;
-                        last_muted = muted;
-                        let _ = tx_core.send(IslandEvent::MasterAudioUpdated { volume: vol, muted });
+                }
+                if changed || poll {
+                    match monitor.sample(&enumerator, &wake) {
+                        Ok((volume, muted, same_output)) => {
+                            if !same_output || (volume - last_vol).abs() > 0.005 || muted != last_muted {
+                                last_vol = volume;
+                                last_muted = muted;
+                                let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
+                                    volume, muted, feedback: same_output && activity != ProviderActivity::Parked,
+                                });
+                            }
+                        }
+                        Err(_) => monitor = MasterMonitor::default(),
                     }
-
+                }
+                if poll {
                     if activity != ProviderActivity::Mixer {
                         continue;
                     }
@@ -165,8 +234,8 @@ pub fn spawn_audio_workers(
                     }
                     let sessions = read_app_sessions(&enumerator);
                     let _ = tx_core.send(IslandEvent::AudioSessionsUpdated(AudioState {
-                        master_volume: vol,
-                        master_muted: muted,
+                        master_volume: last_vol.max(0.0),
+                        master_muted: last_muted,
                         spectrum: [0.0; 24],
                         sessions,
                     }));
@@ -497,6 +566,38 @@ fn init_loopback(
 #[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn repeated_volume_callbacks_only_queue_one_refresh() {
+        let (wake, changes) = crossbeam_channel::bounded(1);
+        let callback: IAudioEndpointVolumeCallback = VolumeWake(wake).into();
+        let mut data = AUDIO_VOLUME_NOTIFICATION_DATA::default();
+        for _ in 0..128 {
+            unsafe { callback.OnNotify(&mut data).unwrap(); }
+        }
+        assert_eq!(changes.len(), 1);
+        changes.try_recv().unwrap();
+        unsafe { callback.OnNotify(&mut data).unwrap(); }
+        assert!(changes.try_recv().is_ok());
+    }
+
+    #[test]
+    #[ignore = "requires a Windows audio output"]
+    fn attach_and_read_default_endpoint_without_changing_volume() -> windows_core::Result<()> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()?; }
+        let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
+        let (wake, _changes) = crossbeam_channel::bounded(1);
+        for _ in 0..3 {
+            let mut monitor = MasterMonitor::default();
+            let (volume, _, feedback) = monitor.sample(&devices, &wake)?;
+            assert!(!feedback && (0.0..=1.0).contains(&volume));
+            assert!(monitor.watch.is_some());
+            assert!(monitor.sample(&devices, &wake)?.2);
+        }
+        drop(devices);
+        unsafe { windows::Win32::System::Com::CoUninitialize(); }
+        Ok(())
+    }
 
     #[test]
     fn mixer_polls_fastest_and_hidden_overlay_backs_off() {

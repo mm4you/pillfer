@@ -136,6 +136,8 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     tab: ExpandedTab::System,
                     tools_sub: ToolsSubTab::Shelf,
                     tool_page: Default::default(),
+                    hardware: None, drive_page: 0,
+                    booth: &Default::default(),
                     note_focused: true,
                     note_selection: (0, 0),
                     note_preview: None,
@@ -185,6 +187,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     palette: &Default::default(),
                     toast: None,
                     notice: None,
+                    expanded_update: None,
                     notice_elapsed: 0.,
                     copy_feedback: None,
                     active_drag_id: None,
@@ -196,13 +199,31 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                 assert_eq!(renderer.backdrop_gpu.is_some(), !muted);
                 let mut expected = vec![HitZoneId::MicMute(Some(muted)), HitZoneId::Caffeine];
                 if expanded {
-                    expected.extend([HitZoneId::CheckUpdates, HitZoneId::DeferUpdate, HitZoneId::SkipUpdate]);
+                    expected.extend([HitZoneId::Hardware, HitZoneId::CheckUpdates, HitZoneId::DeferUpdate, HitZoneId::SkipUpdate]);
                     expected.extend([30, 60, 120].map(HitZoneId::CaffeineDuration));
                 } else {
                     expected.push(HitZoneId::ToolsSubShelf);
                 }
                 check_controls(&zones, &layout, &expected, 27., 25.);
                 if expanded {
+                    if !notch {
+                        let name = if muted { "system-pill-obsidian" } else { "system-pill-glass" };
+                        preview(&renderer.dcomp, &mut renderer.ui_pass, &snap, &mut zones, name)?;
+                    }
+                    let sample = island_core::hardware::Stats {
+                        cpu: Some(23.), gpu: Some(8.), gpu_temp: Some(54), cpu_temp: None,
+                        network: Some((2.45, 0.17)), memory: Some((10<<30,16<<30)),
+                        drives: ['C','D','E','F'].into_iter().map(|letter| island_core::hardware::Drive {
+                            letter, used: 137<<30, total: 256<<30, temp: Some(37), solid: Some(true),
+                        }).collect(),
+                    };
+                    let hw_layout = PillLayout { height: if notch {243.} else {239.}, top_y: 12., ..layout };
+                    let hw_snap = UiSnapshot { hardware: Some(&sample), layout: &hw_layout, ..snap };
+                    render(&mut renderer, &hw_snap, &mut zones)?;
+                    check_controls(&zones, &hw_layout, &[HitZoneId::Hardware, HitZoneId::HardwareNext], 45., 19.);
+                    if !notch && muted {
+                        preview(&renderer.dcomp, &mut renderer.ui_pass, &hw_snap, &mut zones, "hardware")?;
+                    }
                     let downloading = UiSnapshot { download_percent: Some(46), ..snap };
                     render(&mut renderer, &downloading, &mut zones)?;
                     assert!(zones.iter().all(|zone| !matches!(zone.id, HitZoneId::CheckUpdates | HitZoneId::DeferUpdate | HitZoneId::SkipUpdate)));
@@ -213,7 +234,50 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         ..snap
                     };
                     render(&mut renderer, &shelf_snap, &mut zones)?;
+                    check_controls(&zones, &layout, &[
+                        HitZoneId::ToolsSubShelf, HitZoneId::ToolsSubClips, HitZoneId::ToolsSubNotes,
+                        HitZoneId::ToolsSubFocus, HitZoneId::ToolsCamera, HitZoneId::TriggerOcr,
+                    ], 45., 21.);
                     check_controls(&zones, &layout, &[HitZoneId::ShelfCopyPaths, HitZoneId::ShelfOpenFolder, HitZoneId::ShelfZip], 62., 18.);
+                    // Color bars substitute for webcam frames. No camera permission is required.
+                    use island_core::booth::{Filter, Frame, Phase, View};
+                    let camera_layout = PillLayout {
+                        height: if notch { 268. } else { 264. }, top_y: 12., ..layout
+                    };
+                    let bars = image::RgbaImage::from_fn(640, 360, |x, y| {
+                        let rgb = [[217,211,190], [231,169,60], [68,170,178], [72,127,101],
+                            [154,99,138], [196,83,67], [51,84,142], [25,29,36]][x as usize / 80];
+                        let [r,g,b] = if y < 290 { rgb } else { [(x * 255 / 640) as u8; 3] };
+                        image::Rgba([r,g,b,255])
+                    });
+                    let mut sample = if let Some(path) = std::env::var_os("PILLFER_TEST_CAMERA_IMAGE") {
+                        image::open(path)?.resize_to_fill(640, 360, image::imageops::FilterType::Lanczos3).into_rgba8()
+                    } else { bars };
+                    for p in sample.pixels_mut() { p.0.swap(0, 2); }
+                    for phase in [Phase::Live, Phase::Review, Phase::Saved, Phase::Unavailable] {
+                        let view = View {
+                            phase, filter: Filter::Original,
+                            frame: (phase != Phase::Unavailable).then(|| std::sync::Arc::new(
+                                Frame::from_bgra(640, 360, sample.as_raw().clone(), Filter::Original).unwrap()
+                            )),
+                        };
+                        let camera = UiSnapshot {
+                            layout: &camera_layout, booth: &view, tools_sub: ToolsSubTab::Camera, ..shelf_snap
+                        };
+                        render(&mut renderer, &camera, &mut zones)?;
+                        let expected = match phase {
+                            Phase::Live => vec![HitZoneId::CameraShutter, HitZoneId::CameraFilter(0), HitZoneId::CameraFilter(5)],
+                            Phase::Review => vec![HitZoneId::CameraStart, HitZoneId::CameraSave],
+                            _ => vec![HitZoneId::CameraStart],
+                        };
+                        check_controls(&zones, &camera_layout, &expected, 45., 19.);
+                        if !notch && muted {
+                            preview(&renderer.dcomp, &mut renderer.ui_pass, &camera, &mut zones,
+                                &format!("camera-{phase:?}"))?;
+                        }
+                    }
+                    renderer.clear_camera();
+                    assert!(renderer.ui_pass.camera.borrow().is_none());
                     let zipping = UiSnapshot { shelf_zip_busy: true, ..shelf_snap };
                     render(&mut renderer, &zipping, &mut zones)?;
                     assert!(zones.iter().all(|zone| zone.id != HitZoneId::ShelfZip));
@@ -364,6 +428,21 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         &mut zones,
                         "shelf",
                     )?;
+                    let files = ["Bản A", "Bản B"].map(|folder| ShelfItem {
+                        id: if folder == "Bản A" { 1 } else { 2 },
+                        name: "demo.wav".into(),
+                        path: format!(r"C:\Nhạc\{folder}\demo.wav"),
+                        size_bytes: 1_250_000,
+                    });
+                    let populated = PillLayout { height: base.height + 24., top_y: 12., ..base };
+                    let duplicates = UiSnapshot {
+                        layout: &populated, shelf: &files, selected_files: &[1, 2], ..shelf_snap
+                    };
+                    render(&mut renderer, &duplicates, &mut zones)?;
+                    check_controls(&zones, &populated, &[HitZoneId::ShelfRow(1), HitZoneId::ShelfRow(2)], 160., 20.);
+                    if !notch {
+                        preview(&renderer.dcomp, &mut renderer.ui_pass, &duplicates, &mut zones, "shelf-duplicates")?;
+                    }
                 }
                 let time_layout = PillLayout {
                     width: notes_layout.width + if expanded { 0. } else { 164. },
@@ -406,6 +485,65 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         24.,
                     );
                 }
+                let volume_layout = PillLayout {
+                    width: if expanded { time_layout.width } else { 200.0 },
+                    height: time_layout.height + if expanded { crate::ui_pass::VOLUME_FOOTER_HEIGHT } else { 0.0 },
+                    top_y: 12.0,
+                    ..time_layout
+                };
+                let volume = UiSnapshot {
+                    audio: &AudioState { master_volume: 1.0, master_muted: muted, ..Default::default() },
+                    layout: &volume_layout,
+                    volume_hud_alpha: 1.0,
+                    shelf: &[],
+                    mic_muted: None,
+                    privacy: &Default::default(),
+                    caffeine: None,
+                    stopwatch_running: false,
+                    notes: &Default::default(),
+                    ..clock_snap
+                };
+                render(&mut renderer, &volume, &mut zones)?;
+                if expanded {
+                    let watch = zones.iter().find(|zone| zone.id == HitZoneId::WatchToggle).unwrap();
+                    assert!(watch.bottom <= volume_layout.top_y + time_layout.height);
+                }
+                if !notch {
+                    let name = format!("volume-{}-{}", if expanded { "focus" } else { "pill" },
+                        if muted { "muted" } else { "full" });
+                    preview(&renderer.dcomp, &mut renderer.ui_pass, &volume, &mut zones, &name)?;
+                }
+                if !expanded && !muted {
+                    for level in [0.0, 0.22, 0.56] {
+                        let middle = UiSnapshot {
+                            audio: &AudioState { master_volume: level, ..Default::default() },
+                            ..volume
+                        };
+                        render(&mut renderer, &middle, &mut zones)?;
+                        if !notch {
+                            let name = format!("volume-{}", (level * 100.0) as u32);
+                            preview(&renderer.dcomp, &mut renderer.ui_pass, &middle, &mut zones, &name)?;
+                        }
+                    }
+                }
+                if expanded {
+                    let tray = PillLayout { width: 244., height: 46., top_y: 12., ..layout };
+                    let ready = UiSnapshot { layout: &tray, drop_count: 4, ..snap };
+                    render(&mut renderer, &ready, &mut zones)?;
+                    assert!(zones.is_empty());
+                    let mut anim = island_core::shelf::SuctionAnimState::new([tray.center_x - 70., 23.], 4);
+                    for _ in 0..3 { anim.step(0.05); }
+                    let flight = UiSnapshot { layout: &tray, suction: Some(anim), ..snap };
+                    render(&mut renderer, &flight, &mut zones)?;
+                    assert!(zones.is_empty());
+                    if !notch && muted {
+                        preview(&renderer.dcomp, &mut renderer.ui_pass, &flight, &mut zones, "file-flight")?;
+                    }
+                    for _ in 0..3 { anim.step(0.05); }
+                    let impact = UiSnapshot { suction: Some(anim), ..flight };
+                    render(&mut renderer, &impact, &mut zones)?;
+                    assert!(zones.is_empty());
+                }
                 if expanded && !notch {
                     let focus_layout = PillLayout { top_y: 12.0, ..time_layout };
                     let focus_locale = island_core::i18n::Locale::load("vi", 0);
@@ -436,6 +574,23 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     assert!(zones.iter().any(|zone| zone.id == HitZoneId::DismissNotification(93)));
                     let name = if muted { "update-obsidian" } else { "update-glass" };
                     preview(&renderer.dcomp, &mut renderer.ui_pass, &notice_snap, &mut zones, name)?;
+                    let footer_layout = PillLayout {
+                        height: time_layout.height + crate::ui_pass::UPDATE_FOOTER_HEIGHT,
+                        top_y: 12.0,
+                        ..time_layout
+                    };
+                    let footer_snap = UiSnapshot {
+                        expanded_update: Some(&notice),
+                        layout: &footer_layout,
+                        locale: &vi,
+                        ..clock_snap
+                    };
+                    render(&mut renderer, &footer_snap, &mut zones)?;
+                    let close = zones.iter().find(|zone| zone.id == HitZoneId::DismissNotification(93)).unwrap();
+                    let watch = zones.iter().find(|zone| zone.id == HitZoneId::WatchToggle).unwrap();
+                    assert!(close.top > watch.bottom);
+                    let name = if muted { "update-expanded-obsidian" } else { "update-expanded-glass" };
+                    preview(&renderer.dcomp, &mut renderer.ui_pass, &footer_snap, &mut zones, name)?;
                 }
                 let art_media = MediaState {
                     active: true,
@@ -461,7 +616,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
         }
     }
     assert_eq!(renderer.capture_count(), 0);
-    assert_eq!(presented, 52);
+    assert_eq!(presented, 102);
     eprintln!(
         "Overlay: {presented} frames through render_frame, {retries} retries in {:?}",
         start.elapsed()
