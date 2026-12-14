@@ -75,6 +75,7 @@ pub enum HitZoneId {
     ToolsSubShelf,
     ToolsCamera,
     CameraStart,
+    CameraPermissions,
     CameraShutter,
     CameraSave,
     CameraFilter(u8),

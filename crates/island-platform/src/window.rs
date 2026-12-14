@@ -1267,6 +1267,9 @@ pub fn run_island_loop(
                         tools_sub = ToolsSubTab::Camera;
                         if booth.view.phase == island_core::booth::Phase::Off { booth.open(); }
                     }
+                    HitZoneId::CameraPermissions => unsafe {
+                        ShellExecuteW(None, w!("open"), w!("ms-settings:privacy-webcam"), None, None, SW_SHOWNORMAL);
+                    },
                     HitZoneId::CameraStart => booth.open(),
                     HitZoneId::CameraShutter => booth.shoot(),
                     HitZoneId::CameraFilter(i) => booth.choose(i),
@@ -2889,7 +2892,7 @@ fn accept_release(pressed: Option<HitZoneId>, released: HitZoneId) -> bool {
     // notification must never perform the action under the release point.
     let paired = |id| matches!(id, ShelfRow(_) | ShelfRemove(_) | ShelfOpen(_) | ShelfCopyFile(_)
         | ShelfClear | ShelfAddFile | ShelfRemember | ShelfCopyPaths | ShelfOpenFolder | ShelfZip
-        | OpenNotification(_) | DismissNotification(_) | ToolsCamera | CameraStart
+        | OpenNotification(_) | DismissNotification(_) | ToolsCamera | CameraStart | CameraPermissions
         | CameraFilter(_) | CameraShutter | CameraSave);
     pressed == Some(released) || !(pressed.is_some_and(paired) || paired(released))
 }

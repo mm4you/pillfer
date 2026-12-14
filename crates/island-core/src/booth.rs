@@ -41,6 +41,7 @@ pub enum Phase {
     Starting,
     Live,
     Unavailable,
+    AccessDenied,
     Review,
     Saving,
     Saved,

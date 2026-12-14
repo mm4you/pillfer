@@ -9,6 +9,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use windows::Media::Capture::Frames::{MediaFrameReader, MediaFrameReference};
 use windows::{
     Graphics::Imaging::{BitmapSize, SoftwareBitmap},
     Media::{
@@ -24,7 +25,7 @@ use windows::{
     Storage::Streams::{Buffer, DataReader},
     Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
 };
-use windows_core::AgileReference;
+use windows_future::{AsyncStatus, IAsyncAction, IAsyncOperation};
 
 #[derive(Default)]
 pub struct Booth {
@@ -46,7 +47,7 @@ impl Booth {
             }
             Err(err) => {
                 tracing::warn!("Camera initialization failed: {err}");
-                Phase::Unavailable
+                failure_phase(&err)
             }
         };
     }
@@ -112,9 +113,17 @@ impl Booth {
                 }
             }
         }
-        let Some(camera) = &self.camera else {
+        let Some(camera) = &mut self.camera else {
             return false;
         };
+        if let Some(session) = &mut camera.session {
+            if let Err(err) = session.advance() {
+                tracing::warn!("Camera session failed: {err:#}");
+                self.close();
+                self.view.phase = failure_phase(&err);
+                return true;
+            }
+        }
         match camera.frames.try_recv() {
             Ok(frame) if frame.filter == self.view.filter => {
                 self.view.frame = Some(frame);
@@ -149,7 +158,19 @@ fn save_png(dir: &Path, frame: &Frame) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn failure_phase(error: &anyhow::Error) -> Phase {
+    if error
+        .downcast_ref::<windows_core::Error>()
+        .is_some_and(|e| e.code().0 as u32 == 0x80070005)
+    {
+        Phase::AccessDenied
+    } else {
+        Phase::Unavailable
+    }
+}
+
 struct Camera {
+    session: Option<Session>,
     frames: Receiver<Arc<Frame>>,
     filter: Arc<AtomicU8>,
     stop: Sender<()>,
@@ -161,33 +182,93 @@ impl Drop for Camera {
     }
 }
 
-// A permission dialog or camera driver can stay pending after the panel closes.
-// Cancel on the camera thread, never from the UI message pump.
-fn wait_for_camera<T>(
-    stop: &Receiver<()>,
-    ready: &Receiver<windows_core::Result<T>>,
-    cancel: impl FnOnce(),
-) -> Result<T> {
-    crossbeam_channel::select_biased! {
-        recv(stop) -> _ => { cancel(); anyhow::bail!("Camera closed") },
-        recv(ready) -> result => Ok(result??),
-        default(Duration::from_secs(30)) => { cancel(); anyhow::bail!("Camera timed out") },
+// Keep capture, reader and all async operations on the UI STA. Polling never
+// waits for consent or a driver. Only agile frame references go to the worker.
+enum Stage {
+    Init(IAsyncAction),
+    Create(IAsyncOperation<MediaFrameReader>),
+    Start(
+        MediaFrameReader,
+        IAsyncOperation<MediaFrameReaderStartStatus>,
+    ),
+    Live(MediaFrameReader),
+}
+struct Session {
+    capture: MediaCapture,
+    stage: Stage,
+    input: Sender<MediaFrameReference>,
+    last: Instant,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        match &self.stage {
+            Stage::Init(op) => {
+                let _ = op.Cancel();
+            }
+            Stage::Create(op) => {
+                let _ = op.Cancel();
+            }
+            Stage::Start(reader, op) => {
+                let _ = op.Cancel();
+                let _ = reader.Close();
+            }
+            Stage::Live(reader) => {
+                let _ = reader.Close();
+            }
+        }
+        let _ = self.capture.Close();
     }
 }
-
-macro_rules! wait_camera {
-    ($operation:expr, $stop:expr) => {{
-        let operation = $operation;
-        let (tx, rx) = bounded(1);
-        operation.when(move |value| {
-            let _ = tx.try_send(value);
-        })?;
-        wait_for_camera($stop, &rx, || {
-            let _ = operation.Cancel();
-        })
-    }};
+impl Session {
+    fn advance(&mut self) -> Result<()> {
+        let next = match &self.stage {
+            Stage::Init(op) if op.Status()? != AsyncStatus::Started => {
+                op.GetResults()?;
+                Stage::Create(create_reader(&self.capture)?)
+            }
+            Stage::Create(op) if op.Status()? != AsyncStatus::Started => {
+                let reader = op.GetResults()?;
+                reader.SetAcquisitionMode(MediaFrameReaderAcquisitionMode::Realtime)?;
+                let start = reader.StartAsync()?;
+                Stage::Start(reader, start)
+            }
+            Stage::Start(reader, op) if op.Status()? != AsyncStatus::Started => {
+                let status = op.GetResults()?;
+                ensure!(
+                    status == MediaFrameReaderStartStatus::Success,
+                    "Camera start status {status:?}"
+                );
+                Stage::Live(reader.clone())
+            }
+            Stage::Live(reader) => {
+                if !self.input.is_full() && self.last.elapsed() >= Duration::from_millis(40) {
+                    match reader.TryAcquireLatestFrame() {
+                        Ok(frame) => {
+                            let _ = self.input.try_send(frame);
+                            self.last = Instant::now();
+                        }
+                        Err(err) if err.code().0 as u32 == 0x80070005 => return Err(err.into()),
+                        Err(_) => ensure!(
+                            self.last.elapsed() < Duration::from_secs(5),
+                            "No video frames"
+                        ),
+                    }
+                }
+                return Ok(());
+            }
+            _ => {
+                ensure!(
+                    self.last.elapsed() < Duration::from_secs(30),
+                    "Camera timed out"
+                );
+                return Ok(());
+            }
+        };
+        self.stage = next;
+        self.last = Instant::now();
+        Ok(())
+    }
 }
-
 impl Camera {
     fn start(initial: Filter) -> Result<Self> {
         // Begin the permission request on the UI apartment. Never wait there.
@@ -196,51 +277,63 @@ impl Camera {
         settings.SetStreamingCaptureMode(StreamingCaptureMode::Video)?;
         settings.SetSharingMode(MediaCaptureSharingMode::SharedReadOnly)?;
         settings.SetMemoryPreference(MediaCaptureMemoryPreference::Cpu)?;
-        let reference = AgileReference::new(&capture)?;
-        let init = capture.InitializeWithSettingsAsync(&settings)?;
+        let (input, raw) = bounded::<MediaFrameReference>(1);
+        let session = Session {
+            stage: Stage::Init(capture.InitializeWithSettingsAsync(&settings)?),
+            capture,
+            input,
+            last: Instant::now(),
+        };
         let (stop, stopped) = bounded(1);
         let (tx, frames) = bounded(1);
         let filter = Arc::new(AtomicU8::new(initial as u8));
         let selector = filter.clone();
         std::thread::Builder::new()
-            .name("pillfer-camera".into())
+            .name("pillfer-photo-filter".into())
             .spawn(move || {
                 if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
                     return;
                 }
-                let result = (move || -> Result<()> {
-                    let camera = reference.resolve()?;
-                    let result = wait_camera!(init, &stopped).and_then(|_| {
-                        if stopped.is_empty() {
-                            stream(&camera, &stopped, &tx, &selector)
-                        } else {
-                            Ok(())
+                loop {
+                    let reference = crossbeam_channel::select_biased! {
+                        recv(stopped)->_=>break,
+                        recv(raw)->value=>match value {Ok(v)=>v,Err(_)=>break},
+                    };
+                    if !tx.is_full() {
+                        let selected = Filter::ALL[selector.load(Ordering::Relaxed) as usize];
+                        let result = (|| -> Result<Frame> {
+                            let bitmap = reference.VideoMediaFrame()?.SoftwareBitmap()?;
+                            let frame = read_frame(&bitmap, selected);
+                            let _ = bitmap.Close();
+                            frame
+                        })();
+                        match result {
+                            Ok(frame) => {
+                                let _ = tx.try_send(Arc::new(frame));
+                            }
+                            Err(err) => {
+                                tracing::warn!("Camera frame failed: {err}");
+                                let _ = reference.Close();
+                                break;
+                            }
                         }
-                    });
-                    let _ = camera.Close();
-                    result
-                })();
-                if let Err(err) = result {
-                    tracing::warn!("Camera unavailable: {err}");
+                    }
+                    let _ = reference.Close();
                 }
+                drop(raw);
                 unsafe {
                     CoUninitialize();
                 }
             })?;
         Ok(Self {
+            session: Some(session),
             frames,
             filter,
             stop,
         })
     }
 }
-
-fn stream(
-    camera: &MediaCapture,
-    stop: &Receiver<()>,
-    tx: &Sender<Arc<Frame>>,
-    filter: &AtomicU8,
-) -> Result<()> {
+fn create_reader(camera: &MediaCapture) -> Result<IAsyncOperation<MediaFrameReader>> {
     let sources = camera.FrameSources()?;
     let mut choice = None;
     for pair in &sources {
@@ -269,48 +362,12 @@ fn stream(
         Width: (w as f32 * scale) as u32 & !1,
         Height: (h as f32 * scale) as u32 & !1,
     };
-    let reader = wait_camera!(
-        camera.CreateFrameReaderWithSubtypeAndSizeAsync(
-            &source,
-            &MediaEncodingSubtypes::Bgra8()?,
-            size
-        )?,
-        stop
-    )?;
-    reader.SetAcquisitionMode(MediaFrameReaderAcquisitionMode::Realtime)?;
-    ensure!(wait_camera!(reader.StartAsync()?, stop)? == MediaFrameReaderStartStatus::Success);
-    let mut last = Instant::now();
-    let result = (|| -> Result<()> {
-        while stop.is_empty() {
-            let begin = Instant::now();
-            if !tx.is_full() {
-                if let Ok(reference) = reader.TryAcquireLatestFrame() {
-                    let bitmap = reference.VideoMediaFrame()?.SoftwareBitmap()?;
-                    let selected = Filter::ALL[filter.load(Ordering::Relaxed) as usize];
-                    let frame = read_frame(&bitmap, selected);
-                    let _ = bitmap.Close();
-                    let _ = reference.Close();
-                    let _ = tx.try_send(Arc::new(frame?));
-                    last = Instant::now();
-                }
-                ensure!(last.elapsed() < Duration::from_secs(5), "No video frames");
-            }
-            if stop
-                .recv_timeout(Duration::from_millis(40).saturating_sub(begin.elapsed()))
-                .is_ok()
-            {
-                break;
-            }
-        }
-        Ok(())
-    })();
-    if let Ok(op) = reader.StopAsync() {
-        let _ = op.join();
-    }
-    let _ = reader.Close();
-    result
+    Ok(camera.CreateFrameReaderWithSubtypeAndSizeAsync(
+        &source,
+        &MediaEncodingSubtypes::Bgra8()?,
+        size,
+    )?)
 }
-
 fn read_frame(bitmap: &SoftwareBitmap, filter: Filter) -> Result<Frame> {
     ensure!(bitmap.BitmapPixelFormat()? == windows::Graphics::Imaging::BitmapPixelFormat::Bgra8);
     let (width, height) = (bitmap.PixelWidth()? as u32, bitmap.PixelHeight()? as u32);
@@ -329,14 +386,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn closing_during_initialization_cancels_before_accepting_a_frame() {
-        let (stop, stopped) = bounded(1);
-        let (tx, rx) = bounded(1);
-        stop.send(()).unwrap();
-        tx.send(Ok(())).unwrap();
-        let mut cancelled = false;
-        assert!(wait_for_camera(&stopped, &rx, || cancelled = true).is_err());
-        assert!(cancelled);
+    fn camera_permission_is_distinct_from_wrong_thread() {
+        for (code, phase) in [
+            (0x80070005u32, Phase::AccessDenied),
+            (0x8001010E, Phase::Unavailable),
+        ] {
+            let err = windows_core::Error::from_hresult(windows_core::HRESULT(code as i32));
+            assert_eq!(failure_phase(&err.into()), phase);
+        }
     }
 
     #[test]
@@ -399,6 +456,7 @@ mod tests {
         let (tx, frames) = bounded(1);
         let mut booth = Booth {
             camera: Some(Camera {
+                session: None,
                 stop,
                 frames,
                 filter: Arc::new(AtomicU8::new(0)),

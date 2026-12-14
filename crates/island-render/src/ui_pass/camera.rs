@@ -271,6 +271,7 @@ impl UiPass {
             let key = match view.phase {
                 Phase::Starting => "photo_starting",
                 Phase::Unavailable => "photo_unavailable",
+                Phase::AccessDenied => "photo_denied",
                 _ => "camera",
             };
             draw_text(
@@ -287,15 +288,23 @@ impl UiPass {
             );
             if !starting {
                 let mid = (left + right) * 0.5;
+                let denied = view.phase == Phase::AccessDenied;
+                button(
+                    HitZoneId::CameraPermissions,
+                    "photo_permissions",
+                    action(left, mid - 3.),
+                    denied,
+                    true,
+                );
                 button(
                     HitZoneId::CameraStart,
-                    if view.phase == Phase::Unavailable {
-                        "photo_retry"
-                    } else {
+                    if view.phase == Phase::Off {
                         "photo_start"
+                    } else {
+                        "photo_retry"
                     },
-                    action(mid - 64., mid + 64.),
-                    true,
+                    action(mid + 3., right),
+                    !denied,
                     true,
                 );
             }

@@ -254,10 +254,10 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         image::open(path)?.resize_to_fill(640, 360, image::imageops::FilterType::Lanczos3).into_rgba8()
                     } else { bars };
                     for p in sample.pixels_mut() { p.0.swap(0, 2); }
-                    for phase in [Phase::Live, Phase::Review, Phase::Saved, Phase::Unavailable] {
+                    for phase in [Phase::Live, Phase::Review, Phase::Saved, Phase::Unavailable, Phase::AccessDenied] {
                         let view = View {
                             phase, filter: Filter::Original,
-                            frame: (phase != Phase::Unavailable).then(|| std::sync::Arc::new(
+                            frame: (!matches!(phase, Phase::Unavailable | Phase::AccessDenied)).then(|| std::sync::Arc::new(
                                 Frame::from_bgra(640, 360, sample.as_raw().clone(), Filter::Original).unwrap()
                             )),
                         };
@@ -268,6 +268,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         let expected = match phase {
                             Phase::Live => vec![HitZoneId::CameraShutter, HitZoneId::CameraFilter(0), HitZoneId::CameraFilter(5)],
                             Phase::Review => vec![HitZoneId::CameraStart, HitZoneId::CameraSave],
+                            Phase::Unavailable | Phase::AccessDenied => vec![HitZoneId::CameraPermissions, HitZoneId::CameraStart],
                             _ => vec![HitZoneId::CameraStart],
                         };
                         check_controls(&zones, &camera_layout, &expected, 45., 19.);
@@ -616,7 +617,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
         }
     }
     assert_eq!(renderer.capture_count(), 0);
-    assert_eq!(presented, 102);
+    assert_eq!(presented, 106);
     eprintln!(
         "Overlay: {presented} frames through render_frame, {retries} retries in {:?}",
         start.elapsed()
