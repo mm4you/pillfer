@@ -9,7 +9,7 @@
 > **A native Rust Dynamic Island overlay for Windows 10/11 featuring real-time GPU Liquid Glass refraction, 240 Hz Apple-grade spring physics, 1:1 SDF click-through, smart tab-strip auto-dodge, and a full all-in-one productivity suite.**
 
 [![Release Workflow](https://img.shields.io/github/actions/workflow/status/mm4you/pillfer/release.yml?branch=main&style=flat-square&label=Windows%20Release)](https://github.com/mm4you/pillfer/actions/workflows/release.yml)
-[![Version](https://img.shields.io/badge/Version-v0.3.0--alpha.1-111827?style=flat-square)](https://github.com/mm4you/pillfer/releases)
+[![Version](https://img.shields.io/github/v/release/mm4you/pillfer?style=flat-square)](https://github.com/mm4you/pillfer/releases)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Pure%20Native-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
@@ -17,25 +17,19 @@
 
 ## Live Demo
 
-### Compact Pill (`Floating Pill` · `Liquid Glass`)
-Concentric `18×18` rounded artwork, dual-copy seamless scrolling marquee title, real-time 5-band audio spectrum, zero outer dark halo, optional inline Pomodoro countdown & toast banners, and subtle cursor-driven **Magnetic Reach**.
+**Pillfer v0.2.13 · Preview** &nbsp; · &nbsp; 52 seconds · Vietnamese captions · Original music
 
-![Pillfer Compact Pill](docs/assets/compact-pill.png)
+[![Watch the Pillfer trailer](docs/assets/demo-0.2.13/preview.gif)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
 
-### Expanded Card (`Media` · `Tools` · `Mixer` · `Agents` · `System`)
-Snell's Law chromatic dispersion across the optical glass edge (`ps_5_0`), segmented 5-tab bar, spring-squashed **JellySlider** seek/volume/brightness bars with lifted value bubbles, optional **Spinning Vinyl** album art, and borderless Apple transport controls.
+[Watch in landscape (16∶9)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4) · [Watch in portrait (9∶16)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)
 
-![Pillfer Expanded Liquid Glass](docs/assets/expanded-glass.png)
+Drag files between folders via the island, adjust volume per app, or press **Alt + Space** for a quick calculation. The camera scene uses a sample image.
 
-### Tools Suite (`File Shelf` · `Clipboard` · `Pomodoro` · `Palette` · `Region OCR`)
-All-in-one daily utilities packed directly into the island: drag-and-drop **File Shelf** (`CF_HDROP` Explorer/app paste), 18-item **Clipboard History**, **Pomodoro Focus Timer**, keyboard **`Alt+Space` Command Palette** + live math evaluator, and **`Ctrl+Shift+O` Region Screenshot + Windows Native OCR**.
-
-![Pillfer Tools Panel](docs/assets/tools-panel.png)
-
-### MacBook Pro Notch (`Shape: MacBook Notch`)
-Flush top-bezel docking (`y = 0`) with branchless $C^1$-continuous concave ears, crisp `10px` / `18px` bottom corners, suppressed top-edge specular seam, and integrated right-wing `AI` / Pomodoro indicator.
-
-![Pillfer MacBook Notch](docs/assets/macbook-notch.png)
+| Volume and brightness | Clipboard history |
+| --- | --- |
+| ![Mixer](docs/assets/demo-0.2.13/mixer.jpg) | ![Clipboard](docs/assets/demo-0.2.13/clipboard.jpg) |
+| **Focus timer** | **Appearance settings** |
+| ![Timer](docs/assets/demo-0.2.13/timer.jpg) | ![Themes](docs/assets/demo-0.2.13/themes.jpg) |
 
 ---
 

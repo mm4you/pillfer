@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/assets/pillfer-logo.png" alt="Pillfer" width="420" /></p>
+
 # Pillfer
 
 Tiếng Việt · [English](README.md)
@@ -5,6 +7,22 @@ Tiếng Việt · [English](README.md)
 Pillfer là thanh điều khiển nhỏ ở giữa cạnh trên màn hình Windows 10 và 11. Đưa chuột lên giữa mép trên để hiện Đảo, bấm vào Đảo để mở rộng, rồi chọn **Công cụ**. Bấm ra ngoài để thu gọn.
 
 > Hướng dẫn này mô tả bản thử nghiệm v0.3.0-alpha.1. Bản v0.2.0 chưa có chuyển ngôn ngữ, tìm kiếm tiếng Việt và phân trang. Một số phần của bản phát triển vẫn dùng tiếng Anh.
+
+## Video giới thiệu
+
+**Pillfer v0.2.13 · Bản xem trước** &nbsp; · &nbsp; 52 giây · Tiếng Việt · Có nhạc
+
+[![Xem trailer Pillfer](docs/assets/demo-0.2.13/preview.gif)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
+
+[Xem bản ngang (16∶9)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4) · [Xem bản dọc (9∶16)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)
+
+Kéo tệp lên Đảo rồi thả vào thư mục khác, chỉnh âm lượng từng ứng dụng hoặc nhấn **Alt + Space** để tính nhanh. Cảnh Camera dùng ảnh mẫu.
+
+| Âm lượng và độ sáng | Lịch sử sao chép |
+| --- | --- |
+| ![Mixer](docs/assets/demo-0.2.13/mixer.jpg) | ![Clipboard](docs/assets/demo-0.2.13/clipboard.jpg) |
+| **Hẹn giờ tập trung** | **Tùy chỉnh giao diện** |
+| ![Timer](docs/assets/demo-0.2.13/timer.jpg) | ![Themes](docs/assets/demo-0.2.13/themes.jpg) |
 
 ## Tải và mở lần đầu
 
