@@ -1,4 +1,5 @@
 pub mod hardware;
+pub mod quick;
 pub mod booth;
 pub mod audio_output;
 pub mod bus;

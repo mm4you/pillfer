@@ -376,32 +376,47 @@ fn letterbox_rows(img: &image::DynamicImage) -> (u32, u32) {
     }
 }
 
+// A thin 8192 x 1 thumbnail would otherwise scale to 2097152 x 256
+// before the final square crop. Discard equal margins so the source centre
+// stays fixed and Lanczos has at least three neighbours on each side.
+fn cover_region(width: u32, top: u32, height: u32) -> (u32, u32, u32, u32) {
+    let limit = width.min(height).saturating_mul(8);
+    let dx = width.saturating_sub(limit).div_ceil(2);
+    let dy = height.saturating_sub(limit).div_ceil(2);
+    (dx, top + dy, width - 2 * dx, height - 2 * dy)
+}
+
 fn prepare_cover(img: &image::DynamicImage) -> image::RgbaImage {
-    use image::DynamicImage::{ImageRgb8, ImageRgba8};
+    use image::DynamicImage::*;
     let (top, height) = letterbox_rows(img);
-    match img {
-        ImageRgb8(rgb) => ImageRgb8(resize_cover_view(rgb, top, height)).into_rgba8(),
-        ImageRgba8(rgba) => resize_cover_view(rgba, top, height),
-        _ => img.crop_imm(0, top, img.width(), height)
-            .resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3)
-            .into_rgba8(),
-    }
+    let region @ (x, y, w, h) = cover_region(img.width(), top, height);
+    let small = match img {
+        ImageRgb8(rgb) => ImageRgb8(resize_cover_view(rgb, region)),
+        ImageRgba8(rgba) => return resize_cover_view(rgba, region),
+        ImageLuma8(gray) => ImageLuma8(resize_cover_view(gray, region)),
+        ImageLumaA8(gray) => ImageLumaA8(resize_cover_view(gray, region)),
+        ImageLuma16(gray) => ImageLuma16(resize_cover_view(gray, region)),
+        ImageLumaA16(gray) => ImageLumaA16(resize_cover_view(gray, region)),
+        ImageRgb16(rgb) => ImageRgb16(resize_cover_view(rgb, region)),
+        ImageRgba16(rgba) => ImageRgba16(resize_cover_view(rgba, region)),
+        _ => img.crop_imm(x, y, w, h)
+            .resize_to_fill(256, 256, image::imageops::FilterType::Lanczos3),
+    };
+    small.into_rgba8()
 }
 
 fn resize_cover_view<I: image::GenericImageView>(
     img: &I,
-    top: u32,
-    height: u32,
+    (left, top, width, height): (u32, u32, u32, u32),
 ) -> image::ImageBuffer<I::Pixel, Vec<<I::Pixel as image::Pixel>::Subpixel>>
 where
     I::Pixel: 'static,
     <I::Pixel as image::Pixel>::Subpixel: 'static,
 {
     use image::imageops::{FilterType, crop_imm, resize};
-    let width = img.width();
     // Borrow the trimmed rectangle. This avoids copying every decoded pixel
     // before downsampling, while retaining the same framing and resize filter.
-    let view = crop_imm(img, 0, top, width, height);
+    let view = crop_imm(img, left, top, width, height);
     let scale = 256.0 / f64::from(width.min(height));
     let scaled = |n| (f64::from(n) * scale).round() as u32;
     let scaled_w = scaled(width);
@@ -467,7 +482,13 @@ fn live_thumbnail() -> anyhow::Result<()> {
     let (session, id) = pick_best_session(&manager).ok_or_else(|| anyhow::anyhow!("No session"))?;
     let props = session.TryGetMediaPropertiesAsync()?.join()?;
     println!("Source {}", format_source_app(&id));
-    let thumb = props.Thumbnail()?;
+    let thumb = props.Thumbnail().map_err(|error| {
+        if error.code().0 == 0 {
+            anyhow::anyhow!("The active Windows media session returned no artwork (null Thumbnail)")
+        } else {
+            anyhow::anyhow!("Reading the active Windows media thumbnail failed: {error}")
+        }
+    })?;
     let stream = thumb.OpenReadAsync()?.join()?;
     println!(
         "Thumbnail: {} bytes, {}",
@@ -478,6 +499,57 @@ fn live_thumbnail() -> anyhow::Result<()> {
         read_thumbnail_rgba(&props).ok_or_else(|| anyhow::anyhow!("Cannot decode thumbnail"))?;
     assert_eq!((w, h, data.len()), (256, 256, 256 * 256 * 4));
     assert!(data.chunks_exact(4).any(|p| p[3] > 0));
+    drop((data, stream, thumb));
+    if let Ok(value) = std::env::var("PILLFER_TEST_ARTWORK_CHANGES") {
+        let count = value.parse::<usize>()?;
+        anyhow::ensure!((1..=256).contains(&count));
+        let title = props.Title()?.to_string();
+        anyhow::ensure!(title.starts_with("Pillfer artwork test "));
+        measure_cover_changes(&session, &id, &title, count)?;
+    }
+    Ok(())
+}
+
+// scripts/test-windows.ps1 publishes the next SMTC title and cover only
+// after this process has decoded and verified the preceding pair.
+#[cfg(test)]
+fn measure_cover_changes(
+    session: &GlobalSystemMediaTransportControlsSession,
+    id: &str,
+    title: &str,
+    changes: usize,
+) -> anyhow::Result<()> {
+    use std::{io::Write, sync::Arc};
+    let mut art = Artwork::default();
+    let mut last_pixel_hash = None;
+    for n in 0..=changes {
+        let expected = if n == 0 { title.to_owned() } else { format!("{title}-{n}") };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let old = art.image.as_ref().map(|(pixels, ..)| Arc::downgrade(pixels));
+        loop {
+            anyhow::ensure!(Instant::now() < deadline, "Artwork change {n} timed out");
+            if let Some((state, props)) = read_session_state(session, id)
+                && state.title == expected
+            {
+                art.refresh(true, true, Instant::now(), || read_thumbnail_rgba(&props));
+                if let Some((pixels, w, h, _)) = &art.image {
+                    use std::hash::{DefaultHasher, Hasher};
+                    assert_eq!((*w, *h, pixels.len()), (256, 256, 256 * 256 * 4));
+                    let mut hash = DefaultHasher::new();
+                    hash.write(pixels);
+                    let value = hash.finish();
+                    if last_pixel_hash != Some(value) {
+                        last_pixel_hash = Some(value);
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(old.is_none_or(|weak| weak.upgrade().is_none()));
+        println!("PILLFER_COVER_OK={n}");
+        std::io::stdout().flush()?;
+    }
     Ok(())
 }
 
@@ -508,6 +580,34 @@ fn late_cover_retries_and_refreshes_without_track_change() {
 }
 
 #[test]
+fn extreme_covers_keep_the_center_and_bound_intermediate_dimensions() {
+    use image::{DynamicImage, Rgba, RgbaImage};
+    for long in 1..=8192 {
+        for short in [1, 2, 3, 31, 256, 1024] {
+            for (width, height) in [(short, long), (long, short)] {
+                let (x, y, w, h) = cover_region(width, 9, height);
+                assert_eq!(2 * x + w, width);
+                assert_eq!(2 * (y - 9) + h, height);
+                assert_eq!(w.min(h), width.min(height));
+                assert!(w.max(h) <= 8 * w.min(h));
+            }
+        }
+    }
+    for (width, height) in [(8192, 1), (1, 8191)] {
+        let img = RgbaImage::from_fn(width, height, |x, y| {
+            if (x + y).abs_diff(width.max(height) / 2) <= 4 {
+                Rgba([42, 72, 155, 137])
+            } else {
+                Rgba([240, 10, 11, 255])
+            }
+        });
+        let output = prepare_cover(&DynamicImage::ImageRgba8(img));
+        assert_eq!(output.dimensions(), (256, 256));
+        assert!(output.pixels().all(|p| p.0 == [42, 72, 155, 137]));
+    }
+}
+
+#[test]
 fn borrowed_cover_crop_matches_previous_pixels() {
     use image::{DynamicImage, GrayImage, Luma, Rgb, RgbImage, Rgba, RgbaImage, imageops::FilterType};
     for (width, height) in [(371, 211), (185, 279), (257, 257)] {
@@ -524,7 +624,8 @@ fn borrowed_cover_crop_matches_previous_pixels() {
             Rgba([r, g, b, 80 + (x % 176) as u8])
         });
         let gray = GrayImage::from_fn(width, height, |x, y| Luma([content(x, y)[0]]));
-        for src in [DynamicImage::ImageRgb8(rgb), DynamicImage::ImageRgba8(rgba), DynamicImage::ImageLuma8(gray)] {
+        let gray16 = DynamicImage::ImageLuma16(DynamicImage::ImageLuma8(gray.clone()).to_luma16());
+        for src in [DynamicImage::ImageRgb8(rgb), DynamicImage::ImageRgba8(rgba), DynamicImage::ImageLuma8(gray), gray16] {
             assert_eq!(letterbox_rows(&src), (9, height - 22));
             let expected = src.crop_imm(0, 9, width, height - 22)
                 .resize_to_fill(256, 256, FilterType::Lanczos3).into_rgba8();

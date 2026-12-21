@@ -17,6 +17,7 @@ use std::{
 
 const API: &str = "https://api.github.com/repos/mm4you/pillfer/releases";
 const PAGE: &str = "https://github.com/mm4you/pillfer/releases";
+const SETUP: &str = "pillfer-setup-x64.exe";
 const EXE: &str = "pillfer-win-x64.exe";
 const SUMS: &str = "SHA256SUMS.txt";
 const MAX_UPDATE_BYTES: usize = 128 * 1024 * 1024;
@@ -316,9 +317,28 @@ fn apply_pending(
     replace_executable(exe, bytes).map(Some)
 }
 
+pub enum UpdateAction {
+    Portable(InstalledUpdate),
+    Setup(tempfile::TempPath),
+}
+
+impl UpdateAction {
+    pub fn restart(self) -> Result<()> {
+        match self {
+            Self::Portable(update) => update.restart(),
+            Self::Setup(path) => {
+                // Keep the verified package until the interactive installer exits.
+                let status = Command::new(&path).status()?;
+                ensure!(status.success(), "Installer exited with {status}");
+                Ok(())
+            }
+        }
+    }
+}
+
 pub struct UpdateInstall {
     progress: Arc<AtomicU8>,
-    pub result: crossbeam_channel::Receiver<Result<InstalledUpdate>>,
+    pub result: crossbeam_channel::Receiver<Result<UpdateAction>>,
 }
 
 impl UpdateInstall {
@@ -395,15 +415,27 @@ impl UpdateChecks {
         let report = progress.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let bytes = update
-                    .download_with(|percent| report.store(percent, Ordering::Relaxed))
-                    .await?;
+                let exe = std::env::current_exe()?;
+                let dir = exe.parent().context("Application folder missing")?;
+                let progress = |percent| report.store(percent, Ordering::Relaxed);
+                if let Err(error) = tempfile::tempfile_in(dir) {
+                    if error.kind() != std::io::ErrorKind::PermissionDenied {
+                        return Err(error.into());
+                    }
+                    let size = update.setup_size.context("Installer unavailable")?;
+                    let bytes = update.download_asset(SETUP, size, progress).await?;
+                    ensure!(bytes.starts_with(b"MZ"), "Invalid installer");
+                    let mut file = tempfile::Builder::new().prefix("pillfer-setup-").suffix(".exe").tempfile()?;
+                    file.write_all(&bytes)?;
+                    file.as_file().sync_all()?;
+                    return Ok(UpdateAction::Setup(file.into_temp_path()));
+                }
+                let bytes = update.download_with(progress).await?;
                 ensure!(
                     bytes.starts_with(b"MZ"),
                     "Update is not a Windows executable"
                 );
-                let exe = std::env::current_exe()?;
-                tokio::task::spawn_blocking(move || replace_executable(&exe, &bytes)).await?
+                tokio::task::spawn_blocking(move || replace_executable(&exe, &bytes)).await?.map(UpdateAction::Portable)
             }
             .await;
             let _ = tx.send(result);
@@ -418,6 +450,7 @@ pub struct Update {
     pub notes: String,
     tag: String,
     size: usize,
+    setup_size: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -465,6 +498,8 @@ fn select(current: &Version, releases: Vec<Release>) -> Option<Update> {
                 notes: release.body.unwrap_or_default(),
                 tag: release.tag_name,
                 size: exe.size,
+                setup_size: release.assets.iter().find(|asset| asset.name == SETUP && asset.state == "uploaded"
+                    && (1..=MAX_UPDATE_BYTES).contains(&asset.size)).map(|asset| asset.size),
             })
         })
         .max_by(|a, b| a.version.cmp(&b.version))
@@ -534,7 +569,11 @@ impl Update {
     }
 
     // The caller may stage these bytes only after all checks succeed.
-    async fn download_with(&self, mut report: impl FnMut(u8)) -> Result<Vec<u8>> {
+    async fn download_with(&self, report: impl FnMut(u8)) -> Result<Vec<u8>> {
+        self.download_asset(EXE, self.size, report).await
+    }
+
+    async fn download_asset(&self, name: &str, size: usize, mut report: impl FnMut(u8)) -> Result<Vec<u8>> {
         let client = client()?;
         let base = format!("{PAGE}/download/{}", self.tag);
         let sums = client
@@ -543,25 +582,30 @@ impl Update {
             .await?
             .error_for_status()?;
         let sums = read_limited(sums, 32 * 1024).await?;
-        let expected = expected_hash(std::str::from_utf8(&sums)?)?;
+        let expected = asset_hash(std::str::from_utf8(&sums)?, name)?;
         let exe = client
-            .get(format!("{base}/{EXE}"))
+            .get(format!("{base}/{name}"))
             .send()
             .await?
             .error_for_status()?;
-        let exe = read_with_progress(exe, self.size, |received| {
-            report((received as u64 * 100 / self.size as u64) as u8);
+        let exe = read_with_progress(exe, size, |received| {
+            report((received as u64 * 100 / size as u64) as u8);
         })
         .await?;
-        verify(&exe, self.size, expected)?;
+        verify(&exe, size, expected)?;
         Ok(exe)
     }
 }
 
+#[cfg(test)]
 fn expected_hash(sums: &str) -> Result<[u8; 32]> {
+    asset_hash(sums, EXE)
+}
+
+fn asset_hash(sums: &str, asset: &str) -> Result<[u8; 32]> {
     let mut entries = sums.lines().filter_map(|line| {
         let (hash, name) = line.split_once(char::is_whitespace)?;
-        (name.trim() == EXE).then_some(hash)
+        (name.trim() == asset).then_some(hash)
     });
     let hash = entries
         .next()
@@ -716,18 +760,24 @@ mod tests {
             let exe = dir.join("pillfer-fixture.exe");
             fs::copy(original, &exe)?;
             let mut process = Command::new(&exe)
-                .args(["/d", "/q", "/c", "set /p pillfer_fixture="])
+                .args(["/d", "/q", "/c", "echo ready& set /p pillfer_fixture="])
                 .stdin(Stdio::piped())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .spawn()?;
             let attempt = (|| -> Result<()> {
+                // CreateProcess can return while the loader still holds the
+                // image. Exercise replacement once the child has reached its command.
+                use std::io::{BufRead, BufReader};
+                let mut line = String::new();
+                BufReader::new(process.stdout.take().unwrap()).read_line(&mut line)?;
+                ensure!(line.trim() == "ready", "Fixture did not start");
                 ensure!(
                     process.try_wait()?.is_none(),
                     "Fixture exited before replacement"
                 );
                 let bytes = fs::read(&exe)?;
-                let update = replace_executable(&exe, &bytes)?;
+                let update = replace_executable(&exe, &bytes).context("Replace running fixture")?;
                 assert_eq!(fs::read(&exe)?, bytes);
                 assert_eq!(fs::read(&update.backup)?, bytes);
                 assert!(process.try_wait()?.is_none());

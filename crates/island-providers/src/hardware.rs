@@ -31,7 +31,9 @@ impl Drop for Monitor {
     }
 }
 impl Monitor {
-    pub fn open() -> Self {
+    pub fn open() -> Self { Self::start(false) }
+    pub fn quick() -> Self { Self::start(true) }
+    fn start(quick: bool) -> Self {
         let (tx, rx) = bounded(1);
         let (stop, quit) = bounded(1);
         let _ = std::thread::Builder::new()
@@ -43,7 +45,7 @@ impl Monitor {
                 let mut temps = (None, None);
                 let mut cycle = 0u32;
                 while quit.is_empty() {
-                    let sample = Counters::read();
+                    let sample = Counters::sample(!quick);
                     let mut stats = Stats {
                         memory: memory(),
                         gpu: gpu.as_ref().and_then(Gpu::usage),
@@ -53,7 +55,7 @@ impl Monitor {
                         sample.delta(prev, &mut stats);
                     }
                     previous = Some(sample);
-                    if cycle % 5 == 0 {
+                    if !quick && cycle % 5 == 0 {
                         drives = disks();
                         temps = temperatures();
                     }
@@ -64,7 +66,8 @@ impl Monitor {
                         break;
                     }
                     cycle = cycle.wrapping_add(1);
-                    if quit.recv_timeout(Duration::from_secs(1)).is_ok() {
+                    let interval = if quick && cycle == 1 { Duration::from_millis(250) } else { Duration::from_secs(1) };
+                    if quit.recv_timeout(interval).is_ok() {
                         break;
                     }
                 }
@@ -107,11 +110,11 @@ struct Counters {
     net: HashMap<u32, (u64, u64)>,
 }
 impl Counters {
-    fn read() -> Self {
+    fn sample(network: bool) -> Self {
         let mut net = HashMap::new();
         let mut table = null_mut();
         unsafe {
-            if GetIfTable2(&mut table) == 0 && !table.is_null() {
+            if network && GetIfTable2(&mut table) == 0 && !table.is_null() {
                 let rows = std::slice::from_raw_parts(
                     std::ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
                     (*table).NumEntries as usize,
@@ -446,6 +449,15 @@ mod tests {
     #[test]
     #[ignore = "reads local hardware counters"]
     fn live_hardware() {
+        let quick = Monitor::quick();
+        let _ = quick.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let sample = quick.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(sample.cpu.is_some() && sample.memory.is_some());
+        assert!(sample.drives.is_empty() && sample.network.is_none() && sample.cpu_temp.is_none() && sample.gpu_temp.is_none());
+        eprintln!("Quick CPU {:?}, GPU {:?}, RAM {:?}",sample.cpu,sample.gpu,sample.memory);
+        let closed = quick.rx.clone();
+        drop(quick);
+        assert!(matches!(closed.recv_timeout(Duration::from_secs(3)),Err(crossbeam_channel::RecvTimeoutError::Disconnected)));
         let monitor = Monitor::open();
         let _ = monitor.rx.recv_timeout(Duration::from_secs(12)).unwrap();
         let stats = monitor.rx.recv_timeout(Duration::from_secs(5)).unwrap();

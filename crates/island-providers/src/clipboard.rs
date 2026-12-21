@@ -372,6 +372,16 @@ fn decode_image(dib: Vec<u8>, v5: bool, digest: [u8; 32]) -> Option<(String, Arc
 }
 
 fn push_image(history: &mut Vec<ClipEntry>, next_id: &mut u64, dib: Vec<u8>, v5: bool) -> bool {
+    push_image_with_budget(history, next_id, dib, v5, MAX_BYTES)
+}
+
+fn push_image_with_budget(
+    history: &mut Vec<ClipEntry>,
+    next_id: &mut u64,
+    dib: Vec<u8>,
+    v5: bool,
+    budget: usize,
+) -> bool {
     let digest: [u8; 32] = Sha256::digest(&dib).into();
     if let Some(pos) = history
         .iter()
@@ -386,6 +396,12 @@ fn push_image(history: &mut Vec<ClipEntry>, next_id: &mut u64, dib: Vec<u8>, v5:
     let Some((preview, image)) = decode_image(dib, v5, digest) else {
         return false;
     };
+    // A DIB may fit on its own but exceed the history budget with its thumbnail.
+    // Reject it before truncating the list or evicting any older images.
+    let retained = |img: &ClipImage| img.pixels.retained_bytes() + img.thumbnail.capacity();
+    if retained(&image) > budget {
+        return false;
+    }
     history.insert(
         0,
         ClipEntry {
@@ -403,10 +419,39 @@ fn push_image(history: &mut Vec<ClipEntry>, next_id: &mut u64, dib: Vec<u8>, v5:
             return true;
         };
         count += 1;
-        bytes += img.pixels.retained_bytes() + img.thumbnail.capacity();
-        count <= 6 && bytes <= MAX_BYTES
+        bytes += retained(img);
+        count <= 6 && bytes <= budget
     });
     true
+}
+
+// CF_DIB uses bottom-up rows padded to DWORD boundaries. The preview is
+// already mirrored and filtered, so retain its horizontal order and colors.
+fn camera_dib(frame: &island_core::booth::Frame) -> Result<Vec<u8>> {
+    let (width, height) = (frame.width, frame.height);
+    ensure!(width > 0 && height > 0 && width.checked_mul(height).and_then(|n| n.checked_mul(4))
+        .is_some_and(|n| n as usize == frame.rgba.len()), "Invalid photo dimensions");
+    let stride = (width as usize * 3).next_multiple_of(4);
+    let size = stride * height as usize;
+    ensure!(size + 40 <= MAX_BYTES, "Photo exceeds clipboard limit");
+    let mut dib = vec![0u8; size + 40];
+    dib[0..4].copy_from_slice(&40u32.to_le_bytes());
+    dib[4..8].copy_from_slice(&width.to_le_bytes());
+    dib[8..12].copy_from_slice(&height.to_le_bytes());
+    dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+    dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+    dib[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+    let rows = frame.rgba.chunks_exact(width as usize * 4).rev();
+    for (dst, src) in dib[40..].chunks_exact_mut(stride).zip(rows) {
+        for (pixel, rgba) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+            pixel.copy_from_slice(&[rgba[2], rgba[1], rgba[0]]);
+        }
+    }
+    Ok(dib)
+}
+
+pub(crate) fn write_camera_photo(frame: &island_core::booth::Frame) -> Result<()> {
+    write_bytes(CF_DIB, &camera_dib(frame)?)
 }
 
 pub fn write_clipboard_image(image: &ClipImage) -> Result<()> {
@@ -427,6 +472,7 @@ pub fn write_clipboard_files(paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
+    anyhow::ensure!(paths.iter().all(|p| std::path::Path::new(p).exists()), "Missing file");
     // DROPFILES header, offset 20, wide names.
     let mut bytes: Vec<_> = [20u32, 0, 0, 0, 1]
         .into_iter()
@@ -465,6 +511,23 @@ fn write_bytes(format: u32, data: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_photo_matches_review_for_each_filter_and_row_padding() -> Result<()> {
+        use island_core::booth::{Frame, Filter};
+        for filter in Filter::ALL {
+            for width in 1..=4 {
+                let pixels = (0..width * 3 * 4).map(|n| (n * 5) as u8).collect();
+                let frame = Frame::from_bgra(width, 3, pixels, filter).unwrap();
+                let dib = camera_dib(&frame)?;
+                let decoded = BmpDecoder::new_without_file_header(Cursor::new(&dib))?;
+                assert_eq!(image::DynamicImage::from_decoder(decoded)?.to_rgba8().as_raw(), &frame.rgba);
+                let (_, clip) = decode_image(dib.clone(), false, [0; 32]).unwrap();
+                assert_eq!(read_dib(&clip.pixels)?.as_ref(), &dib);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn busy_clipboard_backs_off_and_resets_for_new_copy() {
@@ -543,6 +606,25 @@ mod tests {
         assert!(push_image(&mut hist, &mut id, sample(5, false), false));
         assert_eq!(hist[0].id, 6);
     }
+    #[test]
+    fn oversized_thumbnail_does_not_evict_any_history_entries() {
+        let (mut history, mut id) = (vec![], 1);
+        assert!(push_image(&mut history, &mut id, sample(1, false), false));
+        for n in 1..MAX_CLIPS {
+            assert!(push_clip(&mut history, &mut id, n.to_string()));
+        }
+        let ids = |items: &[ClipEntry]| items.iter().map(|item| item.id).collect::<Vec<_>>();
+        let before = ids(&history);
+        let next = id;
+        let mut incoming = sample(2, true);
+        incoming.resize(64 * 1024, 0);
+        let budget = incoming.capacity();
+        assert!(!push_image_with_budget(&mut history, &mut id, incoming, true, budget));
+        assert_eq!(id, next);
+        assert_eq!(ids(&history), before);
+        assert!(history.last().unwrap().image.is_some());
+    }
+
     #[test]
     fn large_screen_capture_is_compact_and_restores_original_dib() {
         let (w, h) = (1920u32, 1080u32);

@@ -30,6 +30,9 @@ function Read-PillferFrameSamples {
             Presented = [int]$Matches[6]
             Deferred = [int]$Matches[7]
             Failed = [int]$Matches[8]
+            InputSamples = if ($line -match ' input_samples=(\d+)') { [int]$Matches[1] }
+            MaxInputQueueMs = if ($line -match ' max_queue_ms=(\d+)') { [int]$Matches[1] }
+            MaxRenderUs = if ($line -match ' max_render_us=(\d+)') { [int]$Matches[1] }
         }
     }
 }
@@ -133,6 +136,9 @@ $presented = ($verified | Measure-Object Presented -Sum).Sum
     CapturedFramesPerSecond = if ($traceSeconds -gt 0) { [math]::Round($captured / $traceSeconds, 2) } else { $null }
     DeferredFrames = ($verified | Measure-Object Deferred -Sum).Sum
     FailedFrames = ($verified | Measure-Object Failed -Sum).Sum
+    InputSamples = if ($null -ne $verified[0].InputSamples) { ($verified | Measure-Object InputSamples -Sum).Sum }
+    MaxInputQueueMs = if ($verified | Where-Object InputSamples -GT 0) { ($verified | Measure-Object MaxInputQueueMs -Maximum).Maximum }
+    MaxRenderUs = if ($null -ne $verified[0].MaxRenderUs) { ($verified | Measure-Object MaxRenderUs -Maximum).Maximum }
     GpuCounterWindows = $gpuWindows.Count
     GpuSamples = $gpu.Count
     BusiestGpuEnginePercent = if ($gpu.Count) { [math]::Round(($gpu | Measure-Object -Average).Average, 3) } else { $null }

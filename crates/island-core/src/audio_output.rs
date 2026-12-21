@@ -48,6 +48,7 @@ impl AudioOutput {
 pub struct OutputPanel {
     pub devices: Vec<AudioOutput>,
     pub first: usize,
+    revision: u32,
     pub switching: bool,
     pub feedback: Option<(bool, String, f32)>,
 }
@@ -55,7 +56,17 @@ pub struct OutputPanel {
 impl OutputPanel {
     pub const PAGE_SIZE: usize = 2;
 
+    pub fn revision(&self) -> u32 { self.revision }
+
+    // Hit targets can outlive the current inventory during a deferred frame.
+    pub fn resolve(&self, index: usize, revision: u32) -> Option<&AudioOutput> {
+        if revision != self.revision || self.switching { return None; }
+        self.devices.get(index)
+    }
+
     pub fn update(&mut self, devices: Vec<AudioOutput>) {
+        if devices == self.devices { return; }
+        self.revision = self.revision.wrapping_add(1);
         let old = self.devices.iter().find(|d| d.is_default).map(|d| &d.id);
         let new = devices.iter().find(|d| d.is_default).map(|d| &d.id);
         if old != new || self.first >= devices.len() {
@@ -66,6 +77,7 @@ impl OutputPanel {
     }
 
     pub fn next_page(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
         self.first += Self::PAGE_SIZE;
         if self.first >= self.devices.len() {
             self.first = 0;
@@ -109,6 +121,20 @@ mod tests {
         assert_eq!(device.battery(&batteries), Some(32));
         device.container = Some(42);
         assert_eq!(device.battery(&batteries), None);
+    }
+
+    #[test]
+    fn stale_hit_cannot_switch_to_a_replacement_device() {
+        let mut panel = OutputPanel::default();
+        panel.update(vec![output(1), output(2), output(3)]);
+        let rendered = panel.revision();
+        panel.update(panel.devices.clone());
+        assert_eq!(panel.resolve(0, rendered), Some(&output(1)));
+        panel.update(vec![output(2), output(3), output(4)]);
+        assert!(panel.resolve(0, rendered).is_none());
+        let current = panel.revision();
+        panel.next_page();
+        assert!(panel.resolve(0, current).is_none());
     }
 
     #[test]

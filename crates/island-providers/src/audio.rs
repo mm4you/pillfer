@@ -22,7 +22,45 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows_core::{GUID, Interface, PWSTR};
+use windows_core::{GUID, Interface, PCWSTR, PWSTR};
+use windows::Win32::Media::Audio::{
+    DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl,
+};
+
+// In particular, the previous output can stay connected and keep yielding
+// silent loopback packets after an application changes the default device.
+#[windows_core::implement(IMMNotificationClient)]
+struct OutputWake(crossbeam_channel::Sender<()>);
+
+impl IMMNotificationClient_Impl for OutputWake_Impl {
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows_core::Result<()> {
+        if flow == eRender && role == eConsole {
+            let _ = self.0.try_send(());
+        }
+        Ok(())
+    }
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows_core::Result<()> { Ok(()) }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows_core::Result<()> { Ok(()) }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows_core::Result<()> { Ok(()) }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &windows::Win32::Foundation::PROPERTYKEY)
+        -> windows_core::Result<()> { Ok(()) }
+}
+
+struct OutputWatch(IMMDeviceEnumerator, IMMNotificationClient);
+
+impl OutputWatch {
+    fn attach(devices: &IMMDeviceEnumerator, wake: &crossbeam_channel::Sender<()>) -> windows_core::Result<Self> {
+        let callback: IMMNotificationClient = OutputWake(wake.clone()).into();
+        unsafe { devices.RegisterEndpointNotificationCallback(&callback)?; }
+        Ok(Self(devices.clone(), callback))
+    }
+}
+
+impl Drop for OutputWatch {
+    fn drop(&mut self) {
+        unsafe { let _ = self.0.UnregisterEndpointNotificationCallback(&self.1); }
+    }
+}
 
 // Keep COM callbacks nonblocking. The worker re-reads the current default
 // endpoint, so a queued event from disconnected headphones cannot set the HUD.
@@ -96,6 +134,7 @@ pub fn spawn_audio_workers(
 ) {
     // 1) CoreAudio master + per-app session controller thread
     let tx_core = event_tx.clone();
+    let (rebind, output_changes) = crossbeam_channel::bounded(1);
     std::thread::Builder::new()
         .name("aether-coreaudio".into())
         .spawn(move || {
@@ -112,6 +151,7 @@ pub fn spawn_audio_workers(
             let mut last_poll = Instant::now() - Duration::from_secs(5);
             let mut activity = ProviderActivity::Idle;
             let (wake, changes) = crossbeam_channel::bounded(1);
+            let _outputs = OutputWatch::attach(&enumerator, &wake).ok();
             let mut monitor = MasterMonitor::default();
             let mut last_vol = -1.0f32;
             let mut last_muted = false;
@@ -206,17 +246,25 @@ pub fn spawn_audio_workers(
                     }
                 }
                 if changed || poll {
+                    let had_endpoint = monitor.id.is_some();
                     match monitor.sample(&enumerator, &wake) {
                         Ok((volume, muted, same_output)) => {
-                            if !same_output || (volume - last_vol).abs() > 0.005 || muted != last_muted {
+                            if !same_output {
+                                inventory_at = Instant::now();
+                                let _ = rebind.try_send(());
+                            }
+                            if !same_output || (volume * 100.).round() != (last_vol * 100.).round() || muted != last_muted {
                                 last_vol = volume;
                                 last_muted = muted;
                                 let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
-                                    volume, muted, feedback: same_output && activity != ProviderActivity::Parked,
+                                    volume, muted, feedback: same_output,
                                 });
                             }
                         }
-                        Err(_) => monitor = MasterMonitor::default(),
+                        Err(_) => {
+                            if had_endpoint { let _ = rebind.try_send(()); }
+                            monitor = MasterMonitor::default();
+                        }
                     }
                 }
                 if poll {
@@ -252,7 +300,7 @@ pub fn spawn_audio_workers(
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            run_loopback_fft_loop(event_tx, spectrum);
+            run_loopback_fft_loop(event_tx, spectrum, output_changes);
         })
         .ok();
 }
@@ -348,7 +396,7 @@ fn read_app_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AppAudioSession> {
         };
         let volume = unsafe { simple.GetMasterVolume() }.unwrap_or(1.0);
         let muted = unsafe { simple.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-        let name = process_name(pid).unwrap_or_else(|| format!("PID {pid}"));
+        let name = process_name(pid).map(mixer_name).unwrap_or_else(|| format!("PID {pid}"));
         map.entry(pid).or_insert(AppAudioSession {
             pid,
             name,
@@ -390,6 +438,33 @@ fn set_app_session_volume(enumerator: &IMMDeviceEnumerator, target_pid: u32, vol
     }
 }
 
+fn mixer_name(process: String) -> String {
+    let lower = process.to_ascii_lowercase();
+    match lower.strip_suffix(".exe").unwrap_or(&lower) {
+        "msedge" => "Microsoft Edge",
+        "msedgewebview2" => "Edge WebView2",
+        "chrome" => "Google Chrome",
+        "firefox" => "Mozilla Firefox",
+        "brave" => "Brave",
+        "opera" => "Opera",
+        "coccoc" => "Cốc Cốc",
+        "spotify" => "Spotify",
+        "discord" => "Discord",
+        "vlc" => "VLC",
+        "ms-teams" | "teams" => "Microsoft Teams",
+        "wmplayer" => "Media Player",
+        "applemusic" => "Apple Music",
+        _ => return process,
+    }.into()
+}
+
+#[test]
+fn mixer_uses_exact_app_names() {
+    assert_eq!(mixer_name("msedge".into()), "Microsoft Edge");
+    assert_eq!(mixer_name("CHROME.EXE".into()), "Google Chrome");
+    assert_eq!(mixer_name("MyEdgePlayer".into()), "MyEdgePlayer");
+}
+
 pub fn process_name(pid: u32) -> Option<String> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
     let mut buf = [0u16; 260];
@@ -406,7 +481,7 @@ pub fn process_name(pid: u32) -> Option<String> {
     Some(file.strip_suffix(".exe").unwrap_or(file).to_string())
 }
 
-fn run_loopback_fft_loop(event_tx: crate::snapshots::Publisher, spectrum: Receiver<bool>) {
+fn run_loopback_fft_loop(event_tx: crate::snapshots::Publisher, spectrum: Receiver<bool>, output_changes: Receiver<()>) {
     let Ok(enumerator): windows_core::Result<IMMDeviceEnumerator> =
         (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
     else {
@@ -438,6 +513,8 @@ fn run_loopback_fft_loop(event_tx: crate::snapshots::Publisher, spectrum: Receiv
         let mut ring_pos = 0usize;
         ring.fill(0.0);
         let mut smoothed = [0.0f32; 24];
+        // Opening the default device already handles earlier changes.
+        let _ = output_changes.try_recv();
         let Some((client, capture, sample_rate, channels, is_float)) = init_loopback(&enumerator)
         else {
             std::thread::sleep(Duration::from_millis(500));
@@ -448,7 +525,12 @@ fn run_loopback_fft_loop(event_tx: crate::snapshots::Publisher, spectrum: Receiv
             continue;
         }
 
+        let mut switched = false;
         'capture: while enabled {
+            if output_changes.try_recv().is_ok() {
+                switched = true;
+                break;
+            }
             let mut got_audio = false;
             loop {
                 let mut ptr: *mut u8 = std::ptr::null_mut();
@@ -525,7 +607,7 @@ fn run_loopback_fft_loop(event_tx: crate::snapshots::Publisher, spectrum: Receiv
 
         let _ = unsafe { client.Stop() };
         let _ = event_tx.send(IslandEvent::SpectrumUpdated([0.0; 24]));
-        if enabled {
+        if enabled && !switched {
             // Device invalidated. Back off before reopening the default endpoint.
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -568,6 +650,22 @@ mod activity_tests {
     use super::*;
 
     #[test]
+    fn default_output_wakes_only_for_the_render_console_role() -> windows_core::Result<()> {
+        let (wake, changes) = crossbeam_channel::bounded(1);
+        let callback: IMMNotificationClient = OutputWake(wake).into();
+        unsafe {
+            callback.OnDefaultDeviceChanged(eCapture, eConsole, PCWSTR::null())?;
+            callback.OnDefaultDeviceChanged(eRender, windows::Win32::Media::Audio::eCommunications, PCWSTR::null())?;
+            assert!(changes.is_empty());
+            for _ in 0..128 {
+                callback.OnDefaultDeviceChanged(eRender, eConsole, PCWSTR::null())?;
+            }
+        }
+        assert_eq!(changes.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn repeated_volume_callbacks_only_queue_one_refresh() {
         let (wake, changes) = crossbeam_channel::bounded(1);
         let callback: IAudioEndpointVolumeCallback = VolumeWake(wake).into();
@@ -588,6 +686,7 @@ mod activity_tests {
         let devices = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
         let (wake, _changes) = crossbeam_channel::bounded(1);
         for _ in 0..3 {
+            let _outputs = OutputWatch::attach(&devices, &wake)?;
             let mut monitor = MasterMonitor::default();
             let (volume, _, feedback) = monitor.sample(&devices, &wake)?;
             assert!(!feedback && (0.0..=1.0).contains(&volume));

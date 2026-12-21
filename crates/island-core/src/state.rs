@@ -84,6 +84,14 @@ pub struct ClipImage {
 }
 
 #[derive(Debug, Clone)]
+pub struct QrView {
+    pub dark: Vec<bool>,
+    pub width: usize,
+    pub label: String,
+    pub file: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ClipEntry {
     pub id: u64,
     pub preview: String,

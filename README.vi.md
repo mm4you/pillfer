@@ -41,6 +41,13 @@ Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có th
 
 ## Dùng nhanh
 
+- Rê chuột lên Đảo để xem CPU, GPU, RAM và mở thẳng Âm thanh, Camera, Clipboard hoặc Cài đặt. Vào **Hệ thống → Tùy chỉnh → Thanh tiện ích** để kéo đổi thứ tự, ghim hoặc bỏ ghim. Bỏ ghim tất cả để ẩn thanh.
+- Bấm **Alt + Space** để tìm nhanh. Có thể bôi đen và sửa chữ ngay trong ô tìm kiếm như khi nhập Ghi chú.
+- Bấm chuột phải vào biểu tượng ở khay rồi chọn **Tất cả tùy chọn** để xem các nhóm cài đặt.
+- Mặc định Pillfer ẩn Agent, dừng theo dõi phiên lập trình và không mở cổng duyệt quyền. Để dùng lại, thoát Pillfer, đặt `agent_enabled = true` ở đầu tệp `%APPDATA%\Pillfer\config.toml` hoặc sửa dòng đã có rồi mở lại ứng dụng.
+
+Khi rảnh, Đảo hiện giờ kèm mức pin và trạng thái sạc. Máy không có pin sẽ hiện ngày/tháng bên cạnh giờ. Khi bạn chỉnh âm lượng lúc nghe nhạc, Đảo tạm hiện mức âm trong 1,4 giây rồi trở về bài đang phát.
+
 | Bạn muốn | Cách làm |
 |---|---|
 | Tìm công cụ hoặc ứng dụng | Nhấn **Alt + Space**, gõ `ke file`, `tập trung` hoặc tên ứng dụng. Dùng ↑ ↓ để chọn, Enter để chạy, Esc để đóng. |
@@ -49,12 +56,12 @@ Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có th
 | Giữ file để dùng sau | Vào **Công cụ → Kệ file → Thêm file**. Chọn **Chép** rồi dán vào ứng dụng đích. Dọn kệ chỉ bỏ mục khỏi danh sách, file gốc vẫn còn. |
 | Dùng lại ảnh hoặc văn bản vừa sao chép | Mở **Công cụ → Clipboard**, chọn dòng cần chép, sau đó dán bằng Ctrl + V. |
 | Phần cứng | Trong **Hệ thống**, xem CPU, GPU, RAM, mạng và dung lượng từng ổ. Dấu — xuất hiện khi chưa có số đo. Đóng bảng để dừng lấy mẫu. |
-| Photo Booth | Mở **Công cụ**, chọn biểu tượng máy ảnh bên cạnh **Tập trung**, chọn màu rồi bấm **Chụp ảnh**. Chọn **Chụp lại** hoặc **Lưu ảnh** để ghi PNG vào thư mục **Ảnh → Pillfer**. |
+| Photo Booth | Mở **Công cụ**, chọn biểu tượng máy ảnh bên cạnh **Tập trung**, chọn màu rồi bấm **Chụp ảnh**. Chọn **Chép ảnh** để dán ngay hoặc **Lưu ảnh** để ghi PNG vào thư mục **Ảnh → Pillfer**. |
 | Tập trung | Mở **Công cụ → Tập trung**, chọn 15, 25 hoặc 45 phút rồi bấm **Bắt đầu**. |
 
-Khi mở Camera, Windows có thể hỏi quyền dùng webcam. Photo Booth chỉ yêu cầu hình ảnh. Khung xem trước được lật ngang như gương và ảnh lưu giữ đúng chiều cùng màu đã chọn. Chụp ảnh, rời Camera hoặc thu Đảo sẽ dừng phiên camera. Hãy lưu ảnh trước khi rời khung xem lại.
+Khi mở Camera, Windows có thể hỏi quyền dùng webcam. Photo Booth chỉ yêu cầu hình ảnh. Khung xem trước được lật ngang như gương và ảnh lưu giữ đúng chiều cùng màu đã chọn. Chụp ảnh, rời Camera hoặc thu Đảo sẽ dừng phiên camera. Sau khi bấm **Lưu ảnh**, chọn **Mở ảnh** để xem PNG hoặc **Chép file** rồi nhấn Ctrl + V ở nơi muốn gửi. Nếu thu Đảo trong lúc lưu, hãy vào lại Camera để mở ảnh gần nhất hoặc chép file. Trong cùng phiên, chỉ đường dẫn ảnh đã lưu được giữ lại. Bấm **Chụp lại** để bật webcam. Ảnh chưa lưu sẽ mất khi bạn rời khung xem lại.
 
-Kệ file giữ tối đa 12 mục và Clipboard giữ tối đa 18 mục trong RAM, gồm tối đa 6 ảnh với tổng dữ liệu ảnh gốc tối đa 64 MiB. Ảnh có hình xem trước và kích thước để dễ chọn. Dùng con lăn hoặc hai mũi tên ở cuối danh sách để lật trang. Cuộn trong **Công cụ** không đổi âm lượng. Nếu phím tắt đã được ứng dụng khác sử dụng, mở bảng lệnh hoặc quét chữ từ menu khay.
+Kệ file giữ tối đa 12 mục và Clipboard giữ tối đa 18 mục trong RAM, gồm tối đa 6 ảnh với tổng dung lượng vùng đệm và ảnh thu nhỏ tối đa 64 MiB. Ảnh có hình xem trước và kích thước để dễ chọn. Dùng con lăn hoặc hai mũi tên ở cuối danh sách để lật trang. Cuộn trong **Công cụ** không đổi âm lượng. Nếu phím tắt đã được ứng dụng khác sử dụng, mở bảng lệnh hoặc quét chữ từ menu khay.
 
 ## Ghi chú và việc cần làm
 
@@ -81,7 +88,7 @@ Mở **Hệ thống** hoặc nhấn **Alt + Space**, tìm `tat mic`, `chống ng
 
 ## Âm thanh và thông báo
 
-Trong **Âm lượng**, chọn tên loa hoặc tai nghe ở đầu bảng để đổi đầu ra mặc định của Windows. Nếu có nhiều thiết bị, dùng nút chuyển trang. Pin tai nghe chỉ hiện khi Pillfer xác định được thiết bị tương ứng.
+Trong **Âm lượng**, chọn tên loa hoặc tai nghe ở đầu bảng để đổi đầu ra mặc định của Windows. Biểu tượng phân biệt loa, tai nghe, Bluetooth, màn hình HDMI và thiết bị khác. Chấm xanh đánh dấu đầu ra đang dùng. Nếu có nhiều thiết bị, dùng nút chuyển trang. Pin tai nghe chỉ hiện khi Pillfer xác định được thiết bị tương ứng.
 
 Gói EXE và ZIP của bản alpha chưa hỗ trợ đọc thông báo Windows. Tính năng này mặc định tắt. Trên bản MSIX đã cài đặt, bấm chuột phải biểu tượng khay, chọn **Hiện thông báo Windows** và cho phép truy cập nếu muốn. Rê chuột lên thông báo để đọc lâu hơn. Bấm nội dung để mở ứng dụng gửi hoặc bấm dấu × để bỏ qua.
 
@@ -95,7 +102,11 @@ Có thể lọc theo tên ứng dụng trong `config.toml` rồi mở lại Pill
 
 Mặc định, danh sách chỉ tồn tại trong phiên hiện tại. Bật **Ghi nhớ** ở cuối kệ để lưu đường dẫn vào `%APPDATA%\Pillfer\shelf.json`. Khi mở lại, Pillfer bỏ qua file không còn ở vị trí cũ. Tắt **Ghi nhớ** để xóa danh sách đã lưu. Thao tác này không xóa file gốc.
 
-Chọn các tệp cần dùng rồi bấm **Chép đường dẫn** để sao chép mỗi đường dẫn trên một dòng. Khi chọn một tệp, **Mở thư mục** mở thư mục chứa tệp trong Explorer. **Nén ZIP** xử lý các tệp đã chọn ở chế độ nền, lưu ZIP cạnh tệp đứng đầu trong nhóm chọn và giữ nguyên các tệp gốc.
+Chọn các tệp cần dùng rồi bấm **Chép đường dẫn** để sao chép mỗi đường dẫn trên một dòng. Khi chọn một tệp, **Mở thư mục** mở thư mục chứa tệp trong Explorer. **Nén ZIP** xử lý các tệp đã chọn ở chế độ nền, lưu ZIP cạnh tệp đứng đầu trong nhóm chọn và giữ nguyên các tệp gốc. File ZIP được thêm vào Kệ để bạn kéo sang ứng dụng khác, chép hoặc gửi bằng QR.
+
+Khi chọn một ảnh PNG, JPG hoặc WebP, chọn **PNG**, **JPG 82%**, **WebP** hoặc **Thu 50%**. Bản thu nhỏ có chiều rộng và chiều cao bằng một nửa, lưu dạng PNG. JPG dùng nền trắng cho phần trong suốt. Pillfer lưu bản mới cạnh ảnh gốc và thêm vào đầu Kệ file.
+
+Để gửi một file sang điện thoại, kết nối hai máy cùng mạng nội bộ đáng tin cậy vì file được truyền qua HTTP không mã hóa, chọn file rồi bấm **QR**. Quét mã khi bảng đang mở. Ai có liên kết và truy cập được máy qua mạng đó đều có thể tải file. Liên kết đóng khi bạn rời bảng, khi địa chỉ IPv4 của đường mạng mặc định thay đổi hoặc sau 5 phút. Trong Clipboard, nút **QR** mã hóa trực tiếp văn bản hoặc URL tối đa 512 byte.
 
 ## Tab Hệ thống
 
@@ -108,6 +119,16 @@ Chọn các tệp cần dùng rồi bấm **Chép đường dẫn** để sao ch
 
 Cài đặt nằm trong `%APPDATA%\Pillfer\config.toml`. Để chỉnh bản dịch, đặt tệp `vi.toml` hoặc `en.toml` trong `%APPDATA%\Pillfer\locales`. Tham khảo [các chuỗi tiếng Việt](https://github.com/mm4you/pillfer/blob/main/locales/vi.toml) và giữ nguyên các tham số trong ngoặc nhọn. Chuyển ngôn ngữ rồi chuyển lại để nạp thay đổi.
 
+Trong **Hệ thống → Tùy chỉnh**, chọn Pha lê, Đêm, Sương hoặc Hổ phách. Kéo thanh Khúc xạ và Độ rộng, chọn thời lượng tập trung hoặc bật Theo chuột. Bấm nút Lệnh để đổi giữa Alt + Space và Ctrl + Alt + Space. Quét chữ có hai lựa chọn Ctrl + Shift + O và Ctrl + Alt + O. Nếu tổ hợp mới bị chiếm, Pillfer giữ phím đang dùng.
+
+Nhấp phải biểu tượng khay để mở menu nhanh. Dùng ↑ ↓ để chọn, Enter để thực hiện, ← → để đổi hình dạng hoặc chất liệu và Esc để đóng. **Tất cả tùy chọn** mở các nhóm lệnh ngay trong bảng.
+
+## Thời tiết và lịch họp
+
+Trong config.toml, đặt `weather_coordinates = [10.78, 106.70]` với vĩ độ và kinh độ bạn chọn. Pillfer gửi cặp tọa độ này tới [Open-Meteo](https://open-meteo.com/en/docs) và cập nhật nhiệt độ, tình trạng thời tiết trong Hệ thống mỗi 30 phút.
+
+Đặt `calendar_file = 'C:\Calendar\work.ics'` rồi mở lại Pillfer. Ứng dụng đọc lịch cục bộ tối đa 4 MiB mỗi 30 giây. Trong 15 phút trước giờ họp, bấm thông báo để mở liên kết HTTPS nếu có. Lịch cần ghi từng lần họp bằng DTSTART, gồm giờ địa phương, UTC hoặc múi giờ IANA. Với lịch lặp, xuất các lần họp riêng.
+
 ## Cập nhật Pillfer
 
 Mở **Hệ thống** hoặc menu khay để kiểm tra bản mới. Theo mặc định, bạn chọn **Cập nhật và khởi động lại** để áp dụng bản đã xác minh.
@@ -115,6 +136,8 @@ Mở **Hệ thống** hoặc menu khay để kiểm tra bản mới. Theo mặc 
 Nếu muốn tải sẵn và tự áp dụng ở lần mở tiếp theo, đóng Pillfer rồi đặt `download_updates_in_background = true` trong `%APPDATA%\Pillfer\config.toml`.
 
 ## Chạy bản phát triển từ mã nguồn
+
+Để chạy bộ kiểm thử mở rộng, tạm dừng nhạc rồi dùng `powershell.exe -NoProfile -File scripts/test-windows.ps1`. Script tạo một phiên media tạm có ảnh bìa. Thêm `-ArtworkChanges 32` để đo bộ nhớ khi đổi ảnh. Các bài này cần thiết bị và mạng.
 
 Sau khi cài Rust và công cụ biên dịch C++ cho Windows, chạy trong thư mục dự án bằng PowerShell.
 

@@ -3,6 +3,9 @@ pub mod booth;
 mod audio_output;
 mod lookup;
 mod snapshots;
+pub mod share;
+mod weather;
+mod shelf_image;
 mod shelf_zip;
 pub use snapshots::Snapshots;
 pub mod agents;
@@ -25,7 +28,7 @@ pub struct ProviderHandles {
     pub updates: updater::UpdateChecks,
 }
 
-pub fn start_all_providers(hook_port: u16, event_tx: Sender<IslandEvent>) -> ProviderHandles {
+pub fn start_all_providers(config: &island_core::Config, event_tx: Sender<IslandEvent>) -> ProviderHandles {
     let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded::<IslandCommand>();
     let (media_tx, media_rx) = crossbeam_channel::unbounded::<IslandCommand>();
     let (audio_tx, audio_rx) = crossbeam_channel::unbounded::<IslandCommand>();
@@ -52,7 +55,10 @@ pub fn start_all_providers(hook_port: u16, event_tx: Sender<IslandEvent>) -> Pro
     audio::spawn_audio_workers(publisher.clone(), audio_rx, fft_rx);
     system::spawn_system_watcher(event_tx.clone(), system_rx);
     clipboard::spawn_clipboard_watcher(publisher);
-    agents::spawn_agent_workers(hook_port, event_tx.clone(), agent_rx);
+    weather::start(config, event_tx.clone(), rt.handle());
+    if config.agent_enabled {
+        agents::spawn_agent_workers(config.hook_port, event_tx.clone(), agent_rx);
+    }
     spawn_misc_worker(event_tx, misc_rx, rt.handle().clone());
 
     // Command router owning the Tokio runtime alive
@@ -71,8 +77,7 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>,
     std::thread::Builder::new()
         .name("pillfer-misc-cmd".into())
         .spawn(move || {
-            let init_b = brightness::query_brightness();
-            let _ = event_tx.send(IslandEvent::BrightnessUpdated(init_b));
+            let levels = brightness::start(&rt, event_tx.clone());
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     IslandCommand::Lookup(id, request) => {
@@ -81,9 +86,12 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>,
                             let _ = tx.send(IslandEvent::LookupResult(id, lookup::run(request).await));
                         });
                     }
-                    IslandCommand::SetBrightness(lvl) => {
-                        let st = brightness::set_brightness(lvl);
-                        let _ = event_tx.send(IslandEvent::BrightnessUpdated(st));
+                    IslandCommand::SetBrightness(revision, lvl) => {
+                        levels.send_replace((revision, lvl));
+                    }
+                    IslandCommand::CopyPhoto(frame) => {
+                        let result = clipboard::write_camera_photo(&frame);
+                        let _ = event_tx.send(IslandEvent::ClipboardWritten(result.is_ok()));
                     }
                     IslandCommand::CopyImage(image) => {
                         let result = clipboard::write_clipboard_image(&image);
@@ -97,6 +105,14 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>,
                         let result = clipboard::write_clipboard_files(&paths);
                         let _ = event_tx.send(IslandEvent::ClipboardWritten(result.is_ok()));
                     }
+                    IslandCommand::ExportImage(path, action) => {
+                        let tx = event_tx.clone();
+                        rt.spawn_blocking(move || {
+                            let result = shelf_image::export(std::path::Path::new(&path), action)
+                                .map_err(|_| ());
+                            let _ = tx.send(IslandEvent::ImageExported(result));
+                        });
+                    }
                     IslandCommand::ZipShelfFiles(paths) => {
                         let tx = event_tx.clone();
                         rt.spawn_blocking(move || {
@@ -105,22 +121,6 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>,
                             });
                             let _ = tx.send(IslandEvent::ShelfArchiveFinished(result));
                         });
-                    }
-                    IslandCommand::OpenShelfFolder(path) => {
-                        use std::os::windows::ffi::OsStrExt;
-                        use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-                        use windows::core::{PCWSTR, w};
-                        if !path.is_dir() {
-                            let _ = event_tx.send(IslandEvent::ShelfFolderOpenFailed);
-                            continue;
-                        }
-                        let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-                        let result = unsafe {
-                            ShellExecuteW(None, w!("open"), PCWSTR(path.as_ptr()), None, None, SW_SHOWNORMAL)
-                        };
-                        if result.0 as isize <= 32 {
-                            let _ = event_tx.send(IslandEvent::ShelfFolderOpenFailed);
-                        }
                     }
                     IslandCommand::RunOcrRect { x, y, w, h } => {
                         ocr::spawn_region_ocr(x, y, w, h, event_tx.clone());
@@ -171,12 +171,13 @@ fn route_commands(
             IslandCommand::AnswerPermission { .. } => {
                 let _ = agent_tx.send(cmd);
             }
-            IslandCommand::SetBrightness(_)
+            IslandCommand::SetBrightness(..)
             | IslandCommand::CopyImage(_)
+            | IslandCommand::CopyPhoto(_)
             | IslandCommand::Lookup(_, _)
             | IslandCommand::CopyText(_)
             | IslandCommand::CopyFiles(_)
-            | IslandCommand::OpenShelfFolder(_)
+            | IslandCommand::ExportImage(_, _)
             | IslandCommand::ZipShelfFiles(_)
             | IslandCommand::RunOcrRect { .. }
             | IslandCommand::SetStartup(_) => {

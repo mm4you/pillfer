@@ -2,12 +2,15 @@ use crate::monitors::{self, Display};
 use anyhow::Result;
 use island_core::{Config, MaterialMode, ShapeMode};
 use island_core::i18n::Locale;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
+    OpenNotes,
+    OpenCamera,
+    Theme(island_core::config::Theme),
     OpenPalette,
     TriggerOcr,
     Shape(ShapeMode),
@@ -37,6 +40,7 @@ pub enum TrayAction {
 
 pub struct TrayController {
     tray: TrayIcon,
+    popup: Option<crate::tray_flyout::Popup>,
     items: TrayItems,
     caffeine: Option<u16>,
 }
@@ -48,7 +52,7 @@ struct TrayItems {
 }
 
 impl TrayItems {
-    fn build(locale: &Locale, displays: &[Display]) -> Result<(Menu, Self)> {
+    fn build(cfg: &Config, locale: &Locale, displays: &[Display]) -> Result<(Menu, Self)> {
         use TrayAction::*;
         let menu = Menu::new();
         let mut items = Self::default();
@@ -56,15 +60,29 @@ impl TrayItems {
         menu.append(&MenuItem::new(concat!("Pillfer v", env!("CARGO_PKG_VERSION")), false, None))?;
         divider()?;
         for (key, action, mods, code) in [
-            ("tray_palette", OpenPalette, Modifiers::ALT, Code::Space),
-            ("tray_ocr", TriggerOcr, Modifiers::CONTROL | Modifiers::SHIFT, Code::KeyO),
+            ("tray_palette", OpenPalette, if cfg.alternate_palette { Modifiers::CONTROL | Modifiers::ALT } else { Modifiers::ALT }, Code::Space),
+            ("tray_ocr", TriggerOcr, if cfg.alternate_ocr { Modifiers::CONTROL | Modifiers::ALT } else { Modifiers::CONTROL | Modifiers::SHIFT }, Code::KeyO),
         ] {
             let shortcut = Accelerator::new(Some(mods), code);
-            let item = MenuItem::new(locale.t(key), true, Some(shortcut));
+            let item = IconMenuItem::new(locale.t(key), true, action_icon(action), Some(shortcut));
+            items.actions.push((item.id().clone(), action));
+            menu.append(&item)?;
+        }
+        for (key, action) in [("notes", OpenNotes), ("camera", OpenCamera)] {
+            let shortcut = (action == OpenNotes && cfg.notes_hotkey)
+                .then(|| Accelerator::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyN));
+            let item = IconMenuItem::new(locale.t(key), true, action_icon(action), shortcut);
             items.actions.push((item.id().clone(), action));
             menu.append(&item)?;
         }
         divider()?;
+        let themes = Submenu::new(locale.t("customize"), true);
+        for theme in island_core::config::Theme::ALL {
+            let item = CheckMenuItem::new(locale.t(theme.key()), true, false, None);
+            themes.append(&item)?;
+            items.checks.push((item, Theme(theme)));
+        }
+        menu.append(&themes)?;
         for (key, choices) in [
             ("tray_shape", [("pill", Shape(ShapeMode::FloatingPill)), ("notch", Shape(ShapeMode::MacBookNotch))]),
             ("tray_material", [("glass", Material(MaterialMode::LiquidGlass)), ("obsidian", Material(MaterialMode::Obsidian))]),
@@ -142,7 +160,7 @@ impl TrayItems {
             ("tray_demo_perm", DemoPermission),
             ("tray_quit", Quit),
         ] {
-            if !cfg!(debug_assertions) && matches!(action, DemoSplit | DemoPermission) {
+            if (!cfg!(debug_assertions) || !cfg.agent_enabled) && matches!(action, DemoSplit | DemoPermission) {
                 continue;
             }
             if action == Quit {
@@ -158,19 +176,20 @@ impl TrayItems {
 
 impl TrayController {
     pub fn new(cfg: &Config, locale: &Locale, displays: &[Display]) -> Result<Self> {
-        let (menu, items) = TrayItems::build(locale, displays)?;
+        let (menu, items) = TrayItems::build(cfg, locale, displays)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_right_click(false)
             .with_tooltip("Pillfer")
             .with_icon(build_pill_icon()?)
             .build()?;
-        let controller = Self { tray, items, caffeine: None };
+        let controller = Self { tray, items, popup: None, caffeine: None };
         controller.sync_labels(cfg, displays);
         Ok(controller)
     }
 
     pub fn rebuild(&mut self, cfg: &Config, locale: &Locale, displays: &[Display]) -> Result<()> {
-        let (menu, items) = TrayItems::build(locale, displays)?;
+        let (menu, items) = TrayItems::build(cfg, locale, displays)?;
         self.tray.set_menu(Some(Box::new(menu)));
         self.items = items;
         self.sync_labels(cfg, displays);
@@ -181,6 +200,7 @@ impl TrayController {
         use TrayAction::*;
         for (item, action) in &self.items.checks {
             item.set_checked(match *action {
+                Theme(value) => cfg.theme == value,
                 Shape(value) => cfg.shape_mode == value,
                 Material(value) => cfg.material_mode == value,
                 LiveCapture(value) => cfg.live_backdrop_capture == value,
@@ -211,11 +231,61 @@ impl TrayController {
         }
     }
 
+    pub fn input(&mut self, msg: &windows::Win32::UI::WindowsAndMessaging::MSG, cfg: &Config) -> bool {
+        self.popup.as_mut().is_some_and(|popup| popup.input(msg, cfg))
+    }
+
+    pub fn close_popup(&mut self) { self.popup = None; }
+
+    pub fn popup_open(&self) -> bool { self.popup.is_some() }
+
+    pub fn handle_popup(&mut self, cfg: &Config, locale: &Locale, update: bool, displays: &[Display]) -> Option<TrayAction> {
+        use tray_icon::{TrayIconEvent, MouseButton, MouseButtonState};
+        use windows::Win32::Foundation::POINT;
+        for event in TrayIconEvent::receiver().try_iter().take(64) {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Right, button_state: MouseButtonState::Up, position, ..
+            } = event {
+                let point = POINT { x: position.x as i32, y: position.y as i32 };
+                self.popup = crate::tray_flyout::Popup::new(point, cfg, update).ok();
+                if self.popup.is_none() { self.tray.show_menu(); }
+            }
+        }
+        let popup = self.popup.as_mut()?;
+        let action = popup.action.take();
+        // Repaint after the caller applies the action to the configuration.
+        let fallback = action.is_none() && !popup.close && popup.tick(cfg, locale, displays, self.caffeine).is_err();
+        if fallback || popup.close {
+            self.popup = None;
+            if fallback { self.tray.show_menu(); }
+        }
+        action
+    }
+
     pub fn poll_action(&self) -> Option<TrayAction> {
         let id = MenuEvent::receiver().try_recv().ok()?.id;
         self.items.actions.iter().find(|(key, _)| *key == id).map(|(_, action)| *action)
             .or_else(|| self.items.checks.iter().find(|(item, _)| item.id() == &id).map(|(_, action)| *action))
     }
+}
+
+fn action_icon(action: TrayAction) -> Option<tray_icon::menu::Icon> {
+    // 16-pixel monochrome masks for the native Windows menu.
+    let rows: [u16; 16] = match action {
+        TrayAction::OpenPalette => [0,0,0x1ff8,0x2004,0x4002,0x5102,0x4882,0x4442,0x4882,0x51f2,0x4002,0x2004,0x1ff8,0,0,0],
+        TrayAction::TriggerOcr => [0,0x3c3c,0x4002,0x4002,0x4ff2,0,0x0fc0,0,0x0ff0,0,0x4f82,0x4002,0x4002,0x3c3c,0,0],
+        TrayAction::OpenNotes => [0,0x3ffc,0x4002,0x4002,0x4ff2,0x4002,0x4ff2,0x4002,0x4e02,0x4002,0x403e,0x4024,0x4028,0x4030,0x3fe0,0],
+        TrayAction::OpenCamera => [0,0x03c0,0x0420,0x381c,0x4002,0x4182,0x4242,0x4422,0x4422,0x4242,0x4182,0x4002,0x4002,0x3ffc,0,0],
+        _ => return None,
+    };
+    let mut pixels = Vec::with_capacity(1024);
+    for row in rows {
+        for x in 0..16 {
+            let alpha = if row & (0x8000 >> x) == 0 { 0 } else { 255 };
+            pixels.extend_from_slice(&[103, 110, 120, alpha]);
+        }
+    }
+    tray_icon::menu::Icon::from_rgba(pixels, 16, 16).ok()
 }
 
 fn build_pill_icon() -> Result<Icon> {
@@ -225,27 +295,15 @@ fn build_pill_icon() -> Result<Icon> {
         for x in 0..size {
             let px = x as f32 + 0.5 - 16.0;
             let py = y as f32 + 0.5 - 16.0;
-            // Pitch-black Pillfer capsule (28x15, r=7.5) with crisp left white dot
-            let hx = 14.0f32;
-            let hy = 7.5f32;
-            let r = 7.5f32;
-            let qx = px.abs() - hx + r;
-            let qy = py.abs() - hy + r;
-            let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - r;
-            if d <= 0.8 {
-                let cov = ((-d + 0.6).clamp(0.0, 1.2) / 1.2).clamp(0.0, 1.0);
-                let rim = (1.0 - (d + 0.7).abs() / 1.0).clamp(0.0, 1.0);
-                let dot_dist = ((px + 7.5).powi(2) + py.powi(2)).sqrt();
-                let dot = ((2.4 - dot_dist) / 1.0).clamp(0.0, 1.0);
-                let idx = (y * size + x) * 4;
-                let base_r = 12.0 + rim * 64.0;
-                let base_g = 13.0 + rim * 68.0;
-                let base_b = 16.0 + rim * 76.0;
-                rgba[idx] = (base_r * (1.0 - dot) + 252.0 * dot).min(255.0) as u8;
-                rgba[idx + 1] = (base_g * (1.0 - dot) + 252.0 * dot).min(255.0) as u8;
-                rgba[idx + 2] = (base_b * (1.0 - dot) + 255.0 * dot).min(255.0) as u8;
-                rgba[idx + 3] = (cov * 255.0) as u8;
-            }
+            // Match the 32px app icon. A neutral rim keeps the black pill visible on dark taskbars.
+            let dx = (px.abs() - 7.0).max(0.0);
+            let distance = dx.hypot(py);
+            let coverage = (8.5 - distance).clamp(0.0, 1.0);
+            let rim = (distance - 6.5).clamp(0.0, 1.0);
+            let dot = (3.5 - (px + 7.0).hypot(py)).clamp(0.0, 1.0);
+            let shade = (153.0 * rim + 255.0 * dot).round() as u8;
+            let idx = (y * size + x) * 4;
+            rgba[idx..idx + 4].copy_from_slice(&[shade, shade, shade, (coverage * 255.0).round() as u8]);
         }
     }
     Ok(Icon::from_rgba(rgba, size as u32, size as u32)?)

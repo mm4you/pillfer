@@ -3,6 +3,118 @@ use super::*;
 use windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS;
 
 impl UiPass {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_editor(&self, ctx: &DrawContext<'_>, snap: &UiSnapshot<'_>, alpha: f32,
+        x: f32, top: f32, end: f32, zones: &mut Vec<HitZone>) {
+        let notes = snap.notes;
+        let palette = snap.tools_sub == ToolsSubTab::Palette;
+        let ink = color(0.98, 0.99, 1., alpha);
+        let soft = color(0.84, 0.91, 1., 0.75 * alpha);
+        fill_round_rect(
+            ctx,
+            x,
+            top,
+            end,
+            top + 24.,
+            8.,
+            color(0., 0., 0., 0.24 * alpha),
+        );
+        zones.push(HitZone {
+            id: HitZoneId::NoteInput,
+            left: x,
+            top,
+            right: end,
+            bottom: top + 24.,
+        });
+        let mut rect = D2D_RECT_F {
+            left: x + 6.,
+            top,
+            right: end - 6.,
+            bottom: top + 24.,
+        };
+        let (line, caret) = snap.note_preview.unwrap_or_else(|| {
+            if palette { return (&snap.palette.query, snap.note_selection.1); }
+            (
+                notes.draft.as_str(),
+                notes.draft[..notes.cursor()].encode_utf16().count() as u32,
+            )
+        });
+        if line.is_empty() {
+            if snap.note_focused {
+                fill_round_rect(ctx, rect.left, top + 5., rect.left + 1., top + 19., 0., ink);
+                rect.left += 4.;
+            }
+            draw_text(ctx, snap.locale.t(if palette { "search" } else { "note_hint" }), &self.font_small, rect, soft);
+        } else if let Some(layout) = ctx.layout(line, &self.font_small, 16000., 24.) {
+            let mut hit = DWRITE_HIT_TEST_METRICS::default();
+            let (mut cx, mut cy) = (0., 0.);
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe {
+                let _ = layout.HitTestTextPosition(caret, false, &mut cx, &mut cy, &mut hit);
+                let _ = layout.GetMetrics(&mut metrics);
+            }
+            let width = (rect.right - rect.left - 2.).max(1.);
+            let offset = self.note_scroll.get().clamp(cx - width, cx).clamp(
+                0.,
+                (metrics.widthIncludingTrailingWhitespace - width).max(0.),
+            );
+            self.note_scroll.set(offset);
+            let origin = rect.left - offset;
+            unsafe {
+                ctx.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            }
+            let (start, end) = snap.note_selection;
+            if snap.note_focused && snap.note_preview.is_none() && start < end {
+                let mut spans = [DWRITE_HIT_TEST_METRICS::default(); 16];
+                let mut count = 0;
+                unsafe {
+                    let _ = layout.HitTestTextRange(
+                        start,
+                        end - start,
+                        origin,
+                        top,
+                        Some(&mut spans),
+                        &mut count,
+                    );
+                }
+                for span in spans.iter().take(count as usize) {
+                    fill_round_rect(
+                        ctx,
+                        span.left,
+                        top + 3.,
+                        span.left + span.width,
+                        top + 21.,
+                        0.,
+                        color(0.26, 0.65, 1., 0.42 * alpha),
+                    );
+                }
+            }
+            unsafe {
+                ctx.DrawTextLayout(
+                    Vector2 { X: origin, Y: top },
+                    &layout,
+                    brush(ctx, ink),
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
+            if snap.note_focused {
+                fill_round_rect(
+                    ctx,
+                    origin + cx,
+                    top + 5.,
+                    origin + cx + 1.,
+                    top + 19.,
+                    0.,
+                    ink,
+                );
+            }
+            unsafe {
+                ctx.PopAxisAlignedClip();
+            }
+            self.note_line.replace(Some((layout, origin)));
+        }
+    }
+
     // DirectWrite and the Windows edit both address positions in UTF-16 units.
     pub(crate) fn note_position(&self, x: f32) -> u32 {
         let line = self.note_line.borrow();
@@ -93,108 +205,7 @@ impl UiPass {
         );
         let x = left + 69.;
         let end = right - 53.;
-        fill_round_rect(
-            ctx,
-            x,
-            top,
-            end,
-            top + 24.,
-            8.,
-            color(0., 0., 0., 0.24 * alpha),
-        );
-        zones.push(HitZone {
-            id: HitZoneId::NoteInput,
-            left: x,
-            top,
-            right: end,
-            bottom: top + 24.,
-        });
-        let mut rect = D2D_RECT_F {
-            left: x + 6.,
-            top,
-            right: end - 6.,
-            bottom: top + 24.,
-        };
-        let (line, caret) = snap.note_preview.unwrap_or_else(|| {
-            (
-                notes.draft.as_str(),
-                notes.draft[..notes.cursor()].encode_utf16().count() as u32,
-            )
-        });
-        if line.is_empty() {
-            if snap.note_focused {
-                fill_round_rect(ctx, rect.left, top + 5., rect.left + 1., top + 19., 0., ink);
-                rect.left += 4.;
-            }
-            draw_text(ctx, t("note_hint"), &self.font_small, rect, soft);
-        } else if let Some(layout) = ctx.layout(line, &self.font_small, 16000., 24.) {
-            let mut hit = DWRITE_HIT_TEST_METRICS::default();
-            let (mut cx, mut cy) = (0., 0.);
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            unsafe {
-                let _ = layout.HitTestTextPosition(caret, false, &mut cx, &mut cy, &mut hit);
-                let _ = layout.GetMetrics(&mut metrics);
-            }
-            let width = (rect.right - rect.left - 2.).max(1.);
-            let offset = self.note_scroll.get().clamp(cx - width, cx).clamp(
-                0.,
-                (metrics.widthIncludingTrailingWhitespace - width).max(0.),
-            );
-            self.note_scroll.set(offset);
-            let origin = rect.left - offset;
-            unsafe {
-                ctx.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            }
-            let (start, end) = snap.note_selection;
-            if snap.note_focused && snap.note_preview.is_none() && start < end {
-                let mut spans = [DWRITE_HIT_TEST_METRICS::default(); 16];
-                let mut count = 0;
-                unsafe {
-                    let _ = layout.HitTestTextRange(
-                        start,
-                        end - start,
-                        origin,
-                        top,
-                        Some(&mut spans),
-                        &mut count,
-                    );
-                }
-                for span in spans.iter().take(count as usize) {
-                    fill_round_rect(
-                        ctx,
-                        span.left,
-                        top + 3.,
-                        span.left + span.width,
-                        top + 21.,
-                        0.,
-                        color(0.26, 0.65, 1., 0.42 * alpha),
-                    );
-                }
-            }
-            unsafe {
-                ctx.DrawTextLayout(
-                    Vector2 { X: origin, Y: top },
-                    &layout,
-                    brush(ctx, ink),
-                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                );
-            }
-            if snap.note_focused {
-                fill_round_rect(
-                    ctx,
-                    origin + cx,
-                    top + 5.,
-                    origin + cx + 1.,
-                    top + 19.,
-                    0.,
-                    ink,
-                );
-            }
-            unsafe {
-                ctx.PopAxisAlignedClip();
-            }
-            self.note_line.replace(Some((layout, origin)));
-        }
+        self.draw_editor(ctx, snap, alpha, x, top, end, zones);
         if notes.rows.is_empty() {
             draw_text(
                 ctx,

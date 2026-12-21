@@ -1,6 +1,7 @@
 # Build an unsigned package under target. No installation or trust changes.
 [CmdletBinding()]
-param([string]$Publisher = 'CN=mm4you', [string]$MakeAppx)
+param([string]$Publisher = 'CN=mm4you', [string]$MakeAppx,
+      [string]$Destination)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'target\release\pillfer.exe'
@@ -41,7 +42,9 @@ foreach ($entry in @{StoreLogo=50; Square44=44; Square150=150}.GetEnumerator()) 
         $icon.Dispose()
     }
 }
-$package = Join-Path $root 'target\release\pillfer-win-x64-unsigned.msix'
+if (!$Destination) { $Destination = Join-Path $root 'target\release' }
+$outputDirectory = New-Item -ItemType Directory -Path $Destination -Force
+$package = Join-Path $outputDirectory.FullName 'pillfer-win-x64-unsigned.msix'
 & $MakeAppx pack /o /d $stage /p $package
 if ($LASTEXITCODE -ne 0) { throw 'Windows SDK package validation failed.' }
 Get-Item -LiteralPath $package

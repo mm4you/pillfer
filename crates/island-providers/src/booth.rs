@@ -31,14 +31,44 @@ use windows_future::{AsyncStatus, IAsyncAction, IAsyncOperation};
 pub struct Booth {
     pub view: View,
     camera: Option<Camera>,
+    failed_while_closed: bool,
     save: Option<Receiver<Result<PathBuf>>>,
 }
 
 impl Booth {
+    pub fn saved_path(&self) -> Option<&Path> {
+        if self.view.phase == Phase::Saved { self.view.saved.as_deref() } else { None }
+    }
+
+    // Returning to a saved photo should not activate the webcam. Only retain the
+    // path across tab changes, never the preview pixels or camera handles.
+    pub fn enter(&mut self) {
+        if self.view.phase == Phase::Off && !self.restore() {
+            self.open();
+        }
+    }
+
+    // Expanding the island can implicitly reveal the camera tab. Only explicit
+    // camera actions may start a capture session.
+    pub fn restore(&mut self) -> bool {
+        if self.view.phase != Phase::Off { return false; }
+        if self.save.is_some() {
+            self.view.phase = Phase::Saving;
+        } else if std::mem::take(&mut self.failed_while_closed) {
+            self.view.phase = Phase::SaveFailed;
+        } else if self.view.saved.is_some() {
+            self.view.phase = Phase::Saved;
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn open(&mut self) {
         if self.camera.is_some() || self.save.is_some() {
             return;
         }
+        self.view.open_failed = false;
         self.view.frame = None;
         self.view.phase = match Camera::start(self.view.filter) {
             Ok(session) => {
@@ -93,6 +123,7 @@ impl Booth {
     pub fn close(&mut self) {
         self.camera = None;
         self.view.frame = None;
+        self.view.open_failed = false;
         self.view.phase = Phase::Off;
     }
 
@@ -102,12 +133,16 @@ impl Booth {
                 Err(crossbeam_channel::TryRecvError::Empty) => return false,
                 result => {
                     self.save = None;
+                    let phase = if let Ok(Ok(path)) = result {
+                        self.view.saved = Some(path);
+                        Phase::Saved
+                    } else {
+                        Phase::SaveFailed
+                    };
                     if self.view.phase == Phase::Saving {
-                        self.view.phase = if matches!(result, Ok(Ok(_))) {
-                            Phase::Saved
-                        } else {
-                            Phase::SaveFailed
-                        };
+                        self.view.phase = phase;
+                    } else {
+                        self.failed_while_closed = phase == Phase::SaveFailed;
                     }
                     return true;
                 }
@@ -478,7 +513,47 @@ mod tests {
         assert!(stopped.try_recv().is_ok());
         assert_eq!(booth.view.phase, Phase::Review);
         assert!(Arc::ptr_eq(&shown, booth.view.frame.as_ref().unwrap()));
+        let (saved, result) = bounded(1);
+        booth.save = Some(result);
+        booth.view.phase = Phase::Saving;
+        let path = PathBuf::from("sample.png");
+        saved.send(Ok(path.clone())).unwrap();
+        assert!(booth.poll());
+        assert_eq!(booth.saved_path(), Some(path.as_path()));
         booth.close();
+        assert!(booth.saved_path().is_none());
         assert_eq!(Arc::strong_count(&shown), 1);
+        booth.enter();
+        assert_eq!(booth.saved_path(), Some(path.as_path()));
+        assert!(booth.camera.is_none() && booth.view.frame.is_none());
+    }
+
+    #[test]
+    fn returning_during_or_after_save_never_restarts_camera() {
+        for reopen_first in [false, true] {
+            for success in [false, true] {
+                let mut booth = Booth::default();
+                let (saved, result) = bounded(1);
+                assert!(!booth.restore());
+                assert!(booth.camera.is_none());
+                booth.save = Some(result);
+                booth.view.phase = Phase::Saving;
+                booth.close();
+                if reopen_first {
+                    assert!(booth.restore());
+                    assert_eq!(booth.view.phase, Phase::Saving);
+                }
+                let path = PathBuf::from("sample.png");
+                saved.send(if success { Ok(path.clone()) } else { Err(anyhow::anyhow!("full")) }).unwrap();
+                assert!(booth.poll());
+                if !reopen_first {
+                    assert_eq!(booth.view.phase, Phase::Off);
+                    booth.enter();
+                }
+                assert_eq!(booth.view.phase, if success { Phase::Saved } else { Phase::SaveFailed });
+                assert_eq!(booth.saved_path(), success.then_some(path.as_path()));
+                assert!(booth.camera.is_none() && booth.view.frame.is_none());
+            }
+        }
     }
 }

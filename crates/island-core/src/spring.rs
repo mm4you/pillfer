@@ -76,6 +76,45 @@ impl Spring {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SliderMotion {
+    pub id: Option<crate::HitZoneId>,
+    pub stretch: Spring,
+    pub bulge: Spring,
+}
+
+impl Default for SliderMotion {
+    fn default() -> Self {
+        Self { id: None, stretch: Spring::new(0., 420., 23.), bulge: Spring::new(0., 360., 21.) }
+    }
+}
+
+impl SliderMotion {
+    pub fn step(&mut self, active: Option<crate::HitZoneId>, velocity: f32, dt: f32) -> bool {
+        if active.is_some() && self.id != active {
+            *self = Self { id: active, ..Self::default() };
+        }
+        self.stretch.set_target(if active.is_some() { (velocity / 700.).clamp(-2.8, 2.8) } else { 0. });
+        self.bulge.set_target(if active.is_some() { 1. } else { 0. });
+        let moving = self.stretch.step(dt) | self.bulge.step(dt);
+        if !moving && active.is_none() { self.id = None; }
+        moving
+    }
+}
+
+#[test]
+fn slider_preserves_release_motion_and_settles() {
+    let mut motion = SliderMotion::default();
+    let slider = Some(crate::HitZoneId::MasterVolumeBar);
+    for _ in 0..20 { motion.step(slider, -1800., 0.01); }
+    assert!(motion.stretch.value < -1.);
+    assert!(motion.step(None, 0., 0.01));
+    assert_eq!(motion.id, slider);
+    for _ in 0..150 { motion.step(None, 0., 0.01); }
+    assert_eq!(motion.id, None);
+    assert_eq!(motion.stretch.value, 0.);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

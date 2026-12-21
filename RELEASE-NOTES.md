@@ -1,4 +1,16 @@
-# Pillfer 0.2.12
+# Pillfer 0.2.13
+
+Bản xem trước dành cho quay demo và kiểm thử Windows.
+
+- Rê chuột lên Đảo để xem CPU, GPU, RAM và mở các tiện ích đã ghim. Kéo hàng để đổi thứ tự trong Tùy chỉnh.
+- Khi không có ảnh bìa, trình phát hiện nốt nhạc. Khi Đảo nghỉ, đồng hồ đi cùng trạng thái pin hoặc ngày.
+- Âm lượng hiện ngay cả khi phát nhạc. Bộ trộn hiển thị tên ứng dụng như Microsoft Edge. Thanh độ sáng bỏ qua phản hồi cũ khi kéo.
+- Mở hoặc chép ảnh vừa lưu. Tìm nhanh bằng Alt + Space hỗ trợ chọn và sửa chữ ngay trong dòng.
+- Menu khay có các nhóm cài đặt. Agent mặc định tắt cả giao diện và dịch vụ nền. Xem README.vi.md để bật lại.
+
+Cần kiểm tra thêm webcam, thao tác trên màn hình thật, bộ gõ tiếng Việt và hiệu năng dài hạn. Gói này chưa ký.
+
+## Previous release · Pillfer 0.2.12
 
 ## Tiếng Việt
 
