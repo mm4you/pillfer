@@ -1,55 +1,135 @@
 <p align="center">
-  <img src="docs/assets/pillfer-logo.png" alt="Pillfer Logo" width="420" />
+  <img src="docs/assets/pillfer-logo.png" alt="Pillfer" width="330">
 </p>
 
-# Pillfer
+<p align="center">
+  <strong>Control music, move files and take notes from the top of your Windows desktop.</strong>
+</p>
 
-[Tiếng Việt](README.vi.md) · English
+<p align="center">
+  <a href="https://github.com/mm4you/pillfer/releases"><img alt="Latest release" src="https://img.shields.io/github/v/release/mm4you/pillfer?style=flat-square&color=34577d"></a>
+  <img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-263448?style=flat-square">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-455365?style=flat-square"></a>
+</p>
 
-> **A native Rust Dynamic Island overlay for Windows 10/11 featuring real-time GPU Liquid Glass refraction, 240 Hz Apple-grade spring physics, 1:1 SDF click-through, smart tab-strip auto-dodge, and a full all-in-one productivity suite.**
-
-[![Release Workflow](https://img.shields.io/github/actions/workflow/status/mm4you/pillfer/release.yml?branch=main&style=flat-square&label=Windows%20Release)](https://github.com/mm4you/pillfer/actions/workflows/release.yml)
-[![Version](https://img.shields.io/github/v/release/mm4you/pillfer?style=flat-square)](https://github.com/mm4you/pillfer/releases)
-[![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Pure%20Native-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
-
----
+<p align="center">
+  <a href="https://github.com/mm4you/pillfer/releases"><strong>Download Pillfer</strong></a> &nbsp; · &nbsp;
+  <a href="#quick-start">Quick start</a> &nbsp; · &nbsp;
+  <a href="README.vi.md">Tiếng Việt</a>
+</p>
 
 ## Live Demo
 
-**Pillfer v0.2.13 · Preview** &nbsp; · &nbsp; 52 seconds · Vietnamese captions · Original music
+[![Watch the Pillfer trailer for Windows](docs/assets/demo-0.2.13/preview.gif)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
 
-[![Watch the Pillfer trailer](docs/assets/demo-0.2.13/preview.gif)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
+**[Watch in landscape ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)** &nbsp; · &nbsp; **[Watch in portrait ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)** &nbsp; · &nbsp; 46 seconds · 60 fps · Vietnamese captions
 
-[Watch in landscape (16∶9)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4) · [Watch in portrait (9∶16)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)
-
-Drag files between folders via the island, adjust volume per app, or press **Alt + Space** for a quick calculation. The camera scene uses a sample image.
+The trailer previews v0.2.13. Features may differ from the release you download. The camera scene uses a sample image.
 
 | Volume and brightness | Clipboard history |
 | --- | --- |
-| ![Mixer](docs/assets/demo-0.2.13/mixer.jpg) | ![Clipboard](docs/assets/demo-0.2.13/clipboard.jpg) |
-| **Focus timer** | **Appearance settings** |
-| ![Timer](docs/assets/demo-0.2.13/timer.jpg) | ![Themes](docs/assets/demo-0.2.13/themes.jpg) |
+| ![Microsoft Edge volume slider](docs/assets/demo-0.2.13/mixer.jpg) | ![Reuse copied text and images](docs/assets/demo-0.2.13/clipboard.jpg) |
+| **Focus timer** | **Four appearance presets** |
+| ![Countdown in progress](docs/assets/demo-0.2.13/timer.jpg) | ![Crystal, Midnight, Frosted and Amber](docs/assets/demo-0.2.13/themes.jpg) |
 
----
+## Quick start
 
-## Preview · v0.3.0-alpha.1
+1. Open [Releases](https://github.com/mm4you/pillfer/releases) and choose the Windows x64 installer (`pillfer-setup-x64.exe`) or the portable app (`pillfer-win-x64.exe`).
+2. Launch Pillfer. Move the pointer to the top center of the screen, click the island to expand it and click outside to collapse it.
+3. Press **Alt + Space**, type `(12+8)*3` and press **Enter** to copy the result. Right-click the tray icon to change settings or quit.
 
-This Windows x64 preview includes Vietnamese and English controls, file shelf improvements, image clipboard history, notes, display selection and quick system actions. The portable build does not include a signed notification package. See the [preview notes](RELEASE-NOTES.md) for testing limits.
+| To… | Use… |
+| --- | --- |
+| Move a file between windows | Drop it on the island. In **Tools → File Shelf**, choose **Copy** and paste it into the destination. |
+| Recover a copied image or text | Open **Tools → Clipboard** and select an entry to copy it again. |
+| Control audio | Scroll over the compact island for master volume. Open **Mixer** for per-app volume and display brightness. |
+| Save a reminder | Open **Tools → Notes**, press **Enter** to save and pin a line to the compact island. |
+| Start a focus session | Choose **Tools → Focus** and select 15, 25 or 45 minutes. |
+| Check hardware | Open **System → Hardware** for CPU, GPU, memory, network and drive readings. |
+| Take a photo | Open **Tools → Camera** and save the preview before leaving the panel. Photos go to **Pictures → Pillfer**. |
 
-Open **Tools → Notes** or search for `notes` with **Alt+Space**. Use the button beside the input to switch between notes and tasks. Enter saves a line and Esc cancels an edit. Select text to edit, pin one reminder to the compact island or undo the last deletion. Notes are stored as plain text in `%APPDATA%\Pillfer\notes.md`. Enable the optional **Ctrl+Shift+N** shortcut in the tray under **Shortcuts**.
+### Shortcuts
 
-## Key Features
+| Keys | Action | Availability |
+| --- | --- | --- |
+| **Alt + Space** | Find apps, launch tools or calculate | Default |
+| **Ctrl + Shift + O** | Select a screen region and copy recognized text | Default |
+| **Ctrl + Shift + N** | Open notes | Enable in tray settings |
+| **Ctrl + Shift + M** | Toggle the default microphone | Enable in tray settings |
+| **Ctrl + Shift + T** | Keep the active window on top | Enable in tray settings |
+
+If another app uses a shortcut, open the command palette or screen capture tool from the tray menu.
+
+## Settings and privacy
+
+- **Displays** — Select a monitor in the tray menu or let the island follow the pointer. Use **Alt** near the top edge to reach tabs behind the island.
+- **Camera and mic** — Camera preview uses video only. Taking a photo or leaving the panel stops the camera. A meeting app may use a different microphone from the Windows default.
+- **Storage** — Notes are plain text in `%APPDATA%\Pillfer\notes.md`. Clipboard history keeps up to 18 entries in memory, including up to six images.
+- **Updates** — Check for updates from **System** or the tray. By default, Pillfer asks before applying a verified update.
+- **Configuration** — Close Pillfer before editing `%APPDATA%\Pillfer\config.toml`.
+
+<details><summary>Configuration example</summary>
+
+```toml
+shape_mode = "floating_pill"       # or "mac_book_notch"
+material_mode = "liquid_glass"     # or "obsidian"
+live_backdrop_capture = true
+glass_refraction_strength = 1.0
+glass_chromatic_aberration = 0.75
+glass_bevel_px = 10.0
+glass_thickness = 9.0
+hide_in_fullscreen = true
+cursor_yield = true                # enables 4-signal TabGuard auto-dodge
+auto_hide_when_idle = true
+follow_mouse_monitor = false
+hook_port = 47329
+vinyl_artwork = false
+magnetic_reach = true
+run_at_startup = false
+pomodoro_minutes = 25
+```
+
+</details>
+
+## Build from source
+On Windows 10 or 11, install the [Rust toolchain](https://rustup.rs/) with the MSVC target and the C++ build tools.
+
+```powershell
+git clone https://github.com/mm4you/pillfer.git
+cd pillfer
+cargo test --workspace
+cargo build --release
+.\target\release\pillfer.exe
+```
+
+<details><summary>Architecture and implementation notes</summary>
+
+### Architecture
+
+The Rust workspace contains five crates.
+
+```mermaid
+flowchart LR
+    P["island-providers<br/>SMTC · WASAPI FFT · CoreAudio · LRCLIB<br/>Clipboard/CF_HDROP · Native OCR · DDC/CI Brightness<br/>BT Battery · Privacy · Agent HMAC + Toasts"] -->|IslandEvent channel| W
+    C["island-core<br/>Config · 240Hz Springs · Analytical SDF<br/>Pomodoro · Palette Math & App Index"] --> W["island-platform<br/>Win32 Stage · 1:1 Click-Through · TabGuard<br/>RegionPicker · WM_DROPFILES · Hotkeys · Tray"]
+    W -->|IslandCommand channel| P
+    W -->|UiSnapshot + PillLayout| R["island-render<br/>D3D11 + DirectComposition · Magnifier Capture<br/>HLSL Glass · JellySlider · Vinyl Art · D2D UI"]
+    A["island-app (pillfer.exe)<br/>Embedded Icon · DPI-V2 · SingleInstance · Log"] --> W
+```
+
+See [docs/CHECKLIST.md](docs/CHECKLIST.md) for the live feature & implementation tracker.
+
+### Implementation notes
 
 ### 1. Real-Time GPU Liquid Glass & Tactile UI Physics
 - **Direct3D 11 + DirectComposition (`DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` + `DXGI_ALPHA_MODE_PREMULTIPLIED`)** + **Direct2D / DirectWrite (`Segoe UI Variable Text`)** on a fixed `760×340` DIP logical stage with `32px` overscan.
 - **Snell's Law Chromatic Glass (`liquid_glass.hlsl`, `ps_5_0`)**: 2-pass separable GPU Gaussian frost blur (`blur.hlsl`) over live `Magnification.dll` screen capture behind the island, clean `10:30 / 4:30` optical hairline, cursor proximity glow, and zero muddy outer black shadow (`shadow_alpha = 0`).
 - **Tactile Controls**: Spring-animated **JellySlider** (velocity stretch + floating `%`/`mm:ss` value pill on hover/drag), optional **Spinning Vinyl Artwork** with concentric track ring, and subtle **Magnetic Reach** (`±2.5px` edge pull when hovering nearby outside the pill).
-- **Symmetric iOS Idle Battery Pill**: Balanced left percentage readout + color-coded iOS capsule icon when idle.
+- **Compact battery indicator**: Balanced left percentage readout + color-coded iOS capsule icon when idle.
 
 ### 2. Smart 4-Signal `TabGuard` Auto-Dodge + 1:1 SDF Click-Through
 - **Pixel-Exact Click-Through**: Dynamic `WS_EX_LAYERED | WS_EX_TRANSPARENT` synchronized 1:1 with the analytical Signed Distance Function (`sdf_island` in `geometry.rs` & `liquid_glass.hlsl`), `WM_NCHITTEST`, and `MA_NOACTIVATE` (focus-stealing disabled outside Palette input).
-- **Never Blocks Browser/IDE Tabs (`TabGuard`)**: Monitors foreground window bounds (ignoring Desktop `Progman`/`WorkerW` and Taskbar `Shell_TrayWnd`) and retracts + yields clicks on frame 0 upon any of 4 signals:
+- **Tab avoidance (`TabGuard`)**: Monitors foreground window bounds (ignoring Desktop `Progman`/`WorkerW` and Taskbar `Shell_TrayWnd`) and retracts + yields clicks on frame 0 upon any of 4 signals:
   1. **Tab-Corridor Glide**: horizontal cursor movement along top-row tabs toward the island (`>= 40 ms` inside `half_w + 56px`).
   2. **Fast Sweep**: rapid sweep (`>= 900 px/s`) across the pill toward top tabs.
   3. **External Drag**: dragging a browser tab or window titlebar through `ly <= 62px`.
@@ -81,97 +161,9 @@ The microphone control affects the default Windows input device. A meeting app c
 - **AI Coding Agent Bridge**: Watches `Claude Code`, `Codex`, and `Antigravity` sessions with circular context `%` progress rings, completion toasts (`Working -> Done`), and local HMAC-SHA256 tool-approval server (`http://127.0.0.1:47329/hook`).
 - **Auto-Hide Liquid Drop & Run at Startup**: Retracts into the top bezel when idle with squash-and-stretch drop kinematics, hides automatically during borderless fullscreen games/videos, and supports one-click **Run at Windows Startup** (`HKCU\...\Run`).
 
----
+</details>
 
-## Architecture
-
-Pillfer is structured as a 5-crate Rust workspace (`edition = "2024"`, `windows = "0.62.2"`):
-
-```mermaid
-flowchart LR
-    P["island-providers<br/>SMTC · WASAPI FFT · CoreAudio · LRCLIB<br/>Clipboard/CF_HDROP · Native OCR · DDC/CI Brightness<br/>BT Battery · Privacy · Agent HMAC + Toasts"] -->|IslandEvent channel| W
-    C["island-core<br/>Config · 240Hz Springs · Analytical SDF<br/>Pomodoro · Palette Math & App Index"] --> W["island-platform<br/>Win32 Stage · 1:1 Click-Through · TabGuard<br/>RegionPicker · WM_DROPFILES · Hotkeys · Tray"]
-    W -->|IslandCommand channel| P
-    W -->|UiSnapshot + PillLayout| R["island-render<br/>D3D11 + DirectComposition · Magnifier Capture<br/>HLSL Glass · JellySlider · Vinyl Art · D2D UI"]
-    A["island-app (pillfer.exe)<br/>Embedded Icon · DPI-V2 · SingleInstance · Log"] --> W
-```
-
-See [docs/CHECKLIST.md](docs/CHECKLIST.md) for the live feature & implementation tracker.
-
----
-
-## Footprint Comparison
-
-Measured on Windows x64 release binaries:
-
-| Project | Stack / Runtime | Shipped Footprint | Glass Refraction | Tab-Strip Protection |
-|---|---|---|---|---|
-| **Pillfer** (`v0.2.0`) | **Pure Rust + D3D11 / DComp / HLSL** | **1 standalone EXE (`6.83 MiB` / `7,157,760` bytes)** | Real-time HLSL `ps_5_0` Snell RGB refraction over live backdrop | **4-signal `TabGuard`** (corridor glide, `>=900 px/s` sweep, drag, `Alt`) + 1:1 SDF click-through |
-| [Atoll](https://github.com/Fuwni/dynamic-island-windows) (`v2.4.0`) | C# `.NET 10` (WPF + HLSL) | `298` extracted files (`~208.7 MiB` / `218,830,587` bytes) | WPF HLSL `ShaderEffect` (`ps_3_0`) | `CursorYield` (fast entry `>= 1200 px/s` + 350 ms dwell) |
-| [rajsriv/dynamic-island-for-windows](https://github.com/rajsriv/dynamic-island-for-windows) (`ver1.8`) | Python `3.11` + `PyQt6` (PyInstaller) | `1` packed EXE (`~56.54 MiB` / `59,283,635` bytes, `1,330` bundled entries) | CPU `QLinearGradient` / `#000000` pill (no optical backdrop refraction) | Expanded rectangular hitbox (`adjusted(-15, -10, 80, 50)`) polls every 25 ms |
-
----
-
-## Installation & Usage
-
-### Option A — Download Prebuilt Binary (Recommended)
-1. Download `pillfer-win-x64.exe` (or `pillfer-win-x64.zip`) from the **[Releases](https://github.com/mm4you/pillfer/releases)** page.
-2. Run `pillfer-win-x64.exe` directly — no `.NET`, `Python`, or `WebView2` runtime installation required on Windows 10/11.
-
-### Option B — Build from Source
-Requirements: Windows 10/11 + [Rust toolchain](https://rustup.rs/) (MSVC target).
-
-```powershell
-git clone https://github.com/mm4you/pillfer.git
-cd pillfer
-cargo test --workspace
-cargo build --release
-.\target\release\pillfer.exe
-```
-
-> All 16 workspace unit tests (`island-core` 6, `island-platform` 6 `TabGuard` tests, `island-providers` 3, `island-render` HLSL compilation 1) pass cleanly under `cargo test --workspace`.
-
----
-
-## Controls & Configuration
-
-- **Left Click Pill / Notch**: Expand card (`Media` / `Tools` / `Mixer` / `Agents` / `System`)
-- **`Alt + Space`**: Open Command Palette directly from anywhere
-- **`Ctrl + Shift + O`**: Launch Region Screenshot + Windows Native OCR
-- **Drag & Drop Files onto Island**: Stash directly into File Shelf
-- **Scroll Wheel over Pill**: Quick-adjust Master Volume HUD
-- **Drag Jelly Sliders**: Live scrub media seek, master volume, brightness, or per-app audio
-- **Click Outside Expanded Card / `×` Button**: Collapse cleanly back to Compact / Idle
-- **Tray Menu**: Toggle `Command Palette`, `Screenshot + OCR`, `Floating Pill` ↔ `MacBook Notch`, `Liquid Glass` ↔ `Obsidian Black`, `Vinyl Record Art`, `Live Optical Refraction`, `Auto-Hide Liquid Drop`, `Tab Auto-Dodge`, `Hide in Fullscreen`, and `Run at Windows Startup`.
-
-Settings are saved atomically at `%APPDATA%\Pillfer\config.toml`:
-
-```toml
-shape_mode = "floating_pill"       # or "mac_book_notch"
-material_mode = "liquid_glass"     # or "obsidian"
-live_backdrop_capture = true
-glass_refraction_strength = 1.0
-glass_chromatic_aberration = 0.75
-glass_bevel_px = 10.0
-glass_thickness = 9.0
-hide_in_fullscreen = true
-cursor_yield = true                # enables 4-signal TabGuard auto-dodge
-auto_hide_when_idle = true
-follow_mouse_monitor = false
-hook_port = 47329
-vinyl_artwork = false
-magnetic_reach = true
-run_at_startup = false
-pomodoro_minutes = 25
-```
-
----
-
-## License
-
-Licensed under the [MIT License](LICENSE) © 2026 [Nhựt Khang (mm4you)](https://github.com/mm4you).
-
-## Development performance measurements
+<details><summary>Development performance measurements</summary>
 
 On 13 December 2026, the Windows release build ran on a 12-logical-processor system at 125% display scaling. Obsidian was visible and idle with live capture disabled. Frame tracing confirmed zero presentations per second during both samples. Both builds already had dirty-frame skipping enabled.
 
@@ -196,3 +188,11 @@ On 14 December 2026, two isolated release builds ran on the same machine at 125%
 The Tools panel was open and settled over an unchanged desktop region. Both builds skipped presentation when captured pixels stayed unchanged. The candidate took fewer captures while the panel was still, and its working set was higher in this run. Compact used Obsidian and a muted local Windows media session. Capture and presentation rates use only complete trace intervals. GPU measurements cover only the Pillfer process. HiddenIdle used Obsidian and a paused local session with empty metadata. Each run had 39 memory samples and 9 GPU samples. Peak working set rose from 61.86 to 71.33 MiB and peak private bytes from 42.30 to 43.64 MiB. Both builds logged zero captures, presents, deferrals and failures over four complete trace intervals each. This comparison used the timer build described below, before the menu changes.
 
 A subsequent Compact test compared the candidate before and after adding a [high-resolution waitable timer](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createwaitabletimerexw) for active motion. Over one 10-second run per build, presentation increased from 64.28 to 114.87 frames/s, process CPU increased from 0.078% to 0.494%, and the busiest GPU engine increased from 4.138% to 8.091%. The timer build logged 17 deferred presents and zero failed presents in its complete trace intervals. The 120 Hz target and long-session performance are still pending.
+
+</details>
+
+## License and music
+
+Pillfer is released under the [MIT License](LICENSE) © 2026 [Nhựt Khang](https://github.com/mm4you).
+
+The trailer uses [Funky Triplets by Michael Ramir C.](https://mixkit.co/free-stock-music/funk/) under the [Mixkit music license](https://mixkit.co/license/modal/musicFree/).

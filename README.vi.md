@@ -1,34 +1,42 @@
-<p align="center"><img src="docs/assets/pillfer-logo.png" alt="Pillfer" width="420" /></p>
+<p align="center">
+  <img src="docs/assets/pillfer-logo.png" alt="Pillfer" width="330">
+</p>
 
-# Pillfer
+<p align="center">
+  <strong>Điều khiển nhạc, giữ tệp và ghi chú ngay trên mép màn hình Windows.</strong>
+</p>
 
-Tiếng Việt · [English](README.md)
+<p align="center">
+  <a href="https://github.com/mm4you/pillfer/releases"><img alt="Bản phát hành" src="https://img.shields.io/github/v/release/mm4you/pillfer?style=flat-square&color=34577d"></a>
+  <img alt="Windows 10 / 11 x64" src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-263448?style=flat-square">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-455365?style=flat-square"></a>
+</p>
 
-Pillfer là thanh điều khiển nhỏ ở giữa cạnh trên màn hình Windows 10 và 11. Đưa chuột lên giữa mép trên để hiện Đảo, bấm vào Đảo để mở rộng, rồi chọn **Công cụ**. Bấm ra ngoài để thu gọn.
-
-> Hướng dẫn này mô tả bản thử nghiệm v0.3.0-alpha.1. Bản v0.2.0 chưa có chuyển ngôn ngữ, tìm kiếm tiếng Việt và phân trang. Một số phần của bản phát triển vẫn dùng tiếng Anh.
+<p align="center">
+  <a href="https://github.com/mm4you/pillfer/releases"><strong>Tải Pillfer</strong></a> &nbsp; · &nbsp;
+  <a href="#dùng-nhanh">Dùng nhanh</a> &nbsp; · &nbsp;
+  <a href="README.md">English</a>
+</p>
 
 ## Video giới thiệu
 
-**Pillfer v0.2.13 · Bản xem trước** &nbsp; · &nbsp; 52 giây · Tiếng Việt · Có nhạc
+[![Xem trailer Pillfer cho Windows](docs/assets/demo-0.2.13/preview.gif)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
 
-[![Xem trailer Pillfer](docs/assets/demo-0.2.13/preview.gif)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
+**[Xem bản ngang ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)** &nbsp; · &nbsp; **[Xem bản dọc ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)** &nbsp; · &nbsp; 46 giây · 60 fps · Tiếng Việt
 
-[Xem bản ngang (16∶9)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4) · [Xem bản dọc (9∶16)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)
-
-Kéo tệp lên Đảo rồi thả vào thư mục khác, chỉnh âm lượng từng ứng dụng hoặc nhấn **Alt + Space** để tính nhanh. Cảnh Camera dùng ảnh mẫu.
+Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có thể khác bản bạn tải. Cảnh Camera dùng ảnh mẫu.
 
 | Âm lượng và độ sáng | Lịch sử sao chép |
 | --- | --- |
-| ![Mixer](docs/assets/demo-0.2.13/mixer.jpg) | ![Clipboard](docs/assets/demo-0.2.13/clipboard.jpg) |
-| **Hẹn giờ tập trung** | **Tùy chỉnh giao diện** |
-| ![Timer](docs/assets/demo-0.2.13/timer.jpg) | ![Themes](docs/assets/demo-0.2.13/themes.jpg) |
+| ![Chỉnh âm lượng Microsoft Edge](docs/assets/demo-0.2.13/mixer.jpg) | ![Dùng lại văn bản và ảnh đã chép](docs/assets/demo-0.2.13/clipboard.jpg) |
+| **Hẹn giờ tập trung** | **Bốn kiểu giao diện** |
+| ![Đồng hồ đếm ngược](docs/assets/demo-0.2.13/timer.jpg) | ![Pha lê, Đêm, Sương và Hổ phách](docs/assets/demo-0.2.13/themes.jpg) |
 
 ## Tải và mở lần đầu
 
-1. Vào [trang phát hành Pillfer](https://github.com/mm4you/pillfer/releases), chọn phiên bản và tải `pillfer-win-x64.exe`. Nếu chọn gói ZIP, giải nén trước khi mở.
+1. Vào [trang phát hành Pillfer](https://github.com/mm4you/pillfer/releases), chọn bộ cài `pillfer-setup-x64.exe` hoặc bản chạy trực tiếp `pillfer-win-x64.exe`. Nếu chọn gói ZIP, giải nén trước khi mở.
 2. Nếu Windows SmartScreen hiện cảnh báo, kiểm tra lại nguồn tải và đối chiếu mã SHA-256 với bản phát hành. Nếu chưa xác minh được tệp, chọn **Không chạy**.
-3. Mở Pillfer. Bấm chuột phải vào biểu tượng Pillfer ở khay hệ thống để đổi cài đặt hoặc thoát.
+3. Mở Pillfer. Rê chuột đến giữa mép trên màn hình, bấm vào Đảo để mở rộng và bấm ra ngoài để thu gọn. Bấm chuột phải vào biểu tượng Pillfer ở khay hệ thống để đổi cài đặt hoặc thoát.
 4. Trên bản phát triển, chọn **Language → Tiếng Việt**. Chế độ **Tự động** theo ngôn ngữ giao diện Windows. Bạn cũng có thể bấm nút ngôn ngữ ở góc phải tab **Hệ thống** để chuyển lần lượt giữa Tự động, Tiếng Việt và English.
 
 ## Dùng nhanh
@@ -114,3 +122,9 @@ Sau khi cài Rust và công cụ biên dịch C++ cho Windows, chạy trong thư
 cargo build --release
 .\target\release\pillfer.exe
 ```
+
+## Giấy phép và nhạc nền
+
+Pillfer dùng [giấy phép MIT](LICENSE) © 2026 [Nhựt Khang](https://github.com/mm4you).
+
+Nhạc trong trailer là [Funky Triplets của Michael Ramir C.](https://mixkit.co/free-stock-music/funk/), theo [giấy phép âm nhạc của Mixkit](https://mixkit.co/license/modal/musicFree/).
