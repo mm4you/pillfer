@@ -170,32 +170,58 @@ pub fn spawn_system_watcher(event_tx: Sender<IslandEvent>, activity: Receiver<Pr
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 pub fn startup_registered() -> Result<bool> {
+    Ok(startup_command(RUN_KEY)?.is_some_and(|value| !value.trim().is_empty()))
+}
+
+fn startup_command(path: &str) -> Result<Option<String>> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let command = hkcu.open_subkey(RUN_KEY)
-        .and_then(|key| key.get_value::<String, _>("Pillfer"));
-    match command {
-        Ok(value) => Ok(!value.trim().is_empty()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+    match hkcu.open_subkey(path).and_then(|key| key.get_value("Pillfer")) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err.into()),
     }
 }
 
 pub fn set_run_at_startup(enabled: bool) -> Result<()> {
+    write_startup(RUN_KEY, enabled)
+}
+
+fn write_startup(path: &str, enabled: bool) -> Result<()> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    if enabled {
-        let (run, _) = hkcu.create_subkey(RUN_KEY)?;
-        let exe = std::env::current_exe()?;
-        run.set_value("Pillfer", &format!(r#""{}""#, exe.display()))?;
+    let expected = if enabled {
+        let (run, _) = hkcu.create_subkey(path)?;
+        let command = format!(r#""{}""#, std::env::current_exe()?.display());
+        run.set_value("Pillfer", &command)?;
+        Some(command)
     } else {
-        let result = hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
+        let result = hkcu.open_subkey_with_flags(path, KEY_SET_VALUE)
             .and_then(|key| key.delete_value("Pillfer"));
         if let Err(err) = result {
             if err.kind() != std::io::ErrorKind::NotFound {
                 return Err(err.into());
             }
         }
-    }
-    anyhow::ensure!(startup_registered()? == enabled, "Startup registration verification failed");
+        None
+    };
+    anyhow::ensure!(startup_command(path)? == expected, "Startup registration verification failed");
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses a temporary registry key outside Windows startup"]
+fn startup_round_trip_in_isolated_key() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let suffix = dir.path().file_name().unwrap().to_string_lossy();
+    let path = format!(r"Software\PillferTest-{suffix}");
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    anyhow::ensure!(hkcu.open_subkey(&path).is_err());
+    write_startup(&path, false)?;
+    write_startup(&path, true)?;
+    let expected = format!(r#""{}""#, std::env::current_exe()?.display());
+    assert_eq!(startup_command(&path)?, Some(expected));
+    write_startup(&path, false)?;
+    assert_eq!(startup_command(&path)?, None);
+    hkcu.delete_subkey(&path)?;
     Ok(())
 }
 

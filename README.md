@@ -9,7 +9,7 @@
 > **A native Rust Dynamic Island overlay for Windows 10/11 featuring real-time GPU Liquid Glass refraction, 240 Hz Apple-grade spring physics, 1:1 SDF click-through, smart tab-strip auto-dodge, and a full all-in-one productivity suite.**
 
 [![Release Workflow](https://img.shields.io/github/actions/workflow/status/mm4you/pillfer/release.yml?branch=main&style=flat-square&label=Windows%20Release)](https://github.com/mm4you/pillfer/actions/workflows/release.yml)
-[![Version](https://img.shields.io/badge/Version-v0.3.0--alpha.1-111827?style=flat-square)](https://github.com/mm4you/pillfer/releases)
+[![Version](https://img.shields.io/badge/Version-v0.2.13-111827?style=flat-square)](https://github.com/mm4you/pillfer/releases)
 [![Rust Edition 2024](https://img.shields.io/badge/Rust-2024%20Pure%20Native-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green?style=flat-square)](LICENSE)
 
@@ -17,12 +17,23 @@
 
 ## Live Demo
 
+![File Shelf, speaker selection, meeting reminder and appearance presets](docs/assets/pillfer-demo.gif)
+
+The development preview combines recorded file handling with rendered examples of the output switcher, meeting reminders and four themes.
+
+- Hover over the island to see CPU, GPU and memory usage. Open the mixer, camera, clipboard or settings in one click. Under **System → Customize → Quick tools**, drag rows to reorder or unpin all to hide the bar.
+- **Alt+Space** supports inline composition and selection. The tray menu keeps additional options in the same panel.
+- In **Mixer**, the green dot marks your default output. Icons distinguish speakers, headphones, Bluetooth, displays and other audio devices. A Bluetooth battery reading appears when a device can be matched.
+- After saving a camera photo, choose **Open photo** or **Copy file**. During playback, a volume change briefly replaces track details and then restores them.
+- Export a shelf image as PNG, JPEG, WebP or at half size. Select files and choose **Zip files** to save a ZIP next to the first selected file. The archive appears on the shelf for dragging, copying or sharing. To send a file to a phone, select **QR** on a trusted private network. Anyone with the HTTP link and network access can download it while the panel is open, for up to five minutes. A change to the default route’s IPv4 address ends the share. Clipboard QR codes encode text directly.
+- Optional settings in `config.toml` include `weather_coordinates` (latitude and longitude sent to [Open-Meteo](https://open-meteo.com/en/docs)) and `calendar_file` (an absolute path to a local ICS file). Reminders use explicit start times within 15 minutes. Recurrence rules are not expanded.
+
 ### Compact Pill (`Floating Pill` · `Liquid Glass`)
 Concentric `18×18` rounded artwork, dual-copy seamless scrolling marquee title, real-time 5-band audio spectrum, zero outer dark halo, optional inline Pomodoro countdown & toast banners, and subtle cursor-driven **Magnetic Reach**.
 
 ![Pillfer Compact Pill](docs/assets/compact-pill.png)
 
-### Expanded Card (`Media` · `Tools` · `Mixer` · `Agents` · `System`)
+### Expanded Card (`Media` · `Tools` · `Mixer` · `System`)
 Snell's Law chromatic dispersion across the optical glass edge (`ps_5_0`), segmented 5-tab bar, spring-squashed **JellySlider** seek/volume/brightness bars with lifted value bubbles, optional **Spinning Vinyl** album art, and borderless Apple transport controls.
 
 ![Pillfer Expanded Liquid Glass](docs/assets/expanded-glass.png)
@@ -39,7 +50,7 @@ Flush top-bezel docking (`y = 0`) with branchless $C^1$-continuous concave ears,
 
 ---
 
-## Preview · v0.3.0-alpha.1
+## Preview · v0.2.13
 
 This Windows x64 preview includes Vietnamese and English controls, file shelf improvements, image clipboard history, notes, display selection and quick system actions. The portable build does not include a signed notification package. See the [preview notes](RELEASE-NOTES.md) for testing limits.
 
@@ -51,7 +62,7 @@ Open **Tools → Notes** or search for `notes` with **Alt+Space**. Use the butto
 - **Direct3D 11 + DirectComposition (`DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` + `DXGI_ALPHA_MODE_PREMULTIPLIED`)** + **Direct2D / DirectWrite (`Segoe UI Variable Text`)** on a fixed `760×340` DIP logical stage with `32px` overscan.
 - **Snell's Law Chromatic Glass (`liquid_glass.hlsl`, `ps_5_0`)**: 2-pass separable GPU Gaussian frost blur (`blur.hlsl`) over live `Magnification.dll` screen capture behind the island, clean `10:30 / 4:30` optical hairline, cursor proximity glow, and zero muddy outer black shadow (`shadow_alpha = 0`).
 - **Tactile Controls**: Spring-animated **JellySlider** (velocity stretch + floating `%`/`mm:ss` value pill on hover/drag), optional **Spinning Vinyl Artwork** with concentric track ring, and subtle **Magnetic Reach** (`±2.5px` edge pull when hovering nearby outside the pill).
-- **Symmetric iOS Idle Battery Pill**: Balanced left percentage readout + color-coded iOS capsule icon when idle.
+- **Idle island** shows local time and battery status, or the date on a PC without a battery.
 
 ### 2. Smart 4-Signal `TabGuard` Auto-Dodge + 1:1 SDF Click-Through
 - **Pixel-Exact Click-Through**: Dynamic `WS_EX_LAYERED | WS_EX_TRANSPARENT` synchronized 1:1 with the analytical Signed Distance Function (`sdf_island` in `geometry.rs` & `liquid_glass.hlsl`), `WM_NCHITTEST`, and `MA_NOACTIVATE` (focus-stealing disabled outside Palette input).
@@ -65,7 +76,7 @@ Open **Tools → Notes** or search for `notes` with **Alt+Space**. Use the butto
 ### 3. All-in-One Native Productivity Suite (`Tools` Tab & Global Hotkeys)
 - **File Shelf (`WM_DROPFILES` + `CF_HDROP`)**: Drag & drop files directly onto the pill (or click `+ Add File`) to stash them cleanly; click **Copy** to place `CF_HDROP` file objects onto the Windows clipboard for direct `Ctrl+V` pasting into Explorer, Discord, Slack, or Chrome.
 - **System → Hardware** shows CPU and GPU usage, memory, network speeds and per-drive space while open. Temperatures appear when available. A dash marks missing readings.
-- **Photo Booth** opens the webcam from the camera icon next to **Focus** in **Tools** in video-only mode. Compare six looks on mirrored preview thumbnails. Taking a photo stops the camera. Choose **Retake** or **Save photo** to write the mirrored PNG with the selected colors under **Pictures → Pillfer**. Leaving the camera panel discards the unsaved preview.
+- **Photo Booth** opens the webcam from the camera icon next to **Focus** in **Tools** in video-only mode. Compare six looks on mirrored preview thumbnails. Taking a photo stops the camera. Choose **Copy image** to paste the photo immediately, **Retake** to try again or **Save photo** to write the mirrored PNG with the selected colors under **Pictures → Pillfer**. After saving, choose **Open photo** to view the PNG or **Copy file** to paste it into another app. Reopen Camera during the same session to access the last saved file, even if you closed the panel during saving. Only the path is retained. Choose **Retake** to restart the webcam. Leaving the camera panel discards the unsaved preview.
 - **Clipboard History (development build)** keeps up to 18 recent text and image entries in memory. Select a thumbnail or text row to copy it again. The history holds up to six images and 64 MiB of original DIB data.
 - **Region Screenshot + Windows Native OCR (`Ctrl+Shift+O`)**: Full-screen crosshair overlay captures any screen region via GDI and extracts text using Windows' built-in `Windows.Media.Ocr` engine (zero external OCR models), copying recognized text straight to clipboard.
 - **Command Palette + Live Calculator (`Alt+Space`)**: Indexed Start Menu app launcher (`.lnk`), instant arithmetic evaluator (`2 + 3 * 4`, `(10 + 5) / 3`), built-in Pillfer switches (`notch`, `pill`, `glass`, `obsidian`, `vinyl`, `ocr`, `pomodoro`), system actions (`terminal`, `explorer`, `settings`, `lock`), and `web <query>` search.
@@ -84,7 +95,7 @@ The microphone control affects the default Windows input device. A meeting app c
 - **Master, Display Brightness & Per-App Audio Mixer**: `CoreAudio` master + per-process `ISimpleAudioVolume` sliders plus **Display Brightness** slider via `Dxva2` DDC/CI (with automatic WMI laptop panel fallback).
 - **Bluetooth Device Battery & Privacy Indicators**: `SetupAPI` (`DEVPKEY_Bluetooth_Battery`) wireless headset/mouse battery readouts in System tab alongside `ConsentStore` Mic/Cam active app indicators and laptop AC/battery status.
 - **Updates**: Use **System** or the tray to check for releases and apply a verified download. To download in the background and install on the next launch, set `download_updates_in_background = true` in `%APPDATA%\Pillfer\config.toml` before opening Pillfer. The default asks before installing.
-- **AI Coding Agent Bridge**: Watches `Claude Code`, `Codex`, and `Antigravity` sessions with circular context `%` progress rings, completion toasts (`Working -> Done`), and local HMAC-SHA256 tool-approval server (`http://127.0.0.1:47329/hook`).
+- **AI Coding Agent Bridge** is off by default. Set `agent_enabled = true` in `%APPDATA%\Pillfer\config.toml` and restart to enable the tab, watchers and approval server. It watches `Claude Code`, `Codex`, and `Antigravity` sessions with circular context `%` progress rings, completion toasts (`Working -> Done`), and local HMAC-SHA256 tool-approval server (`http://127.0.0.1:47329/hook`).
 - **Auto-Hide Liquid Drop & Run at Startup**: Retracts into the top bezel when idle with squash-and-stretch drop kinematics, hides automatically during borderless fullscreen games/videos, and supports one-click **Run at Windows Startup** (`HKCU\...\Run`).
 
 ---
@@ -135,13 +146,13 @@ cargo build --release
 .\target\release\pillfer.exe
 ```
 
-> All 16 workspace unit tests (`island-core` 6, `island-platform` 6 `TabGuard` tests, `island-providers` 3, `island-render` HLSL compilation 1) pass cleanly under `cargo test --workspace`.
+> Run `cargo test --workspace` for the standard suite. The optional Windows tests require hardware and network access. With playback paused, run `powershell.exe -NoProfile -File scripts/test-windows.ps1` to provide a temporary, muted Windows media session with artwork. Add `-ArtworkChanges 32` to record memory samples during cover changes. See [the checklist](docs/CHECKLIST.md) for the latest results.
 
 ---
 
 ## Controls & Configuration
 
-- **Left Click Pill / Notch**: Expand card (`Media` / `Tools` / `Mixer` / `Agents` / `System`)
+- **Left Click Pill / Notch**: Expand card (`Media` / `Tools` / `Mixer` / `System`)
 - **`Alt + Space`**: Open Command Palette directly from anywhere
 - **`Ctrl + Shift + O`**: Launch Region Screenshot + Windows Native OCR
 - **Drag & Drop Files onto Island**: Stash directly into File Shelf
@@ -164,6 +175,7 @@ hide_in_fullscreen = true
 cursor_yield = true                # enables 4-signal TabGuard auto-dodge
 auto_hide_when_idle = true
 follow_mouse_monitor = false
+agent_enabled = false
 hook_port = 47329
 vinyl_artwork = false
 magnetic_reach = true

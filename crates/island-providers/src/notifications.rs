@@ -114,6 +114,7 @@ fn decode(item: &UserNotification, allow: &[String], mute: &[String]) -> Result<
         app_id,
         title: lines.remove(0),
         body: lines.join(" · "),
+        meeting_url: None,
         created_ticks: item.CreationTime()?.UniversalTime,
     }))
 }

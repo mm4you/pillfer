@@ -10,6 +10,7 @@ cbuffer GlassParams : register(b0) {
     float4 optics;     // (ior_strength, chroma_px, glass_thickness, dome_strength)
     float4 lighting;   // (cursor_x, cursor_y, cursor_intensity, material_blend)
     float4 accent;     // (accent_r, accent_g, accent_b, accent_strength)
+    float4 tint;
     float4 drop_fx;    // ready, suction progress, reserved, reserved
     float4 extra;      // (opacity, time_sec, yield_fade, ceiling_meniscus_k)
 };
@@ -223,6 +224,7 @@ float4 main(float4 sv_pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
 
     float3 final_rgb = lerp(glass_rgb, obsidian_rgb, saturate(lighting.w));
 
+    final_rgb = lerp(final_rgb, tint.rgb, tint.a * (1.0 + 0.6 * rim_line));
     float halo = drop_fx.x * (0.73 + 0.13 * sin(extra.y * 5.0));
     final_rgb += accent.xyz * (halo * (rim_line + 0.42 * edge_factor) + 0.38 * ripple);
     return float4(final_rgb * cov, cov);

@@ -1,6 +1,6 @@
 use crate::{
     dcomp::DCompContext,
-    ui_pass::{UiPass, UiSnapshot},
+    ui_pass::UiSnapshot,
 };
 use anyhow::Result;
 use island_core::*;
@@ -41,6 +41,62 @@ fn render_quick_actions_at_125_percent() -> Result<()> {
 #[ignore = "uses Windows WARP, no window, physical GPU, desktop capture or wallpaper"]
 fn software_overlay_frames() -> Result<()> {
     check_frames(DCompContext::software(950, 425, 1.25)?, true)
+}
+
+#[test]
+#[ignore = "compares Direct3D shader coverage with Win32 hit geometry using WARP"]
+fn glass_pixels_match_hit_geometry() -> Result<()> {
+    use windows::Win32::Graphics::Direct2D::*;
+    let mut device = DCompContext::software(760, 340, 1.)?;
+    let glass = crate::glass_pass::GlassPass::new(&device.d3d_device)?;
+    let config = Config { material_mode: MaterialMode::Obsidian, ..Default::default() };
+    let mut pixels = 0_u64;
+    for dpi in [1.0, 1.25, 1.5, 2.0] {
+        device.resize((STAGE_W * dpi) as u32, (STAGE_H * dpi) as u32, dpi)?;
+        let source = device.d2d_target.as_ref().unwrap();
+        let size = unsafe { source.GetPixelSize() };
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: unsafe { source.GetPixelFormat() },
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let staging = unsafe { device.d2d_ctx.CreateBitmap(size, None, 0, &props)? };
+        let pill = PillLayout { reach_x: 3.2, reach_y: -1.3, ..Default::default() };
+        let cases = [
+            pill,
+            PillLayout { top_y: 0., notch_blend: 1., reach_x: 0., reach_y: 0., ..pill },
+            PillLayout { notch_blend: 0.31, sub_radius: 18., ..pill },
+            PillLayout { top_y: 4.3, ceiling_meniscus_k: 17., notch_blend: 0.65, ..pill },
+            PillLayout { width: 404., height: 248., corner_radius: 25., ..pill },
+        ];
+        for layout in cases {
+            glass.render(&device.d3d_ctx, device.backbuffer_rtv.as_ref().unwrap(),
+                size.width, size.height, dpi, &layout, &config, 1., [0.; 2], 0., [0.; 3],
+                0., 1., 1., 0., [0.; 4], None);
+            unsafe { staging.CopyFromBitmap(None, source, None)?; }
+            let mapped = unsafe { staging.Map(D2D1_MAP_OPTIONS_READ)? };
+            let mut first = None;
+            let mut inside = 0;
+            for y in 0..size.height {
+                for x in 0..size.width {
+                    let a = unsafe { *mapped.bits.add((y * mapped.pitch + x * 4 + 3) as usize) };
+                    let distance = island_core::geometry::sdf_island(
+                        (x as f32 + 0.5) / dpi, (y as f32 + 0.5) / dpi, &layout);
+                    inside += u32::from(a >= 128);
+                    // Exactly on the contour either rounding of half coverage is valid.
+                    if (a >= 128) != (distance <= 0.) && distance.abs() > 0.0001 {
+                        first.get_or_insert((x, y, distance, a));
+                    }
+                    pixels += 1;
+                }
+            }
+            unsafe { staging.Unmap()?; }
+            assert!(inside > 1000);
+            assert_eq!(first, None, "DPI {dpi}, {layout:?}");
+        }
+    }
+    eprintln!("Checked {pixels} pixel centres against D3D11 glass coverage");
+    Ok(())
 }
 
 fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
@@ -167,7 +223,11 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     caffeine: Some(60),
                     update_version: Some("v0.2.10"),
                     download_percent: None,
+                    quick_open: false, quick_edit: false, quick_stats: None,
+                    settings: false, shortcut_error: false, weather: None,
                     battery: &Default::default(),
+                    idle_time: "09:41",
+                    idle_date: "21/12",
                     brightness: &Default::default(),
                     agents: &Default::default(),
                     shelf: &[ShelfItem {
@@ -178,6 +238,9 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     }],
                     selected_files: &[],
                     shelf_zip_busy: false,
+                    image_busy: false,
+                    export_feedback: None,
+                    qr: None,
                     drop_count: 0,
                     suction: None,
                     clips: &[],
@@ -191,7 +254,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     notice_elapsed: 0.,
                     copy_feedback: None,
                     active_drag_id: None,
-                    drag_vel_x: 0.,
+                    slider_motion: Default::default(),
                     live_capture_active: false,
                     volume_hud_alpha: 0.,
                 };
@@ -208,8 +271,33 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                 if expanded {
                     if !notch {
                         let name = if muted { "system-pill-obsidian" } else { "system-pill-glass" };
-                        preview(&renderer.dcomp, &mut renderer.ui_pass, &snap, &mut zones, name)?;
+                        preview(&mut renderer, &snap, &mut zones, name)?;
                     }
+                    let preferences = UiSnapshot {
+                        settings: true,
+                        layout: &PillLayout { height: 281., ..layout },
+                        ..snap
+                    };
+                    render(&mut renderer, &preferences, &mut zones)?;
+                    check_controls(&zones, preferences.layout, &[HitZoneId::Settings, HitZoneId::WidthBar, HitZoneId::RefractionBar,
+                        HitZoneId::FollowCursor, HitZoneId::PaletteShortcut, HitZoneId::OcrShortcut], 55., 18.);
+                    if !notch && !muted {
+                        preview(&mut renderer, &preferences, &mut zones, "settings")?;
+                    }
+                    for theme in island_core::config::Theme::ALL {
+                        let mut theme_config = config.clone();
+                        theme_config.apply_theme(theme);
+                        let themed = UiSnapshot { config: &theme_config, ..preferences };
+                        render(&mut renderer, &themed, &mut zones)?;
+                        if !notch && !muted {
+                            preview(&mut renderer, &themed, &mut zones, theme.key())?;
+                        }
+                    }
+                    let editor = UiSnapshot {quick_edit:true, ..preferences};
+                    render(&mut renderer, &editor, &mut zones)?;
+                    check_controls(&zones,editor.layout,&quick::Tool::ALL.map(HitZoneId::QuickPin),60.,20.);
+                    check_controls(&zones,editor.layout,&quick::Tool::ALL.map(HitZoneId::QuickDrag),130.,30.);
+                    if muted { preview(&mut renderer,&editor,&mut zones,"quick-editor")?; }
                     let sample = island_core::hardware::Stats {
                         cpu: Some(23.), gpu: Some(8.), gpu_temp: Some(54), cpu_temp: None,
                         network: Some((2.45, 0.17)), memory: Some((10<<30,16<<30)),
@@ -222,7 +310,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     render(&mut renderer, &hw_snap, &mut zones)?;
                     check_controls(&zones, &hw_layout, &[HitZoneId::Hardware, HitZoneId::HardwareNext], 45., 19.);
                     if !notch && muted {
-                        preview(&renderer.dcomp, &mut renderer.ui_pass, &hw_snap, &mut zones, "hardware")?;
+                        preview(&mut renderer, &hw_snap, &mut zones, "hardware")?;
                     }
                     let downloading = UiSnapshot { download_percent: Some(46), ..snap };
                     render(&mut renderer, &downloading, &mut zones)?;
@@ -239,6 +327,29 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         HitZoneId::ToolsSubFocus, HitZoneId::ToolsCamera, HitZoneId::TriggerOcr,
                     ], 45., 21.);
                     check_controls(&zones, &layout, &[HitZoneId::ShelfCopyPaths, HitZoneId::ShelfOpenFolder, HitZoneId::ShelfZip], 62., 18.);
+                    let mut sample_image = snap.shelf[0].clone();
+                    sample_image.path = "Picture.PNG".into();
+                    let export = UiSnapshot {
+                        shelf: &[sample_image],
+                        layout: &PillLayout { height: layout.height + 47., ..layout },
+                        ..shelf_snap
+                    };
+                    render(&mut renderer, &export, &mut zones)?;
+                    use island_core::shelf::ImageAction::*;
+                    check_controls(&zones, export.layout, &[Png, Jpeg, WebP, HalfSize].map(HitZoneId::ShelfImage), 60., 18.);
+                    if !notch && !muted {
+                        preview(&mut renderer, &export, &mut zones, "image-export")?;
+                    }
+                    let qr_view = island_core::state::QrView {
+                        dark: (0..441).map(|i| i % 3 == 1).collect(),
+                        width: 21,
+                        label: "Photo.png".into(),
+                        file: true,
+                    };
+                    let qr_snap = UiSnapshot { qr: Some(&qr_view), ..shelf_snap };
+                    render(&mut renderer, &qr_snap, &mut zones)?;
+                    check_controls(&zones, &layout, &[HitZoneId::CloseQr], 60., 20.);
+                    assert!(zones.iter().all(|zone| zone.id != HitZoneId::ShelfQr));
                     // Color bars substitute for webcam frames. No camera permission is required.
                     use island_core::booth::{Filter, Frame, Phase, View};
                     let camera_layout = PillLayout {
@@ -254,9 +365,9 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         image::open(path)?.resize_to_fill(640, 360, image::imageops::FilterType::Lanczos3).into_rgba8()
                     } else { bars };
                     for p in sample.pixels_mut() { p.0.swap(0, 2); }
-                    for phase in [Phase::Live, Phase::Review, Phase::Saved, Phase::Unavailable, Phase::AccessDenied] {
+                    for phase in [Phase::Live, Phase::Review, Phase::SaveFailed, Phase::Saved, Phase::Unavailable, Phase::AccessDenied] {
                         let view = View {
-                            phase, filter: Filter::Original,
+                            phase, filter: Filter::Original, saved: None, open_failed: false,
                             frame: (!matches!(phase, Phase::Unavailable | Phase::AccessDenied)).then(|| std::sync::Arc::new(
                                 Frame::from_bgra(640, 360, sample.as_raw().clone(), Filter::Original).unwrap()
                             )),
@@ -267,14 +378,31 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         render(&mut renderer, &camera, &mut zones)?;
                         let expected = match phase {
                             Phase::Live => vec![HitZoneId::CameraShutter, HitZoneId::CameraFilter(0), HitZoneId::CameraFilter(5)],
-                            Phase::Review => vec![HitZoneId::CameraStart, HitZoneId::CameraSave],
+                            Phase::Saved => vec![HitZoneId::CameraStart, HitZoneId::CameraCopy, HitZoneId::CameraOpen],
+                            Phase::Review | Phase::SaveFailed => vec![HitZoneId::CameraStart, HitZoneId::CameraCopyImage, HitZoneId::CameraSave],
                             Phase::Unavailable | Phase::AccessDenied => vec![HitZoneId::CameraPermissions, HitZoneId::CameraStart],
                             _ => vec![HitZoneId::CameraStart],
                         };
                         check_controls(&zones, &camera_layout, &expected, 45., 19.);
                         if !notch && muted {
-                            preview(&renderer.dcomp, &mut renderer.ui_pass, &camera, &mut zones,
+                            preview(&mut renderer, &camera, &mut zones,
                                 &format!("camera-{phase:?}"))?;
+                        }
+                    }
+                    for phase in [Phase::Saving, Phase::Saved, Phase::SaveFailed] {
+                        let view = View { phase, saved: Some("Pillfer-demo.png".into()), ..Default::default() };
+                        let camera = UiSnapshot {
+                            layout: &camera_layout, booth: &view, tools_sub: ToolsSubTab::Camera, ..shelf_snap
+                        };
+                        render(&mut renderer, &camera, &mut zones)?;
+                        assert!(zones.iter().all(|z| !matches!(z.id, HitZoneId::CameraSave | HitZoneId::CameraCopyImage | HitZoneId::CameraShutter)));
+                        match phase {
+                            Phase::Saved => {
+                                check_controls(&zones, &camera_layout, &[HitZoneId::CameraStart, HitZoneId::CameraCopy, HitZoneId::CameraOpen], 45., 19.);
+                                if !notch && muted { preview(&mut renderer, &camera, &mut zones, "camera-recent")?; }
+                            }
+                            Phase::Saving => assert!(zones.iter().all(|z| z.id != HitZoneId::CameraStart)),
+                            _ => check_controls(&zones, &camera_layout, &[HitZoneId::CameraStart], 45., 19.),
                         }
                     }
                     renderer.clear_camera();
@@ -369,8 +497,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     assert!(positions.contains(&5) && positions.contains(&8));
                     assert_eq!(positions.last(), Some(&11));
                     preview(
-                        &renderer.dcomp,
-                        &mut renderer.ui_pass,
+                        &mut renderer,
                         &selection,
                         &mut zones,
                         "notes",
@@ -381,12 +508,22 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         ..selection
                     };
                     preview(
-                        &renderer.dcomp,
-                        &mut renderer.ui_pass,
+                        &mut renderer,
                         &preedit,
                         &mut zones,
                         "inline-ime",
                     )?;
+                    let search = UiSnapshot {
+                        tools_sub: ToolsSubTab::Palette,
+                        palette: &PaletteState { query: "Mở nhạc mới".into(), ..Default::default() },
+                        note_selection: (3, 7),
+                        ..selection
+                    };
+                    render(&mut renderer, &search, &mut zones)?;
+                    let field = zones.iter().find(|z| z.id == HitZoneId::NoteInput).unwrap();
+                    assert_eq!(renderer.note_position(field.left + 6.), 0);
+                    assert_eq!(renderer.note_position(field.right - 7.), 11);
+                    preview(&mut renderer, &search, &mut zones, "palette-edit")?;
                     let player = MediaState {
                         active: true,
                         playing: true,
@@ -410,12 +547,65 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         ..snap
                     };
                     preview(
-                        &renderer.dcomp,
-                        &mut renderer.ui_pass,
+                        &mut renderer,
                         &media_snap,
                         &mut zones,
                         "player",
                     )?;
+                    use island_core::audio_output::{AudioOutput, OutputKind, OutputPanel};
+                    let mut outputs = OutputPanel::default();
+                    for (index, (name, kind)) in [("Speakers", OutputKind::Speakers), ("Studio Headphones", OutputKind::Headphones)].into_iter().enumerate() {
+                        outputs.devices.push(AudioOutput { name: name.into(), kind, id: index.to_string(), container: None, is_default: index == 0 });
+                    }
+                    let mixer = UiSnapshot {
+                        tab: ExpandedTab::AudioMixer, outputs: &outputs,
+                        brightness: &BrightnessState { supported: true, level: 64 },
+                        audio: &AudioState {
+                            master_volume: 0.9,
+                            sessions: vec![AppAudioSession { pid: 42, name: "Microsoft Edge".into(), volume: 0.76, muted: false }],
+                            ..Default::default()
+                        },
+                        layout: &PillLayout { height: 224., ..base },
+                        ..media_snap
+                    };
+                    render(&mut renderer, &mixer, &mut zones)?;
+                    check_controls(&zones, mixer.layout, &[HitZoneId::ChooseOutput(0, 0), HitZoneId::ChooseOutput(1, 0)], 120., 25.);
+                    assert!(!zones.iter().any(|z| z.id == HitZoneId::TabAgents));
+                    preview(&mut renderer, &mixer, &mut zones, "outputs")?;
+                    let opt_in = UiSnapshot {
+                        config: &Config { agent_enabled: true, ..config.clone() },
+                        tab: ExpandedTab::Agents,
+                        ..mixer
+                    };
+                    render(&mut renderer, &opt_in, &mut zones)?;
+                    assert!(zones.iter().any(|z| z.id == HitZoneId::TabAgents));
+                    let mut switched = OutputPanel::default();
+                    let mut next = outputs.devices.clone();
+                    next[0].is_default = false;
+                    next[1].is_default = true;
+                    switched.update(next);
+                    switched.feedback = Some((true, format!("{} · Studio Headphones", vi.t("audio_changed")), 2.6));
+                    let switched_snap = UiSnapshot { outputs: &switched, ..mixer };
+                    render(&mut renderer, &switched_snap, &mut zones)?;
+                    assert!(zones.iter().any(|z| z.id == HitZoneId::ChooseOutput(1, switched.revision())));
+                    preview(&mut renderer, &switched_snap, &mut zones, "outputs-headphones")?;
+                    let mut wireless = OutputPanel::default();
+                    for (index, (name, kind)) in [("Studio Air", OutputKind::Bluetooth), ("HDMI 2", OutputKind::Display), ("USB DAC", OutputKind::Other)].into_iter().enumerate() {
+                        wireless.devices.push(AudioOutput { name: name.into(), kind, id: index.to_string(), container: None, is_default: index == 0 });
+                    }
+                    let battery = BatteryState {
+                        bluetooth: vec![BtDeviceBattery { container: None, name: "Studio Air".into(), percent: 78 }],
+                        ..Default::default()
+                    };
+                    let devices = UiSnapshot { outputs: &wireless, battery: &battery, ..mixer };
+                    render(&mut renderer, &devices, &mut zones)?;
+                    check_controls(&zones, devices.layout, &[HitZoneId::ChooseOutput(0, 0), HitZoneId::ChooseOutput(1, 0), HitZoneId::NextOutputs], 30., 24.);
+                    preview(&mut renderer, &devices, &mut zones, "outputs-wireless")?;
+                    wireless.next_page();
+                    let last_page = UiSnapshot { outputs: &wireless, ..mixer };
+                    render(&mut renderer, &last_page, &mut zones)?;
+                    assert!(zones.iter().any(|z| z.id == HitZoneId::ChooseOutput(2, wireless.revision())));
+                    preview(&mut renderer, &last_page, &mut zones, "outputs-other")?;
                     let shelf_snap = UiSnapshot {
                         tab: ExpandedTab::Tools,
                         tools_sub: ToolsSubTab::Shelf,
@@ -423,8 +613,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         ..media_snap
                     };
                     preview(
-                        &renderer.dcomp,
-                        &mut renderer.ui_pass,
+                        &mut renderer,
                         &shelf_snap,
                         &mut zones,
                         "shelf",
@@ -442,7 +631,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     render(&mut renderer, &duplicates, &mut zones)?;
                     check_controls(&zones, &populated, &[HitZoneId::ShelfRow(1), HitZoneId::ShelfRow(2)], 160., 20.);
                     if !notch {
-                        preview(&renderer.dcomp, &mut renderer.ui_pass, &duplicates, &mut zones, "shelf-duplicates")?;
+                        preview(&mut renderer, &duplicates, &mut zones, "shelf-duplicates")?;
                     }
                 }
                 let time_layout = PillLayout {
@@ -512,9 +701,68 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                 if !notch {
                     let name = format!("volume-{}-{}", if expanded { "focus" } else { "pill" },
                         if muted { "muted" } else { "full" });
-                    preview(&renderer.dcomp, &mut renderer.ui_pass, &volume, &mut zones, &name)?;
+                    preview(&mut renderer, &volume, &mut zones, &name)?;
                 }
                 if !expanded && !muted {
+                    for (name, percent, charging) in [("desktop", None, false), ("low", Some(12), false), ("charging", Some(100), true)] {
+                        let idle = UiSnapshot {
+                            mode: IslandMode::Idle,
+                            compact_t: 0.,
+                            media: &Default::default(),
+                            layout: &PillLayout { width: if notch { 138. } else { 126. }, height: 26., ..volume_layout },
+                            battery: &BatteryState {
+                                has_battery: percent.is_some(),
+                                percent: percent.unwrap_or(0),
+                                charging,
+                                ..Default::default()
+                            },
+                            volume_hud_alpha: 0.,
+                            ..volume
+                        };
+                        render(&mut renderer, &idle, &mut zones)?;
+                        if name == "charging" {
+                            let stats = hardware::Stats {cpu:Some(23.),gpu:Some(8.),memory:Some((10,16)),..Default::default()};
+                            let quick = UiSnapshot {quick_stats:Some(&stats),quick_open:true,
+                                layout:&PillLayout {width:412.,height:94.,corner_radius:if notch {15.} else {23.},..volume_layout},..idle};
+                            render(&mut renderer,&quick,&mut zones)?;
+                            check_controls(&zones,quick.layout,&quick::Tool::ALL.map(HitZoneId::Quick),44.,32.);
+                            preview(&mut renderer,&quick,&mut zones,"quick-bar")?;
+                            let mut custom = config.clone();
+                            custom.quick_tools = vec![quick::Tool::Settings, quick::Tool::Hardware];
+                            let pinned = UiSnapshot { config:&custom, layout:&PillLayout{width:220., ..*quick.layout},..quick };
+                            render(&mut renderer,&pinned,&mut zones)?;
+                            check_controls(&zones,pinned.layout,&custom.quick_tools.iter().copied().map(HitZoneId::Quick).collect::<Vec<_>>(),44.,32.);
+                            assert!(zones.iter().all(|z| z.id != HitZoneId::Quick(quick::Tool::Camera)));
+                            preview(&mut renderer,&pinned,&mut zones,"quick-pinned")?;
+                            let song = UiSnapshot {
+                                media: &MediaState { active: true, playing: true, title: "Night Drive".into(), artist: "Pillfer".into(), ..Default::default() },
+                                mode: IslandMode::Compact, compact_t: 1., ..quick
+                            };
+                            render(&mut renderer, &song, &mut zones)?;
+                            check_controls(&zones, song.layout, &quick::Tool::ALL.map(HitZoneId::Quick), 44., 32.);
+                            preview(&mut renderer, &song, &mut zones, "quick-music")?;
+                            let drop = UiSnapshot { drop_count: 2, ..quick };
+                            render(&mut renderer, &drop, &mut zones)?;
+                            assert!(zones.iter().all(|z| !matches!(z.id, HitZoneId::Quick(_))));
+                            let priority = UiSnapshot {volume_hud_alpha:1.,..quick};
+                            render(&mut renderer,&priority,&mut zones)?;
+                            assert!(zones.iter().all(|z| !matches!(z.id, HitZoneId::Quick(_))));
+                        }
+                        if !notch {
+                            preview(&mut renderer, &idle, &mut zones, &format!("idle-{name}"))?;
+                        }
+                    }
+                    let playing = UiSnapshot {
+                        media: &MediaState { active: true, playing: true, ..Default::default() },
+                        layout: &volume_layout,
+                        volume_hud_alpha: 1.0,
+                        ..snap
+                    };
+                    render(&mut renderer, &playing, &mut zones)?;
+                    assert!(zones.iter().all(|zone| zone.id == HitZoneId::IslandBody));
+                    if !notch {
+                        preview(&mut renderer, &playing, &mut zones, "volume-playing")?;
+                    }
                     for level in [0.0, 0.22, 0.56] {
                         let middle = UiSnapshot {
                             audio: &AudioState { master_volume: level, ..Default::default() },
@@ -523,7 +771,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         render(&mut renderer, &middle, &mut zones)?;
                         if !notch {
                             let name = format!("volume-{}", (level * 100.0) as u32);
-                            preview(&renderer.dcomp, &mut renderer.ui_pass, &middle, &mut zones, &name)?;
+                            preview(&mut renderer, &middle, &mut zones, &name)?;
                         }
                     }
                 }
@@ -532,25 +780,47 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     let ready = UiSnapshot { layout: &tray, drop_count: 4, ..snap };
                     render(&mut renderer, &ready, &mut zones)?;
                     assert!(zones.is_empty());
+                    if !muted {
+                        preview(&mut renderer, &ready, &mut zones, "file-ready")?;
+                        let held = UiSnapshot {
+                            layout: &PillLayout { width: 166., height: 28., corner_radius: 14., ..tray },
+                            shelf: &[snap.shelf[0].clone(), snap.shelf[0].clone(), snap.shelf[0].clone(), snap.shelf[0].clone()],
+                            mode: IslandMode::Idle, expand_t: 0., compact_t: 0.,
+                            privacy: &Default::default(), mic_muted: None, caffeine: None,
+                            media: &Default::default(), ..snap
+                        };
+                        render(&mut renderer, &held, &mut zones)?;
+                        assert!(zones.iter().any(|z| z.id == HitZoneId::ToolsSubShelf));
+                        preview(&mut renderer, &held, &mut zones, "file-badge")?;
+                    }
                     let mut anim = island_core::shelf::SuctionAnimState::new([tray.center_x - 70., 23.], 4);
                     for _ in 0..3 { anim.step(0.05); }
                     let flight = UiSnapshot { layout: &tray, suction: Some(anim), ..snap };
                     render(&mut renderer, &flight, &mut zones)?;
                     assert!(zones.is_empty());
-                    if !notch && muted {
-                        preview(&renderer.dcomp, &mut renderer.ui_pass, &flight, &mut zones, "file-flight")?;
+                    if !muted {
+                        preview(&mut renderer, &flight, &mut zones, "file-flight")?;
                     }
                     for _ in 0..3 { anim.step(0.05); }
-                    let impact = UiSnapshot { suction: Some(anim), ..flight };
+                    let squash = anim.squash();
+                    let compressed = PillLayout {
+                        width: tray.width / (1. - squash),
+                        height: tray.height * (1. - squash),
+                        ..tray
+                    };
+                    let impact = UiSnapshot { layout: &compressed, suction: Some(anim), ..flight };
                     render(&mut renderer, &impact, &mut zones)?;
                     assert!(zones.is_empty());
+                    if !muted {
+                        preview(&mut renderer, &impact, &mut zones, "file-impact")?;
+                    }
                 }
                 if expanded && !notch {
                     let focus_layout = PillLayout { top_y: 12.0, ..time_layout };
                     let focus_locale = island_core::i18n::Locale::load("vi", 0);
                     let focus_preview = UiSnapshot { layout: &focus_layout, locale: &focus_locale, ..clock_snap };
                     let name = if muted { "focus-obsidian" } else { "focus-glass" };
-                    preview(&renderer.dcomp, &mut renderer.ui_pass, &focus_preview, &mut zones, name)?;
+                    preview(&mut renderer, &focus_preview, &mut zones, name)?;
                     let vi = island_core::i18n::Locale::load("vi", 0);
                     let notice = island_core::notification::Notice {
                         id: 93,
@@ -558,6 +828,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         app: "Pillfer".into(),
                         title: vi.t("update_current").into(),
                         body: String::new(),
+                        meeting_url: None,
                         created_ticks: 0,
                     };
                     let notice_layout = PillLayout {
@@ -574,7 +845,13 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     assert!(renderer.ui_pass.update_logo.is_some());
                     assert!(zones.iter().any(|zone| zone.id == HitZoneId::DismissNotification(93)));
                     let name = if muted { "update-obsidian" } else { "update-glass" };
-                    preview(&renderer.dcomp, &mut renderer.ui_pass, &notice_snap, &mut zones, name)?;
+                    preview(&mut renderer, &notice_snap, &mut zones, name)?;
+                    let message = island_core::notification::Notice {
+                        app_id: "sample".into(), app: "Lịch".into(), title: "Họp nhóm · 09:30".into(),
+                        body: "Mở liên kết họp".into(), ..notice.clone()
+                    };
+                    let message_snap = UiSnapshot { notice: Some(&message), ..notice_snap };
+                    preview(&mut renderer, &message_snap, &mut zones, "meeting")?;
                     let footer_layout = PillLayout {
                         height: time_layout.height + crate::ui_pass::UPDATE_FOOTER_HEIGHT,
                         top_y: 12.0,
@@ -591,7 +868,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     let watch = zones.iter().find(|zone| zone.id == HitZoneId::WatchToggle).unwrap();
                     assert!(close.top > watch.bottom);
                     let name = if muted { "update-expanded-obsidian" } else { "update-expanded-glass" };
-                    preview(&renderer.dcomp, &mut renderer.ui_pass, &footer_snap, &mut zones, name)?;
+                    preview(&mut renderer, &footer_snap, &mut zones, name)?;
                 }
                 let art_media = MediaState {
                     active: true,
@@ -617,7 +894,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
         }
     }
     assert_eq!(renderer.capture_count(), 0);
-    assert_eq!(presented, 106);
+    assert_eq!(presented, 186);
     eprintln!(
         "Overlay: {presented} frames through render_frame, {retries} retries in {:?}",
         start.elapsed()
@@ -652,8 +929,7 @@ fn check_controls(
 }
 
 fn preview(
-    device: &DCompContext,
-    ui: &mut UiPass,
+    renderer: &mut crate::Renderer,
     snap: &UiSnapshot<'_>,
     zones: &mut Vec<HitZone>,
     name: &str,
@@ -661,37 +937,22 @@ fn preview(
     if std::env::var_os("PILLFER_PREVIEW_DIR").is_none() {
         return Ok(());
     }
-    use windows::Win32::Graphics::Direct2D::{Common::*, *};
+    use windows::Win32::Graphics::Direct2D::*;
+    let device = &renderer.dcomp;
     let ctx = &device.d2d_ctx;
     let layout = snap.layout;
     let left = layout.center_x - layout.width / 2.;
     let top = layout.top_y;
-    let bg = D2D1_COLOR_F {
-        r: 0.052,
-        g: 0.054,
-        b: 0.067,
-        a: 1.,
-    };
-    unsafe {
-        ctx.BeginDraw();
-        ctx.Clear(None);
-        let brush = ctx.CreateSolidColorBrush(&bg, None)?;
-        let shape = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left,
-                top,
-                right: left + layout.width,
-                bottom: top + layout.height,
-            },
-            radiusX: 28.,
-            radiusY: 28.,
-        };
-        ctx.FillRoundedRectangle(&shape, &brush);
-        ctx.EndDraw(None, None)?;
-    }
-    ui.render(&device.d2d_factory, ctx, snap, zones)?;
-    if let Some(dir) = std::env::var_os("PILLFER_PREVIEW_DIR").filter(|_| layout.notch_blend == 0.)
-    {
+    let blend = if snap.config.material_mode == MaterialMode::Obsidian { 1. } else { 0. };
+    // Use the app's own shader over the generated test backdrop. No desktop capture.
+    renderer.glass_pass.render(&device.d3d_ctx, device.backbuffer_rtv.as_ref().unwrap(),
+        device.phys_w, device.phys_h, device.dpi_scale, layout, snap.config, blend, snap.cursor_xy,
+        0., [0.35, 0.72, 1.], 0.18, snap.drop_opacity, snap.yield_fade, snap.time_sec,
+        [if snap.drop_count > 0 { 1. } else { 0. }, snap.suction.map_or(1., |anim| anim.ripple()), 0., 0.],
+        renderer.backdrop_gpu.as_ref());
+    renderer.ui_pass.render(&device.d2d_factory, ctx, snap, zones)?;
+    if let Some(dir) = std::env::var_os("PILLFER_PREVIEW_DIR") {
+        let suffix = if layout.notch_blend > 0.5 { "-notch" } else { "" };
         let source = device.d2d_target.as_ref().unwrap();
         unsafe {
             let props = D2D1_BITMAP_PROPERTIES1 {
@@ -706,7 +967,11 @@ fn preview(
             let mut frame = image::RgbaImage::new(size.width, size.height);
             for (x, y, pixel) in frame.enumerate_pixels_mut() {
                 let p = mapped.bits.add((y * mapped.pitch + x * 4) as usize);
-                *pixel = image::Rgba([*p.add(2), *p.add(1), *p, *p.add(3)]);
+                let a = *p.add(3);
+                let straight = |v: u8| if a == 0 { 0 } else {
+                    ((u32::from(v) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+                };
+                *pixel = image::Rgba([straight(*p.add(2)), straight(*p.add(1)), straight(*p), a]);
             }
             staging.Unmap()?;
             let scale = device.dpi_scale;
@@ -719,7 +984,7 @@ fn preview(
             );
             preview
                 .to_image()
-                .save(std::path::PathBuf::from(dir).join(format!("{name}.png")))?;
+                .save(std::path::PathBuf::from(dir).join(format!("{name}{suffix}.png")))?;
         }
     }
     device.present()

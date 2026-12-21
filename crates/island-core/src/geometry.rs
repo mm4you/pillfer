@@ -78,6 +78,9 @@ pub enum HitZoneId {
     CameraPermissions,
     CameraShutter,
     CameraSave,
+    CameraOpen,
+    CameraCopy,
+    CameraCopyImage,
     CameraFilter(u8),
     ToolsSubClips,
     ToolsSubFocus,
@@ -99,7 +102,11 @@ pub enum HitZoneId {
     ShelfCopyPaths,
     ShelfOpenFolder,
     ShelfZip,
+    ShelfImage(crate::shelf::ImageAction),
     ClipCopy(u64),
+    ClipQr(u64),
+    ShelfQr,
+    CloseQr,
     PaletteItem(usize),
     BrightnessBar,
     MediaPrev,
@@ -111,7 +118,7 @@ pub enum HitZoneId {
     MicMute(Option<bool>),
     Caffeine,
     CaffeineDuration(u16),
-    ChooseOutput(usize),
+    ChooseOutput(usize, u32),
     NextOutputs,
     AppVolumeBar(u32),
     PermissionAllow,
@@ -125,6 +132,17 @@ pub enum HitZoneId {
     CheckUpdates,
     DeferUpdate,
     SkipUpdate,
+    Settings,
+    Theme(crate::config::Theme),
+    RefractionBar,
+    WidthBar,
+    FollowCursor,
+    PaletteShortcut,
+    OcrShortcut,
+    Quick(crate::quick::Tool),
+    QuickEdit,
+    QuickPin(crate::quick::Tool),
+    QuickDrag(crate::quick::Tool),
     Hardware,
     HardwareNext,
     CycleLanguage,
@@ -178,7 +196,7 @@ fn sd_macbook_notch(px: f32, py: f32, cx: f32, top_y: f32, w: f32, h: f32, r_bot
         let d_ear = ex.max(ey).max(re - (ex * ex + ey * ey).sqrt());
         d_unclipped = d_unclipped.min(d_ear);
     }
-    d_unclipped.max(top_y - py)
+    d_unclipped
 }
 
 #[inline]
@@ -195,34 +213,16 @@ fn smin_poly(a: f32, b: f32, k: f32) -> f32 {
 pub fn sdf_island(px: f32, py: f32, layout: &PillLayout) -> f32 {
     let hw = (layout.width * 0.5).max(4.0);
     let hh = (layout.height * 0.5).max(4.0);
-    let cy = layout.top_y + hh;
-
-    let d_pill = sd_round_box(px - layout.center_x, py - cy, hw, hh, layout.corner_radius);
-    let d_main = if layout.notch_blend <= 0.001 {
-        d_pill
-    } else if layout.notch_blend >= 0.999 {
-        sd_macbook_notch(
-            px,
-            py,
-            layout.center_x,
-            layout.top_y,
-            layout.width,
-            layout.height,
-            layout.corner_radius,
-            layout.ear_radius,
-        )
+    let cx = layout.center_x + layout.reach_x;
+    let top = layout.top_y + layout.reach_y;
+    let blend = layout.notch_blend.clamp(0., 1.);
+    let d_pill = sd_round_box(px - cx, py - (top + hh), hw, hh, layout.corner_radius);
+    let d_main = if blend > 0.001 {
+        let notch = sd_macbook_notch(px, py, cx, top, layout.width, layout.height,
+            layout.corner_radius, layout.ear_radius);
+        d_pill + (notch - d_pill) * blend
     } else {
-        let d_notch = sd_macbook_notch(
-            px,
-            py,
-            layout.center_x,
-            layout.top_y,
-            layout.width,
-            layout.height,
-            layout.corner_radius,
-            layout.ear_radius,
-        );
-        d_pill * (1.0 - layout.notch_blend) + d_notch * layout.notch_blend
+        d_pill
     };
 
     let d_combined = if layout.sub_radius > 0.5 {
@@ -234,12 +234,18 @@ pub fn sdf_island(px: f32, py: f32, layout: &PillLayout) -> f32 {
         d_main
     };
 
-    if layout.ceiling_meniscus_k > 0.1 {
-        let d_ceil = py.max(-6.0);
-        smin_poly(d_combined, d_ceil, layout.ceiling_meniscus_k).max(-py)
+    // The shader clips after blending the body, satellite and top bridge.
+    let bridge = layout.ceiling_meniscus_k > 0.1;
+    let mut distance = if bridge {
+        smin_poly(d_combined, py.max(-6.), layout.ceiling_meniscus_k)
     } else {
         d_combined
+    };
+    if blend > 0.01 {
+        let t = (blend * 2.).min(1.);
+        distance = distance.max(-1000. * (1. - t) + (top - py) * t);
     }
+    if bridge { distance.max(-py) } else { distance }
 }
 
 #[cfg(test)]

@@ -10,6 +10,58 @@ use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+// Only one monitor call in flight. A slow DDC/CI or WMI call must never
+// queue a replay of the whole drag or block clipboard and OCR commands.
+pub(crate) fn start(
+    rt: &tokio::runtime::Handle,
+    events: crossbeam_channel::Sender<island_core::IslandEvent>,
+) -> tokio::sync::watch::Sender<(u64, u8)> {
+    start_with(rt, events, query_brightness, set_brightness)
+}
+
+fn start_with(
+    rt: &tokio::runtime::Handle,
+    events: crossbeam_channel::Sender<island_core::IslandEvent>,
+    query: fn() -> BrightnessState,
+    write: fn(u8) -> BrightnessState,
+) -> tokio::sync::watch::Sender<(u64, u8)> {
+    let (levels, mut pending) = tokio::sync::watch::channel((0, 0));
+    rt.spawn(async move {
+        use island_core::IslandEvent::BrightnessUpdated;
+        if let Ok(initial) = tokio::task::spawn_blocking(query).await {
+            let _ = events.send(BrightnessUpdated(0, initial));
+        }
+        while pending.changed().await.is_ok() {
+            let (revision, target) = *pending.borrow_and_update();
+            let next = tokio::time::Instant::now() + std::time::Duration::from_millis(80);
+            if let Ok(result) = tokio::task::spawn_blocking(move || write(target)).await {
+                let _ = events.send(BrightnessUpdated(revision, result));
+            }
+            tokio::time::sleep_until(next).await;
+        }
+    });
+    levels
+}
+
+#[test]
+fn slow_monitor_skips_intermediate_drag_values() {
+    use island_core::IslandEvent::BrightnessUpdated;
+    use std::time::Duration;
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_time().build().unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let levels = start_with(rt.handle(), tx, BrightnessState::default, |level| {
+        BrightnessState { supported: true, level }
+    });
+    let read = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(read(), BrightnessUpdated(0, _)));
+    levels.send_replace((1, 80));
+    assert!(matches!(read(), BrightnessUpdated(1, _)));
+    for id in 2..=1000 {
+        levels.send_replace((id, (id % 101) as u8));
+    }
+    assert!(matches!(read(), BrightnessUpdated(1000, BrightnessState { level: 91, .. })));
+}
+
 pub fn query_brightness() -> BrightnessState {
     if let Some(level) = query_ddcci() {
         return BrightnessState {

@@ -1,0 +1,5 @@
+<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>
+  <path fill='#999999' d='M9 8 H23 A8 8 0 0 1 23 24 H9 A8 8 0 0 1 9 8Z'/>
+  <path fill='black' d='M9 9 H23 A7 7 0 0 1 23 23 H9 A7 7 0 0 1 9 9Z'/>
+  <path fill='white' d='M6 16 A3 3 0 1 0 12 16 A3 3 0 1 0 6 16Z'/>
+</svg>

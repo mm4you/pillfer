@@ -10,6 +10,23 @@ pub struct Shelf {
     next_id: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum ImageAction {
+    Png,
+    Jpeg,
+    WebP,
+    HalfSize,
+}
+
+pub fn selected_image<'a>(items: &'a [ShelfItem], selected: &[u64]) -> Option<&'a str> {
+    let [id] = selected else { return None };
+    let path = &items.iter().find(|item| item.id == *id)?.path;
+    let ext = Path::new(path).extension()?.to_str()?;
+    ["png", "jpg", "jpeg", "webp"].iter()
+        .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        .then_some(path)
+}
+
 impl ShelfItem {
     /// Keep a bare filename unless another shelf entry would look identical.
     /// Compare the entire shelf, including rows on other pages.
@@ -51,18 +68,34 @@ impl Shelf {
         shelf
     }
 
-    pub fn persist(&self, enabled: bool) -> anyhow::Result<()> {
-        self.persist_to(&Config::app_dir(), enabled)
+    pub fn persist(&self, enabled: bool, restoring: Option<&[String]>) -> anyhow::Result<()> {
+        self.persist_to(&Config::app_dir(), enabled, restoring)
     }
 
-    fn persist_to(&self, dir: &Path, enabled: bool) -> anyhow::Result<()> {
+    fn persist_to(&self, dir: &Path, enabled: bool, restoring: Option<&[String]>) -> anyhow::Result<()> {
         let file = dir.join("shelf.json");
-        if enabled && !self.items.is_empty() {
+        let mut paths: Vec<_> = self.items.iter().map(|item| item.path.clone()).collect();
+        // Keep remembered rows until their metadata is known. Never wait for a
+        // network drive just to save a local drop or quit the application.
+        if enabled && let Some(excluded) = restoring {
+            match fs::read(&file) {
+                Ok(data) => {
+                    for old in serde_json::from_slice::<Vec<String>>(&data)? {
+                        if paths.len() == CAPACITY { break; }
+                        if !paths.iter().chain(excluded).any(|p| p.eq_ignore_ascii_case(&old)) {
+                            paths.push(old);
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if enabled && !paths.is_empty() {
             fs::create_dir_all(dir)?;
-            let paths: Vec<_> = self.items.iter().map(|item| &item.path).collect();
-            let temp = file.with_extension("json.tmp");
-            fs::write(&temp, serde_json::to_vec(&paths)?)?;
-            fs::rename(temp, file)?;
+            let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+            serde_json::to_writer(&mut temp, &paths)?;
+            temp.persist(file).map_err(|e| e.error)?;
         } else if file.exists() {
             fs::remove_file(file)?;
         }
@@ -104,6 +137,29 @@ impl Shelf {
         self.items.truncate(CAPACITY);
         self.selected
             .retain(|id| self.items.iter().any(|item| item.id == *id));
+        added
+    }
+
+    // Reserve stable row IDs in request order. Metadata for an older drive can
+    // arrive after a newer local drop, which must stay at the front.
+    pub fn reserve_batch(&mut self) -> u64 {
+        let base = self.next_id;
+        self.next_id += CAPACITY as u64;
+        base
+    }
+
+    pub fn merge_batch(&mut self, base: u64, batch: Shelf) -> usize {
+        let index = self.items.iter().take_while(|row| row.id > base).count();
+        let mut added = 0;
+        for mut item in batch.items {
+            if index + added >= CAPACITY { break; }
+            if self.items.iter().any(|row| row.path.eq_ignore_ascii_case(&item.path)) { continue; }
+            added += 1;
+            item.id = base + added as u64;
+            self.items.insert(index + added - 1, item);
+        }
+        self.items.truncate(CAPACITY);
+        self.selected.retain(|id| self.items.iter().any(|row| row.id == *id));
         added
     }
 
@@ -248,6 +304,24 @@ mod tests {
     }
 
     #[test]
+    fn drop_during_slow_restore_preserves_unresolved_paths_on_disk() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let paths = ["first", "second", "new"].map(|f| dir.path().join(f).display().to_string());
+        for file in &paths { fs::write(file, "sample")?; }
+        let mut previous = Shelf::default();
+        previous.add(paths[..2].to_vec());
+        previous.persist_to(dir.path(), true, None)?;
+        let mut shelf = Shelf::default();
+        shelf.add(vec![paths[2].clone()]);
+        shelf.persist_to(dir.path(), true, Some(&paths[..1]))?;
+        let restored = Shelf::restore_from(dir.path(), true);
+        assert_eq!(restored.items.len(), 2);
+        assert_eq!(restored.items[0].path, paths[2]);
+        assert_eq!(restored.items[1].path, paths[1]);
+        Ok(())
+    }
+
+    #[test]
     fn persistence_is_optional_and_never_deletes_source_files() -> anyhow::Result<()> {
         let dir = std::env::temp_dir().join(format!(
             "pillfer-shelf-{}-{}",
@@ -263,14 +337,14 @@ mod tests {
         fs::write(&b, "b")?;
         let mut shelf = Shelf::default();
         shelf.add(vec![a.display().to_string(), b.display().to_string()]);
-        shelf.persist_to(&dir, true)?;
+        shelf.persist_to(&dir, true, None)?;
         assert!(Shelf::restore_from(&dir, false).items.is_empty());
         fs::remove_file(b)?;
         let restored = Shelf::restore_from(&dir, true);
         assert_eq!(restored.items.len(), 1);
         assert_eq!(restored.items[0].name, "ghi chú.txt");
-        restored.persist_to(&dir, true)?;
-        restored.persist_to(&dir, false)?;
+        restored.persist_to(&dir, true, None)?;
+        restored.persist_to(&dir, false, None)?;
         assert!(!dir.join("shelf.json").exists());
         assert_eq!(fs::read_to_string(&a)?, "a");
         fs::remove_file(a)?;

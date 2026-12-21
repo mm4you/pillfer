@@ -5,6 +5,7 @@ pub struct Notice {
     pub app: String,
     pub title: String,
     pub body: String,
+    pub meeting_url: Option<String>,
     pub created_ticks: i64,
 }
 
@@ -105,6 +106,7 @@ mod tests {
                 app_id: String::new(),
                 title: String::new(),
                 body: String::new(),
+                meeting_url: None,
                 created_ticks: 0,
             });
         }

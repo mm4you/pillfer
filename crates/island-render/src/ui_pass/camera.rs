@@ -176,7 +176,24 @@ impl UiPass {
             right,
             bottom,
         };
-        if let Some(frame) = view.frame.as_ref() {
+        let returning = view.frame.is_none() && matches!(view.phase, Phase::Saved | Phase::Saving | Phase::SaveFailed);
+        if returning {
+            let mid = top + body * 0.5;
+            let key = match view.phase {
+                Phase::Saved if view.open_failed => "photo_open_failed",
+                Phase::Saved => "photo_saved",
+                Phase::Saving => "photo_saving",
+                _ => "photo_failed",
+            };
+            draw_text(ctx, snap.locale.t(key), &self.font_small_center,
+                D2D_RECT_F { left, top: mid - 25., right, bottom: mid }, white(0.94));
+            if view.phase == Phase::Saved
+                && let Some(name) = view.saved.as_deref().and_then(|p| p.file_name())
+            {
+                draw_text(ctx, &name.to_string_lossy(), &self.font_small_center,
+                    D2D_RECT_F { left, top: mid, right, bottom: mid + 25. }, white(0.68));
+            }
+        } else if let Some(frame) = view.frame.as_ref() {
             let Some(bitmap) = self.camera_bitmap(ctx, frame) else {
                 return;
             };
@@ -213,6 +230,11 @@ impl UiPass {
                     );
                 }
             }
+        }
+        if returning && view.phase == Phase::SaveFailed {
+            let mid = (left + right) * 0.5;
+            button(HitZoneId::CameraStart, "photo_retake", action(mid - 64., mid + 64.), true, true);
+        } else if view.frame.is_some() || returning {
             let mid = (left + right) * 0.5;
             if live {
                 button(
@@ -232,12 +254,17 @@ impl UiPass {
                 );
                 let area = action(left + 103., right);
                 match view.phase {
-                    Phase::Saved | Phase::Saving => {
-                        let key = if view.phase == Phase::Saved {
-                            "photo_saved"
-                        } else {
-                            "photo_saving"
+                    Phase::Saved => {
+                        let copy = match snap.copy_feedback {
+                            Some(true) => "copied",
+                            Some(false) => "copy_error",
+                            None => "photo_copy",
                         };
+                        button(HitZoneId::CameraCopy, copy, action(area.left, right - 111.), false, true);
+                        button(HitZoneId::CameraOpen, if view.open_failed && !returning { "photo_open_failed" } else { "photo_open" }, action(right - 104., right), true, true);
+                    }
+                    Phase::Saving => {
+                        let key = "photo_saving";
                         draw_text(
                             ctx,
                             snap.locale.t(key),
@@ -247,18 +274,15 @@ impl UiPass {
                         );
                     }
                     _ => {
-                        if view.phase == Phase::SaveFailed {
-                            draw_text(
-                                ctx,
-                                snap.locale.t("photo_failed"),
-                                &self.font_small_center,
-                                action(left + 103., right - 106.),
-                                white(0.9),
-                            );
-                        }
+                        let copy = match snap.copy_feedback {
+                            Some(true) => "copied",
+                            Some(false) => "copy_error",
+                            None => "photo_copy_image",
+                        };
+                        button(HitZoneId::CameraCopyImage, copy, action(area.left, right - 107.), false, true);
                         button(
                             HitZoneId::CameraSave,
-                            "photo_save",
+                            if view.phase == Phase::SaveFailed { "photo_retry_save" } else { "photo_save" },
                             action(right - 100., right),
                             true,
                             true,

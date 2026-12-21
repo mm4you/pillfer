@@ -62,6 +62,8 @@ pub struct View {
     pub phase: Phase,
     pub filter: Filter,
     pub frame: Option<Arc<Frame>>,
+    pub saved: Option<std::path::PathBuf>,
+    pub open_failed: bool,
 }
 
 impl View {

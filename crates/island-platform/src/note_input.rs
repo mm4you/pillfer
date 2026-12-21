@@ -11,6 +11,31 @@ use windows::{
     core::{HSTRING, Result, w},
 };
 
+pub trait EditTarget {
+    fn text(&self) -> &str;
+    fn update(&mut self, value: String, caret: usize) -> bool;
+    fn limit(&self) -> usize { 480 }
+}
+
+impl EditTarget for Notes {
+    fn text(&self) -> &str { &self.draft }
+    fn limit(&self) -> usize { 240 }
+    fn update(&mut self, value: String, caret: usize) -> bool {
+        if self.draft == value && self.cursor() == caret { return false; }
+        self.set_input(value, caret);
+        true
+    }
+}
+
+impl EditTarget for String {
+    fn text(&self) -> &str { self }
+    fn update(&mut self, value: String, _: usize) -> bool {
+        if *self == value { return false; }
+        *self = value;
+        true
+    }
+}
+
 // Place the native editor directly under the DirectComposition text layer.
 // The same physical rectangle receives mouse, keyboard, IME and accessibility input.
 pub struct NoteInput {
@@ -137,11 +162,11 @@ impl NoteInput {
         unsafe { GetFocus() == self.hwnd }
     }
 
-    pub fn sync(&mut self, open: bool, request_focus: bool, notes: &Notes) {
+    pub fn sync(&mut self, open: bool, request_focus: bool, notes: &dyn EditTarget) {
         if !open && !self.active {
             return;
         }
-        let target = if open { notes.draft.as_str() } else { "" };
+        let target = if open { notes.text() } else { "" };
         if self.mirrored != target {
             unsafe {
                 if SetWindowTextW(self.hwnd, &HSTRING::from(target)).is_ok() {
@@ -172,7 +197,7 @@ impl NoteInput {
         }
     }
 
-    pub fn select(&mut self, anchor: u32, end: u32, notes: &mut Notes) {
+    pub fn select(&mut self, anchor: u32, end: u32, notes: &mut dyn EditTarget) {
         unsafe {
             SendMessageW(
                 self.hwnd,
@@ -184,11 +209,11 @@ impl NoteInput {
         self.pull_at(notes, Some(end));
     }
 
-    pub fn pull(&mut self, notes: &mut Notes) -> bool {
+    pub fn pull(&mut self, notes: &mut dyn EditTarget) -> bool {
         self.pull_at(notes, None)
     }
 
-    fn pull_at(&mut self, notes: &mut Notes, end: Option<u32>) -> bool {
+    fn pull_at(&mut self, notes: &mut dyn EditTarget, end: Option<u32>) -> bool {
         if !self.active {
             return false;
         }
@@ -210,14 +235,10 @@ impl NoteInput {
         self.selection = range;
         let pos = (self.endpoint as usize).min(len);
         let raw = String::from_utf16_lossy(&buf[..len]);
-        let text: String = raw.chars().filter(|c| !c.is_control()).take(240).collect();
+        let text: String = raw.chars().filter(|c| !c.is_control()).take(notes.limit()).collect();
         let caret = String::from_utf16_lossy(&buf[..pos]).len().min(text.len());
         self.mirrored = raw;
-        let changed = notes.draft != text || notes.cursor() != caret;
-        if changed {
-            notes.set_input(text, caret);
-        }
-        changed || selection_changed
+        notes.update(text, caret) || selection_changed
     }
 }
 
@@ -334,6 +355,17 @@ fn native_edit_unicode_save_and_reload() -> anyhow::Result<()> {
     assert!(!input.pull(&mut notes));
     input.sync(false, false, &notes);
     assert!(!input.focused());
+    let mut query = String::from("Mở ảnh mới");
+    input.sync(true, false, &query);
+    input.select(3, 6, &mut query);
+    for unit in "nhạc".encode_utf16() {
+        unsafe { SendMessageW(input.hwnd, WM_CHAR, Some(WPARAM(unit as usize)), Some(LPARAM(1))); }
+    }
+    assert!(input.pull(&mut query));
+    assert_eq!(query, "Mở nhạc mới");
+    assert_eq!(input.selection, (7, 7));
+    input.sync(false, false, &query);
+    assert!(notes.draft.is_empty());
     notes.flush();
     let stored = Notes::load(path.clone());
     assert_eq!(stored.rows[0].text, "Nhắc gọi bố");

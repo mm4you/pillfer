@@ -26,6 +26,7 @@ AppMutex=pillfer-single-instance
 CloseApplications=no
 RestartApplications=no
 WizardStyle=modern
+SetupIconFile=..\crates\island-app\assets\pillfer.ico
 OutputBaseFilename=pillfer-setup-x64
 Compression=lzma2/fast
 
