@@ -20,17 +20,17 @@
 
 ## Live Demo
 
-[![Watch the Pillfer trailer for Windows](docs/assets/demo-0.2.13/preview.gif)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
+[![Watch the Pillfer trailer for Windows](docs/assets/demo-0.2.13/preview.png)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
 
-**[Watch in landscape ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)** &nbsp; · &nbsp; **[Watch in portrait ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)** &nbsp; · &nbsp; 46 seconds · 60 fps · Vietnamese captions
+**[Watch in landscape ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)** &nbsp; · &nbsp; **[Watch in portrait ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)** &nbsp; · &nbsp; 46 seconds · Full HD · 60 fps · Vietnamese captions
 
-The trailer previews v0.2.13. Features may differ from the release you download. The camera scene uses a sample image.
+The trailer previews v0.2.13. Features may differ from the release you download. The trailer combines screen recordings with high-resolution views rendered by Pillfer. The camera uses a test image.
 
 | Volume and brightness | Clipboard history |
 | --- | --- |
-| ![Microsoft Edge volume slider](docs/assets/demo-0.2.13/mixer.jpg) | ![Reuse copied text and images](docs/assets/demo-0.2.13/clipboard.jpg) |
+| ![Microsoft Edge volume slider](docs/assets/demo-0.2.13/mixer.png) | ![Reuse copied text and images](docs/assets/demo-0.2.13/clipboard.png) |
 | **Focus timer** | **Four appearance presets** |
-| ![Countdown in progress](docs/assets/demo-0.2.13/timer.jpg) | ![Crystal, Midnight, Frosted and Amber](docs/assets/demo-0.2.13/themes.jpg) |
+| ![Countdown in progress](docs/assets/demo-0.2.13/timer.png) | ![Crystal, Midnight, Frosted and Amber](docs/assets/demo-0.2.13/themes.png) |
 
 ## Quick start
 

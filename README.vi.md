@@ -20,17 +20,17 @@
 
 ## Video giới thiệu
 
-[![Xem trailer Pillfer cho Windows](docs/assets/demo-0.2.13/preview.gif)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
+[![Xem trailer Pillfer cho Windows](docs/assets/demo-0.2.13/preview.png)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
 
-**[Xem bản ngang ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)** &nbsp; · &nbsp; **[Xem bản dọc ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)** &nbsp; · &nbsp; 46 giây · 60 fps · Tiếng Việt
+**[Xem bản ngang ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)** &nbsp; · &nbsp; **[Xem bản dọc ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)** &nbsp; · &nbsp; 46 giây · Full HD · 60 fps · Tiếng Việt
 
-Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có thể khác bản bạn tải. Cảnh Camera dùng ảnh mẫu.
+Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có thể khác bản bạn tải. Video kết hợp cảnh quay màn hình với giao diện do Pillfer dựng ở độ phân giải cao. Camera dùng ảnh mẫu.
 
 | Âm lượng và độ sáng | Lịch sử sao chép |
 | --- | --- |
-| ![Chỉnh âm lượng Microsoft Edge](docs/assets/demo-0.2.13/mixer.jpg) | ![Dùng lại văn bản và ảnh đã chép](docs/assets/demo-0.2.13/clipboard.jpg) |
+| ![Chỉnh âm lượng Microsoft Edge](docs/assets/demo-0.2.13/mixer.png) | ![Dùng lại văn bản và ảnh đã chép](docs/assets/demo-0.2.13/clipboard.png) |
 | **Hẹn giờ tập trung** | **Bốn kiểu giao diện** |
-| ![Đồng hồ đếm ngược](docs/assets/demo-0.2.13/timer.jpg) | ![Pha lê, Đêm, Sương và Hổ phách](docs/assets/demo-0.2.13/themes.jpg) |
+| ![Đồng hồ đếm ngược](docs/assets/demo-0.2.13/timer.png) | ![Pha lê, Đêm, Sương và Hổ phách](docs/assets/demo-0.2.13/themes.png) |
 
 ## Tải và mở lần đầu
 
