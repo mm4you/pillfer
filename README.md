@@ -34,6 +34,8 @@ The trailer previews v0.2.13. Features may differ from the release you download.
 
 ## Quick start
 
+[Vietnamese user guide](docs/HUONG-DAN-PILLFER.vi.md) covers the edge droplets, tools, shortcuts and settings.
+
 1. Open [Releases](https://github.com/mm4you/pillfer/releases) and choose the Windows x64 installer (`pillfer-setup-x64.exe`) or the portable app (`pillfer-win-x64.exe`).
 2. Launch Pillfer. Move the pointer to the top center of the screen, click the island to expand it and click outside to collapse it.
 3. Press **Alt + Space**, type `(12+8)*3` and press **Enter** to copy the result. Left-click or right-click the tray icon to change settings or quit.

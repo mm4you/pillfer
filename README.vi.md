@@ -41,6 +41,8 @@ Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có th
 
 ## Dùng nhanh
 
+Đọc [hướng dẫn sử dụng đầy đủ bằng tiếng Việt](docs/HUONG-DAN-PILLFER.vi.md) để xem cách dùng các tiện ích, giọt nước phụ ở ba mép, phím tắt và cài đặt.
+
 - Trên v0.2.14, bấm tên ứng dụng trong **Âm lượng** để tắt hoặc bật tiếng riêng. Nếu thu Đảo khi ảnh đang lưu, bấm **Mở ảnh** trên thông báo khi lưu xong.
 - **Giọt nước phụ** — Dừng ở mép trái để xem độ sáng, mép phải để xem âm lượng. Lăn chuột để chỉnh mỗi nấc 5 điểm phần trăm. Rê vào giữa mép dưới để xem CPU, GPU và RAM.
 - Rê chuột lên Đảo để xem CPU, GPU, RAM và mở thẳng Âm thanh, Camera, Clipboard hoặc Cài đặt. Vào **Cài đặt → Thanh tiện ích** để kéo đổi thứ tự, ghim hoặc bỏ ghim. Bỏ ghim tất cả để ẩn thanh.
