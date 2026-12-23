@@ -262,12 +262,15 @@ impl BackdropCaptureThread {
         }
     }
 
-    pub fn ensure_wallpaper_fallback(&self, pixels: Vec<u8>) {
+    // Never hold the wallpaper worker's lock across D3D calls.
+    fn initial_frame(&self, generate: impl FnOnce() -> Vec<u8>) -> (u64, Vec<u8>) {
         if let Ok(mut frame) = self.wallpaper_bgra.try_lock() {
             if frame.1.is_empty() {
-                frame.1 = pixels;
+                frame.1 = generate();
             }
+            return frame.clone();
         }
+        (1, generate())
     }
 
     pub fn load_wallpaper(&self, geometry: [i32; 6]) {
@@ -604,8 +607,8 @@ fn inactive_capture_never_starts_the_magnifier() {
     assert_eq!(capture.pending_hwnd, Some(1));
     assert_eq!(capture.thread_id.load(Ordering::Relaxed), 0);
 
-    capture.ensure_wallpaper_fallback(vec![33]);
-    capture.ensure_wallpaper_fallback(vec![99]);
+    assert_eq!(capture.initial_frame(|| vec![33]), (1, vec![33]));
+    assert_eq!(capture.initial_frame(|| panic!("regenerated fallback")), (1, vec![33]));
     *capture.latest_bgra.lock().unwrap() = (2, vec![22]);
     let mut rev = 0;
     let mut pixels = Vec::new();
@@ -671,27 +674,41 @@ pub struct BackdropGpuPipeline {
     tex_frost: ID3D11Texture2D,
     rtv_frost: ID3D11RenderTargetView,
     pub srv_frost: ID3D11ShaderResourceView,
+    first_blur: bool,
     last_uploaded_rev: u64,
     scratch_bgra: Vec<u8>,
 }
 
-impl BackdropGpuPipeline {
-    pub fn new(device: &ID3D11Device, initial_bgra: &[u8]) -> Result<Self> {
-        let vs_blob = compile_shader(include_str!("shaders/fullscreen.hlsl"), "vs_5_0")?;
-        let ps_blob = compile_shader(include_str!("shaders/blur.hlsl"), "ps_5_0")?;
+// Bytecode is independent of the device. Only cache successful compilations.
+pub(crate) fn shader_bytes(
+    cache: &'static std::sync::OnceLock<Vec<u8>>,
+    source: &str,
+    target: &str,
+) -> Result<&'static [u8]> {
+    if let Some(bytes) = cache.get() {
+        return Ok(bytes);
+    }
+    let blob = compile_shader(source, target)?;
+    let bytes = unsafe {
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+    };
+    Ok(cache.get_or_init(|| bytes.to_vec()))
+}
 
+pub(crate) fn fullscreen_shader() -> Result<&'static [u8]> {
+    static VS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    shader_bytes(&VS, include_str!("shaders/fullscreen.hlsl"), "vs_5_0")
+}
+
+impl BackdropGpuPipeline {
+    pub fn new(device: &ID3D11Device, capture: &BackdropCaptureThread) -> Result<Self> {
+        static BLUR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let vs_bytes = fullscreen_shader()?;
+        let ps_bytes = shader_bytes(&BLUR, include_str!("shaders/blur.hlsl"), "ps_5_0")?;
         let mut vs_fullscreen = None;
         let mut ps_blur = None;
         unsafe {
-            let vs_bytes = std::slice::from_raw_parts(
-                vs_blob.GetBufferPointer() as *const u8,
-                vs_blob.GetBufferSize(),
-            );
             device.CreateVertexShader(vs_bytes, None, Some(&mut vs_fullscreen))?;
-            let ps_bytes = std::slice::from_raw_parts(
-                ps_blob.GetBufferPointer() as *const u8,
-                ps_blob.GetBufferSize(),
-            );
             device.CreatePixelShader(ps_bytes, None, Some(&mut ps_blur))?;
         }
         let vs_fullscreen = vs_fullscreen.ok_or_else(|| anyhow::anyhow!("VS create failed"))?;
@@ -720,7 +737,9 @@ impl BackdropGpuPipeline {
         unsafe { device.CreateBuffer(&cb_desc, None, Some(&mut cb_blur))? };
         let cb_blur = cb_blur.ok_or_else(|| anyhow::anyhow!("Blur CB create failed"))?;
 
-        let (tex_raw, _, srv_raw) = create_tex(device, false, Some(initial_bgra))?;
+        let (revision, pixels) = capture.initial_frame(initial_background);
+        anyhow::ensure!(pixels.len() == (BACKDROP_W * BACKDROP_H * 4) as usize, "Invalid backdrop size");
+        let (tex_raw, _, srv_raw) = create_tex(device, false, Some(&pixels))?;
         let (tex_temp, rtv_temp, srv_temp) = create_tex(device, true, None)?;
         let (tex_clear, rtv_clear, srv_clear) = create_tex(device, true, None)?;
         let (tex_frost, rtv_frost, srv_frost) = create_tex(device, true, None)?;
@@ -741,8 +760,9 @@ impl BackdropGpuPipeline {
             tex_frost,
             rtv_frost: rtv_frost.unwrap(),
             srv_frost,
-            last_uploaded_rev: 0,
-            scratch_bgra: initial_bgra.to_vec(),
+            first_blur: true,
+            last_uploaded_rev: revision,
+            scratch_bgra: Vec::new(),
         })
     }
 
@@ -752,12 +772,13 @@ impl BackdropGpuPipeline {
         capture: &BackdropCaptureThread,
     ) {
         let changed = capture.try_read_latest(&mut self.last_uploaded_rev, &mut self.scratch_bgra);
-        if !changed && self.last_uploaded_rev > 0 {
+        if !changed && !self.first_blur {
             return;
         }
-        if changed || self.last_uploaded_rev == 0 {
-            if self.last_uploaded_rev == 0 {
-                self.last_uploaded_rev = 1;
+        self.first_blur = false;
+        if changed {
+            if self.scratch_bgra.len() != (BACKDROP_W * BACKDROP_H * 4) as usize {
+                return;
             }
             unsafe {
                 ctx.UpdateSubresource(
@@ -825,6 +846,73 @@ impl BackdropGpuPipeline {
             ctx.Draw(3, 0);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "reads both blur textures on WARP with synthetic wallpaper and live frames"]
+fn software_backdrop_switches() -> Result<()> {
+    use crate::dcomp::DCompContext;
+    use windows::Win32::Graphics::Direct3D11::*;
+    let rect = SharedBackdropRect {
+        left: Default::default(),
+        top: Default::default(),
+        width: Default::default(),
+        height: Default::default(),
+        enabled: Default::default(),
+        interval_ms: Default::default(),
+    };
+    let solid = |v: u8| vec![v; (BACKDROP_W * BACKDROP_H * 4) as usize];
+    let capture = BackdropCaptureThread::new(0, rect, solid(32));
+    let check = |d: &DCompContext, gpu: &mut BackdropGpuPipeline, value: u8| -> Result<()> {
+        gpu.update_and_blur(&d.d3d_ctx, &capture);
+        assert!(!capture.has_update(gpu));
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            gpu.tex_clear.GetDesc(&mut desc);
+            desc.BindFlags = 0;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut staging = None;
+            d.d3d_device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = staging.unwrap();
+            for texture in [&gpu.tex_clear, &gpu.tex_frost] {
+                d.d3d_ctx.CopyResource(&staging, texture);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                d.d3d_ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                let valid = (0..BACKDROP_H).all(|row| {
+                    let start = mapped.pData.cast::<u8>().add((row * mapped.RowPitch) as usize);
+                    std::slice::from_raw_parts(start, BACKDROP_W as usize * 4)
+                        .chunks_exact(4)
+                        .all(|p| p == [value, value, value, 255])
+                });
+                d.d3d_ctx.Unmap(&staging, 0);
+                assert!(valid, "stale blur texture, expected {value}");
+            }
+        }
+        Ok(())
+    };
+    {
+        let d = DCompContext::software(760, 340, 1.)?;
+        let mut gpu = BackdropGpuPipeline::new(&d.d3d_device, &capture)?;
+        check(&d, &mut gpu, 32)?;
+        assert_eq!(gpu.scratch_bgra.capacity(), 0);
+        *capture.wallpaper_bgra.lock().unwrap() = (3, solid(95));
+        check(&d, &mut gpu, 95)?;
+        *capture.latest_bgra.lock().unwrap() = (4, solid(183));
+        capture.thread_id.store(1, Ordering::Release);
+        capture.recent_frame.store(true, Ordering::Release);
+        capture.rect.enabled.store(true, Ordering::Release);
+        let result = check(&d, &mut gpu, 183);
+        capture.thread_id.store(0, Ordering::Release);
+        result?;
+        check(&d, &mut gpu, 95)?;
+    }
+    let d = DCompContext::software(760, 340, 1.)?;
+    let mut gpu = BackdropGpuPipeline::new(&d.d3d_device, &capture)?;
+    check(&d, &mut gpu, 95)?;
+    assert_eq!(gpu.scratch_bgra.capacity(), 0);
+    Ok(())
 }
 
 fn create_tex(

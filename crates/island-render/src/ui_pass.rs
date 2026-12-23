@@ -36,6 +36,10 @@ use windows_numerics::{Matrix3x2, Vector2};
 mod camera;
 mod hardware;
 mod quick;
+mod preferences;
+mod actions;
+use actions::Glyph;
+use island_core::geometry::SettingsPage;
 pub const VOLUME_FOOTER_HEIGHT: f32 = 26.0;
 pub const UPDATE_FOOTER_HEIGHT: f32 = 50.0;
 
@@ -67,13 +71,13 @@ pub struct UiSnapshot<'a> {
     pub privacy: &'a PrivacyState,
     pub mic_muted: Option<bool>,
     pub caffeine: Option<u16>,
+    pub awake_seconds: Option<u32>,
     pub update_version: Option<&'a str>,
     pub download_percent: Option<u8>,
     pub idle_time: &'a str,
     pub idle_date: &'a str,
-    pub settings: bool,
+    pub settings: SettingsPage,
     pub quick_open: bool,
-    pub quick_edit: bool,
     pub quick_stats: Option<&'a island_core::hardware::Stats>,
     pub shortcut_error: bool,
     pub weather: Option<(i16, u8)>,
@@ -94,11 +98,13 @@ pub struct UiSnapshot<'a> {
     pub pomodoro: &'a PomodoroState,
     pub palette: &'a PaletteState,
     pub toast: Option<&'a ToastState>,
+    pub toast_elapsed: f32,
     pub notice: Option<&'a island_core::notification::Notice>,
     pub expanded_update: Option<&'a island_core::notification::Notice>,
     pub notice_elapsed: f32,
     pub copy_feedback: Option<bool>,
     pub active_drag_id: Option<HitZoneId>,
+    pub keyboard_focus: Option<HitZoneId>,
     pub slider_motion: island_core::spring::SliderMotion,
     pub live_capture_active: bool,
     pub volume_hud_alpha: f32,
@@ -178,7 +184,8 @@ pub struct UiPass {
     pub(crate) camera: std::cell::RefCell<Option<camera::Preview>>,
     gradients: Gradients,
     pub(crate) scrolling: std::cell::Cell<bool>,
-    note_line: std::cell::RefCell<Option<(IDWriteTextLayout, f32)>>,
+    note_line: std::cell::RefCell<Option<(IDWriteTextLayout, f32, f32)>>,
+    presented_line: Option<(IDWriteTextLayout, f32, f32)>,
     note_scroll: std::cell::Cell<f32>,
     layouts: std::cell::RefCell<Vec<CachedLayout>>,
     solid: Option<ID2D1SolidColorBrush>,
@@ -193,6 +200,7 @@ pub struct UiPass {
     font_small_right: IDWriteTextFormat,
     font_tab: IDWriteTextFormat,
     quick_audio: std::cell::OnceCell<Option<TabIcon>>,
+    actions: actions::Icons,
     system_icon: std::cell::OnceCell<Option<TabIcon>>,
     output_icons: [std::cell::OnceCell<Option<TabIcon>>; 5],
     tool_icons: [std::cell::OnceCell<Option<TabIcon>>; 6],
@@ -269,11 +277,13 @@ impl UiPass {
             camera: Default::default(),
             font_speaker,
             note_line: Default::default(),
+            presented_line: None,
             note_scroll: Default::default(),
             gradients: Default::default(),
             scrolling: Default::default(),
             layouts: std::cell::RefCell::new(Vec::with_capacity(64)),
             solid: None,
+            actions: Default::default(),
             system_icon: Default::default(),
             output_icons: Default::default(),
             tool_icons: Default::default(),
@@ -431,7 +441,8 @@ impl UiPass {
         }
         self.scrolling.set(false);
         zones.clear();
-        if self.note_line.get_mut().take().is_none() {
+        self.note_line.get_mut().take();
+        if self.presented_line.is_none() {
             self.note_scroll.set(0.);
         }
         let l = snap.layout;
@@ -446,6 +457,11 @@ impl UiPass {
 
         let receiving = snap.drop_count > 0 || snap.suction.is_some_and(|anim| anim.receiving());
         if !receiving {
+            // A press in a gap or on a fading-in shortcut must not expand
+            // the default tab. Only the compact header keeps that action.
+            let bottom = if snap.quick_open && snap.notice.is_none() && snap.volume_hud_alpha <= 0.05 {
+                bottom.min(top + island_core::quick::HEADER_HEIGHT)
+            } else { bottom };
             zones.push(HitZone { id: HitZoneId::IslandBody, left, top, right, bottom });
         }
 
@@ -485,26 +501,40 @@ impl UiPass {
         if snap.drop_count > 0 {
             let text = snap.locale.format("drop_files", &[("count", &snap.drop_count.to_string())]);
             draw_text(ctx, &text, &self.font_small_center, D2D_RECT_F { left, top, right, bottom },
-                color(0.92, 0.98, 1.0, master_alpha));
+                neutral(master_alpha));
         } else if let Some(notice) = snap.notice {
-            let opacity = master_alpha * smoothstep(32.0, 62.0, bottom - top);
+            let photo = notice.is_saved_photo();
+            let opacity = master_alpha * if photo {
+                smoothstep(162., 208., right - left) * smoothstep(20., 34., bottom - top)
+            } else { smoothstep(32., 62., bottom - top) };
             if opacity > 0.01 {
                 let cy = (top + bottom) * 0.5;
                 let x = left + 16.0;
                 let end = right - 40.0;
-                if notice.is_pillfer_update() {
+                if photo {
+                    self.glyph(ctx, Glyph::Camera, left + 21., cy, opacity);
+                    let action = right - 36.;
+                    draw_text(ctx, &notice.title, &self.font_compact_title,
+                        D2D_RECT_F { left: left + 36., top, right: action - 80., bottom }, neutral(opacity));
+                    let over = snap.cursor_xy[0] >= left && snap.cursor_xy[0] < action
+                        && (snap.cursor_xy[1] - cy).abs() < 18.;
+                    fill_round_rect(ctx, action - 72., cy - 12., action, cy + 12., 12.,
+                        neutral(if over { 0.22 } else { 0.12 } * opacity));
+                    draw_text(ctx, &notice.body, &self.font_small_center,
+                        D2D_RECT_F { left: action - 72., top, right: action, bottom }, neutral(opacity));
+                } else if notice.is_pillfer_update() {
                     self.draw_update_text(ctx, snap, notice, x, cy, end, opacity);
                 } else {
                     let text_x = x + 46.0;
                     fill_round_rect(ctx, x, cy - 18.0, x + 36.0, cy + 18.0, 11.0,
-                        color(0.22, 0.60, 0.97, 0.50 * opacity));
+                        neutral(0.11 * opacity));
                     let initial = notice.app.chars().next().unwrap_or('•');
                     draw_text(ctx, initial.encode_utf8(&mut [0; 4]), &self.font_small_center,
                         D2D_RECT_F { left: x, top: cy - 18.0, right: x + 36.0, bottom: cy + 18.0 },
-                        color(1.0, 1.0, 1.0, opacity));
+                        neutral(opacity));
                     draw_text(ctx, &notice.app, &self.font_small,
                         D2D_RECT_F { left: text_x, top: cy - 29.0, right: end, bottom: cy - 11.0 },
-                        color(0.57, 0.85, 1.0, opacity));
+                        neutral(opacity));
                     draw_text(ctx, &notice.title, &self.font_title,
                         D2D_RECT_F { left: text_x, top: cy - 12.0, right: end, bottom: cy + 9.0 },
                         color(1.0, 1.0, 1.0, opacity));
@@ -512,32 +542,47 @@ impl UiPass {
                         D2D_RECT_F { left: text_x, top: cy + 9.0, right: end, bottom: cy + 28.0 },
                         snap.notice_elapsed, color(1.0, 1.0, 1.0, 0.78 * opacity), false);
                 }
+                let close_x = right - if photo { 18. } else { 22. };
                 let close = HitZone { id: HitZoneId::DismissNotification(notice.id),
-                    left: right - 37.0, top: cy - 15.0, right: right - 7.0, bottom: cy + 15.0 };
+                    left: close_x - 15., top: cy - 15.0, right: close_x + 15., bottom: cy + 15.0 };
                 let hover = close.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
-                fill_circle(ctx, right - 22.0, cy, 11.0,
-                    color(1.0, 1.0, 1.0, if hover { 0.24 } else { 0.09 } * opacity));
-                draw_close_icon(ctx, right - 22.0, cy, 3.4, color(1.0, 1.0, 1.0, 0.89 * opacity));
-                zones.push(HitZone { id: HitZoneId::OpenNotification(notice.id), left, top, right, bottom });
-                zones.push(close);
+                if hover {
+                    fill_circle(ctx, close_x, cy, 11., neutral(0.18 * opacity));
+                }
+                draw_close_icon(ctx, close_x, cy, 3.4, neutral(if hover { 1. } else { 0.65 } * opacity));
+                if !photo || opacity >= 0.8 {
+                    zones.push(HitZone { id: HitZoneId::OpenNotification(notice.id), left, top, right, bottom });
+                    zones.push(close);
+                }
             }
         } else if compact_a > 0.02 && snap.volume_hud_alpha > 0.05 {
             self.draw_volume_hud(ctx, snap, D2D_RECT_F { left, top, right, bottom }, compact_a);
+        } else if compact_a > 0.02 && snap.suction.is_none() && let Some(toast) = snap.toast {
+            // Temporarily replace compact badges as well as media. Otherwise a
+            // pinned note, clock and mic can consume the entire message width.
+            let cy = (top + bottom) * 0.5;
+            let ink = if toast.error { color(1.,0.73,0.55,compact_a) }
+                else { neutral(compact_a) };
+            if !toast.error || !self.glyph(ctx,Glyph::TriangleAlert,left+17.,cy,compact_a) {
+                fill_circle(ctx,left+17.,cy,3.,ink);
+            }
+            draw_marquee_text(ctx,&format!("{} · {}",toast.title,toast.body),&self.font_compact_title,
+                D2D_RECT_F { left:left+30.,top,right:right-12.,bottom },snap.toast_elapsed,ink,false);
         } else if compact_a > 0.02 && snap.suction.is_none() {
             if snap.quick_open {
                 self.draw_quick(ctx, snap, compact_a, D2D_RECT_F { left, top, right, bottom }, zones);
             }
-            let bottom = if snap.quick_open { bottom.min(top + 32.) } else { bottom };
+            let bottom = if snap.quick_open { bottom.min(top + island_core::quick::HEADER_HEIGHT) } else { bottom };
             let mut content_right = if snap.shelf.is_empty() {
                 right
             } else {
                 let cy = (top + bottom) * 0.5;
                 let x = right - 23.0;
                 fill_round_rect(ctx, x - 14.0, cy - 8.0, x + 14.0, cy + 8.0, 8.0,
-                    color(0.26, 0.63, 1.0, 0.30 * compact_a));
+                    neutral(0.30 * compact_a));
                 draw_text(ctx, &snap.shelf.len().to_string(), &self.font_small_center,
                     D2D_RECT_F { left: x - 12.0, top, right: x + 12.0, bottom },
-                    color(0.84, 0.95, 1.0, compact_a));
+                    neutral(compact_a));
                 zones.push(HitZone { id: HitZoneId::ToolsSubShelf, left: x - 14.0, top, right, bottom });
                 right - 38.0
             };
@@ -579,10 +624,10 @@ impl UiPass {
             if let Some(reminder) = snap.notes.pinned() {
                 let x = content_right - 132.0;
                 fill_round_rect(ctx, x + 3.0, cy - 9.0, content_right - 6.0, cy + 9.0, 8.0,
-                    color(0.35, 0.78, 1.0, 0.15 * compact_a));
+                    neutral(0.15 * compact_a));
                 draw_marquee_text(ctx, &reminder.text, &self.font_small,
                     D2D_RECT_F { left: x + 10.0, top, right: content_right - 12.0, bottom },
-                    snap.time_sec, color(0.78, 0.91, 1.0, compact_a), true);
+                    snap.time_sec, neutral(compact_a), true);
                 zones.push(HitZone { id: HitZoneId::ToolsSubNotes, left: x, top, right: content_right - 1.0, bottom });
                 content_right = x;
             }
@@ -603,25 +648,77 @@ impl UiPass {
             let bloom = 0.94 + 0.06 * smoothstep(0.42, 1.0, snap.expand_t);
             let cx = (left + right) * 0.5;
             let cy = (top + bottom) * 0.5;
-            unsafe {
-                ctx.SetTransform(&Matrix3x2::scale_around(bloom, bloom, Vector2 { X: cx, Y: cy }));
-            }
+            let transform = Matrix3x2::scale_around(bloom, bloom, Vector2 { X: cx, Y: cy });
+            let first = zones.len();
+            // Hover tests run in local DIPs, while Win32 consumes stage coordinates.
+            let snap = &UiSnapshot {
+                cursor_xy: [
+                    (snap.cursor_xy[0] - transform.M31) / bloom,
+                    (snap.cursor_xy[1] - transform.M32) / bloom,
+                ],
+                ..*snap
+            };
+            unsafe { ctx.SetTransform(&transform); }
             let panel_bottom = bottom - if snap.expanded_update.is_some() { UPDATE_FOOTER_HEIGHT }
+                else if snap.toast.is_some() { VOLUME_FOOTER_HEIGHT }
                 else { VOLUME_FOOTER_HEIGHT * snap.volume_hud_alpha };
             self.draw_expanded(
                 factory, ctx, snap, &artwork_bmp, expand_a, left, top, right, panel_bottom, zones,
             );
+            // During height changes a row can still sit below the clip or
+            // behind the footer. Don't expose half a slider to Tab or clicks.
+            let limit = if panel_bottom < bottom { panel_bottom - 5. } else { bottom - 2. };
+            zones.extract_if(first.., |zone| {
+                zone.top * bloom + transform.M32 < (top + 1.).max(0.)
+                    || zone.bottom * bloom + transform.M32 > bottom - 2.
+                    || zone.bottom > limit
+                    || zone.left * bloom + transform.M31 < left + 3.
+                    || zone.right * bloom + transform.M31 > right - 3.
+            }).for_each(drop);
             if let Some(notice) = snap.expanded_update {
                 self.draw_expanded_update(ctx, snap, notice, D2D_RECT_F {
                     left: left + 17.0, top: panel_bottom - 5.0, right: right - 17.0, bottom: bottom - 8.0,
                 }, expand_a, zones);
+            } else if let Some(toast) = snap.toast {
+                if toast.error { self.glyph(ctx,Glyph::TriangleAlert,left+26.,panel_bottom+8.,expand_a); }
+                let ink = if toast.error { color(1., 0.72, 0.54, expand_a) }
+                    else { neutral(expand_a) };
+                draw_marquee_text(ctx, &format!("{} · {}", toast.title, toast.body),
+                    &self.font_compact_title, D2D_RECT_F {
+                        left: left + 35., top: panel_bottom - 4., right: right - 35., bottom: bottom - 6.,
+                    }, snap.toast_elapsed, ink, !toast.error);
             } else if snap.volume_hud_alpha > 0.5 {
                 self.draw_volume_hud(ctx, snap, D2D_RECT_F {
                     left: left + 6.0, top: panel_bottom - 5.0, right: right - 6.0, bottom: bottom - 5.0,
                 }, expand_a);
             }
+            if let Some(id) = snap.keyboard_focus
+                && let Some(z) = zones.iter().find(|z| z.id == id)
+            {
+                if id == HitZoneId::CameraShutter {
+                    draw_circle_stroke(ctx, (z.left + z.right)*0.5, (z.top + z.bottom)*0.5, 22., 1.6,
+                        neutral(expand_a));
+                } else {
+                    draw_stroke_round_rect(ctx, z.left + 1., z.top + 1., z.right - 1., z.bottom - 1.,
+                        7., 1.6, neutral(expand_a));
+                }
+            }
             unsafe {
                 ctx.SetTransform(&Matrix3x2::identity());
+            }
+            if snap.mode != IslandMode::Expanded {
+                // The closing animation can briefly show controls from the old tab.
+                zones.truncate(first);
+            } else if bloom < 1. {
+                for zone in &mut zones[first..] {
+                    zone.left = zone.left * bloom + transform.M31;
+                    zone.right = zone.right * bloom + transform.M31;
+                    zone.top = zone.top * bloom + transform.M32;
+                    zone.bottom = zone.bottom * bloom + transform.M32;
+                }
+            }
+            if !zones[first..].iter().any(|z| z.id == HitZoneId::NoteInput) {
+                self.note_line.borrow_mut().take();
             }
         }
 
@@ -666,12 +763,8 @@ impl UiPass {
         let cy = (top + bottom) * 0.5;
         let muted = snap.audio.master_muted;
         let level = if muted { 0.0 } else { snap.audio.master_volume.clamp(0.0, 1.0) };
-        let ink = color(0.96, 0.97, 1.0, a);
-        let speaker = if muted { "\u{e74f}" }
-            else if level == 0.0 { "\u{e992}" }
-            else if level <= 0.33 { "\u{e993}" }
-            else if level <= 0.66 { "\u{e994}" }
-            else { "\u{e995}" };
+        let ink = neutral(a);
+        let speaker = speaker_glyph(muted, level);
         draw_text(ctx, speaker, &self.font_speaker,
             D2D_RECT_F { left: left + 9.0, top, right: left + 29.0, bottom }, ink);
         let x = left + 36.0;
@@ -680,7 +773,7 @@ impl UiPass {
         if level > 0.0 {
             fill_round_rect(ctx, x, cy - 2.0, x + (end - x) * level, cy + 2.0, 2.0, ink);
         }
-        draw_text(ctx, &format!("{:.0}%", level * 100.0), &self.font_small_right,
+        draw_text(ctx, snap.locale.volume_label(level), &self.font_small_right,
             D2D_RECT_F { left: right - 49.0, top, right: right - 12.0, bottom }, ink);
     }
 
@@ -700,38 +793,24 @@ impl UiPass {
         let cy = (top + bottom) * 0.5;
 
         let is_notch = snap.config.shape_mode == ShapeMode::MacBookNotch;
-        let edge_pad = if is_notch { 10.0 } else { 8.0 };
-
-        if let Some(toast) = snap.toast.filter(|t| snap.time_sec < t.until_sec) {
-            fill_circle(ctx, left + edge_pad + 3.0, cy, 3.2, color(0.24, 0.88, 0.52, alpha));
-            draw_marquee_text(
-                ctx,
-                &format!("{} · {}", toast.title, toast.body),
-                &self.font_compact_title,
-                D2D_RECT_F {
-                    left: left + edge_pad + 12.0,
-                    top: top + 1.0,
-                    right: right - edge_pad,
-                    bottom: bottom - 1.0,
-                },
-                snap.time_sec,
-                color(0.96, 0.98, 1.0, 0.96 * alpha),
-                true,
-            );
-            return;
-        }
-
+        let idle_pad = if is_notch { 12.0 } else { 10.0 };
+        // Reserve the same location for the camera indicator across player,
+        // clock and timer transitions. Never paint another badge over it.
+        let start = if snap.privacy.cam_active {
+            fill_circle(ctx, left + idle_pad + 3., cy, 3., color(0.18, 0.88, 0.42, alpha));
+            left + idle_pad + 11.
+        } else { left + idle_pad };
         let show_media = snap.media.active && snap.compact_t > 0.2;
         if show_media {
             // Apple Compact Pill / Notch: squircle artwork on left, scrolling title in center, 5 slim waveform bars on right
             let m_pad = if snap.quick_open { 16.0 } else if is_notch { 9.0 } else { 5.0 };
             let art_size = 18.0;
-            let ax = left + m_pad;
+            let ax = if snap.privacy.cam_active { start } else { left + m_pad };
             let ay = cy - art_size * 0.5;
             if let Some(bmp) = artwork {
                 draw_rounded_bitmap(factory, ctx, bmp, ax, ay, art_size, art_size, 5.0, alpha, 0.14);
             } else {
-                let ink = color(0.82, 0.89, 0.98, 0.92 * alpha);
+                let ink = neutral(0.92 * alpha);
                 for x in [ax + 6., ax + 14.] {
                     fill_circle(ctx, x - 1.8, cy + 4., 2.4, ink);
                     fill_round_rect(ctx, x - 1., cy - 5., x + 0.6, cy + 4., 0.8, ink);
@@ -751,14 +830,14 @@ impl UiPass {
                     &ptxt,
                     &self.font_small_right,
                     D2D_RECT_F {
-                        left: bx0 - 40.0,
+                        left: bx0 - 47.0,
                         top,
                         right: bx0 - 5.0,
                         bottom,
                     },
-                    color(0.76, 0.92, 1.0, 0.94 * alpha),
+                    neutral(0.94 * alpha),
                 );
-                bx0 - 44.0
+                bx0 - 51.0
             } else {
                 bx0 - 7.0
             };
@@ -779,7 +858,7 @@ impl UiPass {
                     bottom: bottom - 1.0,
                 },
                 snap.time_sec,
-                color(0.97, 0.98, 1.0, 0.95 * alpha),
+                neutral(0.95 * alpha),
                 true,
             );
 
@@ -796,29 +875,32 @@ impl UiPass {
                 fill_round_rect(ctx, x, cy - bh * 0.5, x + bar_w, cy + bh * 0.5, 0.9, bar_col);
             }
         } else {
-            // Pure minimal Idle: real sensors (Cam/Mic/Pomodoro/AI/Battery)
-            let idle_pad = if is_notch { 12.0 } else { 10.0 };
-            let cursor_x = left + idle_pad;
-            if snap.privacy.cam_active {
-                fill_circle(ctx, cursor_x + 3.0, cy, 3.0, color(0.18, 0.88, 0.42, alpha));
+            let end = right - idle_pad;
+            let agent_active = snap.agents.pending_permission.is_some() || snap.agents.has_live_activity();
+            if snap.pomodoro.running || !agent_active {
+                draw_text(ctx, snap.idle_time, &self.font_compact_title,
+                    D2D_RECT_F { left: start, top, right: start + 35., bottom }, neutral(alpha));
             }
 
             if snap.pomodoro.running {
                 let ptxt = snap.pomodoro.formatted();
-                fill_circle(ctx, left + idle_pad + 3.0, cy, 3.0, color(0.36, 0.86, 1.0, alpha));
+                let digits = if snap.pomodoro.remaining_secs >= 6000 { 33. } else { 27. };
+                if end - start >= 35. + digits + 19. {
+                    self.glyph(ctx, Glyph::Timer, end - digits - 8., cy, 0.78 * alpha);
+                }
                 draw_text(
                     ctx,
                     &ptxt,
                     &self.font_small_right,
                     D2D_RECT_F {
-                        left: right - idle_pad - 48.0,
+                        left: end - digits,
                         top,
                         right: right - idle_pad,
                         bottom,
                     },
-                    color(0.95, 0.98, 1.0, 0.95 * alpha),
+                    neutral(0.95 * alpha),
                 );
-            } else if snap.agents.pending_permission.is_some() || snap.agents.has_live_activity() {
+            } else if agent_active {
                 let lbl = if snap.agents.pending_permission.is_some() {
                     snap.locale.t("agent_request")
                 } else {
@@ -834,35 +916,25 @@ impl UiPass {
                         right: right - idle_pad,
                         bottom,
                     },
-                    color(0.76, 0.92, 1.0, 0.92 * alpha),
+                    neutral(0.92 * alpha),
                 );
             } else {
-                let end = right - idle_pad;
-                let start = cursor_x + if snap.privacy.cam_active { 11.0 } else { 0.0 };
-                draw_text(ctx, snap.idle_time, &self.font_compact_title,
-                    D2D_RECT_F { left: start, top, right: start + 35.0, bottom },
-                    color(1., 1., 1., alpha));
-                let divider = (start + end) * 0.5 - if snap.battery.has_battery { 8.0 } else { 0.0 };
-                if snap.quick_open {
-                    if end - start >= 183. {
-                        draw_text(ctx, snap.locale.t("quick_bar"), &self.font_small_center,
-                            D2D_RECT_F { left: start + 40., top, right: end - 58., bottom },
-                            color(1., 1., 1., 0.58 * alpha));
-                    }
-                } else {
-                    fill_round_rect(ctx, divider, cy - 5., divider + 1., cy + 5., 0.5,
-                        color(1., 1., 1., 0.24 * alpha));
+                if snap.quick_open && end - start >= 183. {
+                    draw_text(ctx, snap.locale.t("quick_bar"), &self.font_small_center,
+                        D2D_RECT_F { left: start + 40., top, right: end - 58., bottom },
+                        color(1., 1., 1., 0.58 * alpha));
                 }
-                if snap.battery.has_battery {
-                    let level = format!("{}%", snap.battery.percent);
-                    draw_text(ctx, &level, &self.font_small_right,
+                // Keep idle time and date stable as the laptop charges.
+                if snap.quick_open && snap.battery.has_battery {
+                    let level = snap.locale.percent(snap.battery.percent);
+                    draw_text(ctx, level, &self.font_small_right,
                         D2D_RECT_F { left: end - 55., top, right: end - 26., bottom },
-                        color(0.95, 0.98, 1., alpha));
+                        neutral(alpha));
                     draw_battery_glyph(ctx, end - 22., cy, snap.battery.percent, snap.battery.charging, alpha);
                 } else {
                     draw_text(ctx, snap.idle_date, &self.font_small_right,
-                        D2D_RECT_F { left: divider + 3., top, right: end, bottom },
-                        color(0.85, 0.89, 0.96, alpha));
+                        D2D_RECT_F { left: (start + end) * 0.5 + 3., top, right: end, bottom },
+                        neutral(alpha));
                 }
             }
         }
@@ -874,7 +946,7 @@ impl UiPass {
         let col = if snap.agents.pending_permission.is_some() {
             color(1.0, 0.72, 0.22, alpha)
         } else {
-            color(0.68, 0.90, 1.0, (0.75 + 0.25 * pulse) * alpha)
+            neutral((0.75 + 0.25 * pulse) * alpha)
         };
         draw_circle_stroke(ctx, l.sub_center_x, l.sub_center_y, l.sub_radius * 0.42, 2.0, col);
         fill_circle(ctx, l.sub_center_x, l.sub_center_y, 2.5, col);
@@ -898,7 +970,7 @@ impl UiPass {
         let pad = if is_notch { 18.0 } else { 16.0 };
         let top_offset = if is_notch { 10.0 } else { 11.0 };
 
-        // Centered minimalist 5-tab segmented pill bar
+        // Keep the artwork compact and use the surrounding padding for input.
         let tab_y0 = top + top_offset;
         let tab_y1 = tab_y0 + 18.0;
         let status = if snap.media.playing { "now_playing" }
@@ -908,7 +980,7 @@ impl UiPass {
             (ExpandedTab::Tools, HitZoneId::TabTools, snap.locale.t("tools"), 54.0),
             (ExpandedTab::AudioMixer, HitZoneId::TabMixer, snap.locale.t("mixer"), 63.0),
             (ExpandedTab::Agents, HitZoneId::TabAgents, snap.locale.t("agents"), 50.0),
-            (ExpandedTab::System, HitZoneId::TabSystem, snap.locale.t("system"), 63.0),
+            (ExpandedTab::System, HitZoneId::TabSystem, snap.locale.t("quick_settings"), 63.0),
         ];
         let tabs = tabs.into_iter().filter(|t| snap.config.agent_enabled || t.0 != ExpandedTab::Agents);
         let tgap = if snap.config.agent_enabled { 3.0 } else { 8.0 };
@@ -916,47 +988,36 @@ impl UiPass {
         let mut tx = (left + right) * 0.5 - total_tab_w * 0.5;
         for (tab_id, zone_id, label, tw) in tabs {
             let active = snap.tab == tab_id;
-            let hovered = point_in_rect(snap.cursor_xy, tx, tab_y0, tx + tw, tab_y1);
-            if active || hovered {
-                let bg_a = if active { 0.12 } else { 0.06 };
-                fill_round_rect(
-                    ctx,
-                    tx,
-                    tab_y0,
-                    tx + tw,
-                    tab_y1,
-                    9.0,
-                    color(1.0, 1.0, 1.0, bg_a * alpha),
-                );
-            }
-            let tcol = if active {
-                color(1.0, 1.0, 1.0, 0.96 * alpha)
-            } else {
-                color(1.0, 1.0, 1.0, if hovered { 0.72 } else { 0.42 } * alpha)
+            let target = HitZone {
+                id: zone_id, left: tx, top: tab_y0 - 3., right: tx + tw, bottom: tab_y1 + 3.,
             };
-            let show_icon = tab_id == ExpandedTab::System
-                && self.system_icon.get_or_init(|| TabIcon::new(ctx, include_bytes!("../assets/tool-icons/settings.svg"))).as_ref().is_some_and(|icon| {
-                    icon.draw(tx + (tw - ICON_SIZE) * 0.5, (tab_y0 + tab_y1 - ICON_SIZE) * 0.5, tcol.a)
-                });
-            if !show_icon {
-                let bounds = D2D_RECT_F { left: tx, top: tab_y0, right: tx + tw, bottom: tab_y1 };
-                let wave = hovered && push_wave(ctx, bounds, snap.cursor_xy[0]);
-                draw_text(ctx, label, &self.font_tab, bounds, tcol);
-                if wave { unsafe { ctx.PopLayer(); } }
+            let hovered = target.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
+            if active || hovered {
+                let chip = HitZone { top: tab_y0 - 1., bottom: tab_y1 + 1., ..target };
+                preferences::surface(ctx, chip, alpha, active, hovered);
             }
-            zones.push(HitZone {
-                id: zone_id,
-                left: tx,
-                top: tab_y0,
-                right: tx + tw,
-                bottom: tab_y1,
-            });
+            let opacity = if active || hovered { 1. } else { 0.71 };
+            let gear = tab_id == ExpandedTab::System
+                && self.system_icon.get_or_init(|| TabIcon::new(ctx, include_bytes!("../assets/tool-icons/settings.svg")))
+                    .as_ref().is_some_and(|icon| {
+                        icon.draw(tx + (tw - ICON_SIZE) * 0.5, (tab_y0 + tab_y1 - ICON_SIZE) * 0.5, opacity * alpha)
+                    });
+            if !gear {
+                draw_text(ctx, label, &self.font_tab,
+                    D2D_RECT_F { left: tx, top: tab_y0, right: tx+tw, bottom: tab_y1 },
+                    neutral(opacity * alpha));
+            }
+            zones.push(target);
             tx += tw + tgap;
         }
 
         // Whisper-quiet close X on top right (halo only on hover)
         let cx0 = right - pad - 18.0;
-        let close_hover = point_in_rect(snap.cursor_xy, cx0, tab_y0, right - pad, tab_y1);
+        let close = HitZone {
+            id: HitZoneId::CollapseButton, left: cx0 - 3., top: tab_y0 - 3.,
+            right: right - pad + 3., bottom: tab_y1 + 3.,
+        };
+        let close_hover = close.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
         if close_hover {
             fill_round_rect(
                 ctx,
@@ -973,15 +1034,9 @@ impl UiPass {
             (cx0 + right - pad) * 0.5,
             (tab_y0 + tab_y1) * 0.5,
             3.6,
-            color(1.0, 1.0, 1.0, if close_hover { 0.85 } else { 0.28 } * alpha),
+            color(1.0, 1.0, 1.0, if close_hover { 0.98 } else { 0.60 } * alpha),
         );
-        zones.push(HitZone {
-            id: HitZoneId::CollapseButton,
-            left: cx0,
-            top: tab_y0,
-            right: right - pad,
-            bottom: tab_y1,
-        });
+        zones.push(close);
 
         let body_top = tab_y1 + 9.0;
         let body_left = left + pad;
@@ -1333,7 +1388,7 @@ impl UiPass {
         left: f32,
         top: f32,
         right: f32,
-        _bottom: f32,
+        bottom: f32,
         zones: &mut Vec<HitZone>,
     ) {
         use island_core::audio_output::{OutputKind, OutputPanel};
@@ -1353,7 +1408,7 @@ impl UiPass {
         let tint = match feedback {
             Some((false, _, _)) => color(1.0, 0.62, 0.50, alpha),
             Some((true, _, _)) => color(0.50, 1.0, 0.78, alpha),
-            None => color(0.85, 0.91, 1.0, 0.78 * alpha),
+            None => neutral(0.78 * alpha),
         };
         draw_text(ctx, heading, &self.font_small, D2D_RECT_F {
             left, top, right, bottom: top + 15.0
@@ -1368,13 +1423,9 @@ impl UiPass {
                 left: x, top: y, right: x + width, bottom: y + 26.0 };
             let hovered = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
             let selected = device.is_default;
-            fill_round_rect(ctx, x, y, zone.right, zone.bottom, 9.0, if selected {
-                color(0.26, 0.69, 1.0, 0.32 * alpha)
-            } else {
-                color(1.0, 1.0, 1.0, if hovered { 0.19 } else { 0.08 } * alpha)
-            });
+            preferences::surface(ctx, zone, alpha, selected, hovered);
             if selected {
-                fill_circle(ctx, x + 10.0, y + 13.0, 3.0, color(0.49, 0.97, 0.85, alpha));
+                fill_circle(ctx, x + 10.0, y + 13.0, 3.0, neutral(alpha));
             }
             let battery = device.battery(&snap.battery.bluetooth);
             let kind = if battery.is_some() { OutputKind::Bluetooth } else { device.kind };
@@ -1406,7 +1457,7 @@ impl UiPass {
             draw_text(ctx, text, &self.font_small, D2D_RECT_F { left: x + inset,
                 top: y, right: limit, bottom: zone.bottom }, color(1.0, 1.0, 1.0, 0.95 * alpha));
             if let Some(pct) = battery {
-                draw_text(ctx, &format!("{pct}%"), &self.font_small_right,
+                draw_text(ctx, snap.locale.percent(pct), &self.font_small_right,
                     D2D_RECT_F { left: limit, top: y, right: zone.right - 6.0, bottom: zone.bottom },
                     color(0.60, 0.95, 0.85, alpha));
             }
@@ -1424,41 +1475,22 @@ impl UiPass {
             zones.push(zone);
         }
         let top = top + 50.0;
-        let mute_rect = (left, top, left + 64.0, top + 20.0);
-        let m_hover = point_in_rect(snap.cursor_xy, mute_rect.0, mute_rect.1, mute_rect.2, mute_rect.3);
-        fill_round_rect(
-            ctx,
-            mute_rect.0,
-            mute_rect.1,
-            mute_rect.2,
-            mute_rect.3,
-            9.0,
-            color(
-                1.0,
-                1.0,
-                1.0,
-                (if snap.audio.master_muted { 0.22 } else { 0.10 } + if m_hover { 0.08 } else { 0.0 }) * alpha,
-            ),
-        );
-        draw_text(
-            ctx,
-            snap.locale.t(if snap.audio.master_muted { "audio_muted" } else { "audio_master" }),
-            &self.font_small_center,
-            D2D_RECT_F {
-                left: mute_rect.0,
-                top: mute_rect.1,
-                right: mute_rect.2,
-                bottom: mute_rect.3,
-            },
-            color(1.0, 1.0, 1.0, 0.94 * alpha),
-        );
-        zones.push(HitZone {
-            id: HitZoneId::MasterMute,
-            left: mute_rect.0,
-            top: mute_rect.1,
-            right: mute_rect.2,
-            bottom: mute_rect.3,
-        });
+        let mute = HitZone { id: HitZoneId::MasterMute, left, top: top - 2., right: left + 95., bottom: top + 22. };
+        let over = mute.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
+        let muted = snap.audio.master_muted;
+        preferences::surface(ctx, mute, alpha, muted, over);
+        let key = match (muted, over) {
+            (true, true) => "audio_unmute",
+            (true, false) | (false, true) => "audio_muted",
+            _ => "audio_master",
+        };
+        draw_text(ctx, speaker_glyph(muted, snap.audio.master_volume), &self.font_speaker,
+            D2D_RECT_F { left:left+6., top:mute.top, right:left+26., bottom:mute.bottom },
+            neutral(alpha));
+        draw_text(ctx, snap.locale.t(key), &self.font_small_center,
+            D2D_RECT_F {left:left+26., top:mute.top, right:mute.right-4., bottom:mute.bottom},
+            color(1.,1.,1.,0.94*alpha));
+        zones.push(mute);
 
         let bar_l = left + 112.0;
         let bar_r = right - 38.0;
@@ -1468,7 +1500,7 @@ impl UiPass {
         } else {
             snap.audio.master_volume.clamp(0.0, 1.0)
         };
-        let m_lbl = format!("{}%", (snap.audio.master_volume * 100.0).round() as u32);
+        let m_lbl = snap.locale.volume_label(snap.audio.master_volume);
         self.draw_jelly_slider(
             ctx,
             snap,
@@ -1477,13 +1509,13 @@ impl UiPass {
             bar_r,
             bar_cy,
             m_fill,
-            &m_lbl,
+            m_lbl,
             alpha,
             zones,
         );
         draw_text(
             ctx,
-            &m_lbl,
+            m_lbl,
             &self.font_small_right,
             D2D_RECT_F {
                 left: bar_r + 4.0,
@@ -1497,48 +1529,32 @@ impl UiPass {
         // Display Brightness slider (DDC/CI or WMI)
         let by = top + 24.0;
         let bcy = by + 10.0;
+        let indent = if self.glyph(ctx,Glyph::Sun,left+10.,bcy,alpha) {22.} else {0.};
         draw_text(
             ctx,
             snap.locale.t("brightness"),
             &self.font_small,
             D2D_RECT_F {
-                left,
+                left: left+indent,
                 top: by,
-                right: left + 68.0,
+                right: bar_l - 2.,
                 bottom: by + 18.0,
             },
-            color(1.0, 0.92, 0.70, 0.88 * alpha),
+            neutral(0.94 * alpha),
         );
-        let b_frac = (snap.brightness.level as f32 / 100.0).clamp(0.0, 1.0);
-        let b_lbl = if snap.brightness.supported {
-            format!("{}%", snap.brightness.level)
+        if snap.brightness.supported {
+            let b_frac = (snap.brightness.level as f32 / 100.0).clamp(0.0, 1.0);
+            let b_lbl = snap.locale.percent(snap.brightness.level);
+            self.draw_jelly_slider(ctx, snap, HitZoneId::BrightnessBar, bar_l, bar_r,
+                bcy, b_frac, b_lbl, alpha, zones);
+            draw_text(ctx, b_lbl, &self.font_small_right, D2D_RECT_F {
+                left: bar_r + 4.0, top: by, right, bottom: by + 18.0,
+            }, color(1.0, 1.0, 1.0, 0.62 * alpha));
         } else {
-            snap.locale.t("unavailable").to_string()
-        };
-        self.draw_jelly_slider(
-            ctx,
-            snap,
-            HitZoneId::BrightnessBar,
-            bar_l,
-            bar_r,
-            bcy,
-            b_frac,
-            &b_lbl,
-            if snap.brightness.supported { alpha } else { alpha * 0.45 },
-            zones,
-        );
-        draw_text(
-            ctx,
-            &b_lbl,
-            &self.font_small_right,
-            D2D_RECT_F {
-                left: bar_r + 4.0,
-                top: by,
-                right,
-                bottom: by + 18.0,
-            },
-            color(1.0, 1.0, 1.0, 0.62 * alpha),
-        );
+            draw_text(ctx, snap.locale.t("brightness_unavailable"), &self.font_small_right,
+                D2D_RECT_F { left: left + 76., top: by, right, bottom: by + 18. },
+                color(1., 1., 1., 0.62 * alpha));
+        }
 
         let mut y = top + 48.0;
         if snap.audio.sessions.is_empty() {
@@ -1556,13 +1572,49 @@ impl UiPass {
             );
             return;
         }
-        for sess in snap.audio.sessions.iter().take(3) {
+        let sessions = &snap.audio.sessions;
+        let page = outputs.app_page(sessions.len());
+        let pages = OutputPanel::app_pages(sessions.len());
+        if pages > 1 {
+            // Anchor below all three slots, including on a partial last page.
+            let row = y + OutputPanel::APP_ROWS as f32 * 22. + 3.;
+            let mid = (left + right) * 0.5;
+            let zone = HitZone { id: HitZoneId::NextAudioApps,
+                left: mid - 74., right: mid + 74., top: row, bottom: row + 25. };
+            if zone.bottom <= bottom {
+                let over = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
+                fill_round_rect(ctx, zone.left, row, zone.right, zone.bottom, 10.,
+                    color(1., 1., 1., if over { 0.19 } else { 0.09 } * alpha));
+                draw_text(ctx, &format!("{}  {} / {}   ›", snap.locale.t("audio_apps"), page + 1, pages),
+                    &self.font_small_center, D2D_RECT_F {
+                        left: zone.left, top: row, right: zone.right, bottom: zone.bottom
+                    }, color(1., 1., 1., 0.9 * alpha));
+                zones.push(zone);
+            }
+        }
+        for sess in sessions.iter().skip(page * OutputPanel::APP_ROWS).take(OutputPanel::APP_ROWS) {
+            let mute = HitZone {
+                id: HitZoneId::AppMute(sess.pid), left, top: y - 1.,
+                right: bar_l - 8., bottom: y + 19.,
+            };
+            if mute.contains(snap.cursor_xy[0], snap.cursor_xy[1]) {
+                preferences::surface(ctx, mute, alpha, false, true);
+            }
+            let icon_color = if sess.muted {
+                color(1., 0.79, 0.46, alpha)
+            } else {
+                neutral(alpha)
+            };
+            draw_text(ctx, speaker_glyph(sess.muted, sess.volume), &self.font_speaker,
+                D2D_RECT_F { left, top: mute.top, right: left + 20., bottom: mute.bottom },
+                icon_color);
+            zones.push(mute);
             draw_text(
                 ctx,
                 &sess.name,
                 &self.font_small,
                 D2D_RECT_F {
-                    left,
+                    left: left + 22.,
                     top: y,
                     right: bar_l - 8.0,
                     bottom: y + 18.0,
@@ -1570,8 +1622,8 @@ impl UiPass {
                 color(1.0, 1.0, 1.0, 0.85 * alpha),
             );
             let cy = y + 9.0;
-            let v = if sess.muted { 0.0 } else { sess.volume.clamp(0.0, 1.0) };
-            let a_lbl = format!("{}%", (sess.volume * 100.0).round() as u32);
+            let v = sess.volume.clamp(0.0, 1.0);
+            let a_lbl = snap.locale.volume_label(sess.volume);
             self.draw_jelly_slider(
                 ctx,
                 snap,
@@ -1580,13 +1632,13 @@ impl UiPass {
                 bar_r,
                 cy,
                 v,
-                &a_lbl,
-                alpha,
+                a_lbl,
+                if sess.muted { alpha * 0.45 } else { alpha },
                 zones,
             );
             draw_text(
                 ctx,
-                &a_lbl,
+                a_lbl,
                 &self.font_small_right,
                 D2D_RECT_F {
                     left: bar_r + 4.0,
@@ -1636,16 +1688,16 @@ impl UiPass {
                 kx,
                 cy + track_h,
                 track_h,
-                color(0.96, 0.98, 1.0, 0.92 * alpha),
+                neutral(0.92 * alpha),
             );
         }
         let (lean, bulge) = if snap.slider_motion.id == Some(id) {
             (snap.slider_motion.stretch.value, snap.slider_motion.bulge.value)
         } else { (0., 0.) };
-        let rest = if hovered && !dragging { 5.2 } else { 3.2 };
+        let rest = if hovered && !dragging { 5.2 } else { 3.8 };
         let rx = rest + (6.2 - rest) * bulge + lean.abs();
         let ry = (rest + (5.6 - rest) * bulge - lean.abs() * 0.45).max(2.6);
-        if dragging || hovered || clamped > 0.005 {
+        {
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: kx - rx,
@@ -1818,7 +1870,7 @@ impl UiPass {
                     right,
                     bottom: y + 46.0,
                 },
-                color(0.68, 0.86, 1.0, 0.62 * alpha),
+                neutral(0.62 * alpha),
             );
             return;
         }
@@ -1830,27 +1882,19 @@ impl UiPass {
                 AgentStatus::Done => color(0.24, 0.88, 0.48, alpha),
                 AgentStatus::Error => color(0.95, 0.30, 0.30, alpha),
             };
-            let ctx_frac = sess
-                .context_pct
-                .map(|p| p as f32 / 100.0)
-                .unwrap_or(match sess.status {
-                    AgentStatus::Working => 0.65,
-                    AgentStatus::Waiting => 0.50,
-                    AgentStatus::Done => 1.0,
-                    AgentStatus::Error => 0.35,
-                });
-            draw_ring_arc(
-                factory,
-                ctx,
-                left + 11.0,
-                y + 15.0,
-                8.5,
-                2.0,
-                ctx_frac,
-                color(1.0, 1.0, 1.0, 0.14 * alpha),
-                dot_col,
-            );
-            fill_circle(ctx, left + 11.0, y + 15.0, 2.5, dot_col);
+            let status = snap.locale.t(match sess.status {
+                AgentStatus::Working => "agent_working",
+                AgentStatus::Waiting => "agent_waiting",
+                AgentStatus::Done => "agent_done",
+                AgentStatus::Error => "agent_error",
+            });
+            // The provider does not always know the context usage. Never
+            // infer a percentage from a session's activity state.
+            if let Some(pct) = sess.context_pct {
+                draw_ring_arc(factory, ctx, left + 11., y + 15., 8.5, 2.,
+                    f32::from(pct.min(100)) / 100., color(1., 1., 1., 0.14 * alpha), dot_col);
+            }
+            fill_circle(ctx, left + 11., y + 15., 3., dot_col);
             draw_text(
                 ctx,
                 &format!("{} · {}", sess.kind.label(), sess.workspace),
@@ -1858,37 +1902,25 @@ impl UiPass {
                 D2D_RECT_F {
                     left: left + 26.0,
                     top: y,
-                    right: right - 44.0,
+                    right: right - 100.0,
                     bottom: y + 18.0,
                 },
                 color(1.0, 1.0, 1.0, 0.92 * alpha),
             );
+            draw_text(ctx, status, &self.font_small_right,
+                D2D_RECT_F {left: right-96., top:y, right, bottom:y+18.}, dot_col);
             if let Some(pct) = sess.context_pct {
-                draw_text(
-                    ctx,
-                    &format!("{pct}%"),
-                    &self.font_small_right,
-                    D2D_RECT_F {
-                        left: right - 44.0,
-                        top: y,
-                        right,
-                        bottom: y + 18.0,
-                    },
-                    color(0.75, 0.90, 1.0, 0.78 * alpha),
-                );
+                draw_text(ctx, snap.locale.percent(pct), &self.font_small_right,
+                    D2D_RECT_F {left:right-44.,top:y+16.,right,bottom:y+32.},
+                    neutral(0.78 * alpha));
             }
-            draw_text(
-                ctx,
-                &sess.last_action,
-                &self.font_small,
-                D2D_RECT_F {
-                    left: left + 26.0,
-                    top: y + 16.0,
-                    right,
-                    bottom: y + 32.0,
-                },
-                color(1.0, 1.0, 1.0, 0.56 * alpha),
-            );
+            let action = match sess.last_action.as_str() {
+                "updated" | "activity" => "",
+                name => name,
+            };
+            draw_text(ctx, action, &self.font_small,
+                D2D_RECT_F {left:left+26.,top:y+16.,right:right-48.,bottom:y+32.},
+                color(1.,1.,1.,0.70*alpha));
             y += 36.0;
         }
     }
@@ -1929,15 +1961,14 @@ impl UiPass {
         for (index, (tab, id, key)) in items.into_iter().enumerate() {
             let x0 = left + 2. + index as f32 * segment_width;
             let x1 = left + 2. + (index + 1) as f32 * segment_width;
-            let zone = HitZone { id, left: x0, top, right: x1, bottom: row_bottom };
+            let zone = HitZone { id, left: x0, top: top - 1.5, right: x1, bottom: row_bottom + 1.5 };
             let active = tab == Some(snap.tools_sub);
             let hovered = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
             let opacity = if active || hovered { 0.98 } else { 0.72 } * alpha;
             if active || hovered {
-                fill_round_rect(ctx, x0+1., top+1., x1-1., row_bottom-1., 9.5,
-                    color(1.,1.,1., if active {0.15} else {0.08} * alpha));
+                preferences::surface(ctx, HitZone {left:x0+1.,top:top+1.,right:x1-1.,bottom:row_bottom-1.,..zone},alpha,active,hovered);
             }
-            let show_icon = self.tool_icons[index].get_or_init(|| TabIcon::new(ctx, icons[index]))
+            let show_icon = !hovered && snap.keyboard_focus != Some(id) && self.tool_icons[index].get_or_init(|| TabIcon::new(ctx, icons[index]))
                 .as_ref().is_some_and(|icon| icon.draw((x0+x1-ICON_SIZE)*0.5,(top+row_bottom-ICON_SIZE)*0.5,opacity));
             if !show_icon {
                 draw_text(ctx, snap.locale.t(key), &self.font_small_center,
@@ -2063,13 +2094,8 @@ impl UiPass {
                         10.0,
                         color(1.0, 1.0, 1.0, if ah { 0.22 } else { 0.13 } * alpha),
                     );
-                    draw_text(
-                        ctx,
-                        snap.locale.t("add_file"),
-                        &self.font_small_center,
-                        D2D_RECT_F { left: ax0, top: body_t + 36.0, right: ax0 + add_w, bottom: body_t + 60.0 },
-                        color(1.0, 1.0, 1.0, 0.95 * alpha),
-                    );
+                    self.caption(ctx,Glyph::FilePlus2,snap.locale.t("add_file").trim_start_matches("+ "),
+                        D2D_RECT_F { left: ax0, top: body_t + 36.0, right: ax0 + add_w, bottom: body_t + 60.0 },alpha);
                     zones.push(HitZone { id: HitZoneId::ShelfAddFile, left: ax0, top: body_t + 36.0, right: ax0 + add_w, bottom: body_t + 60.0 });
                 } else {
                     let mut y = body_t;
@@ -2078,7 +2104,7 @@ impl UiPass {
                         let selected = snap.selected_files.contains(&item.id);
                         let hover = row.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
                         fill_round_rect(ctx, left, y, right, y + 22.0, 7.0,
-                            if selected { color(0.25, 0.65, 1.0, 0.33 * alpha) }
+                            if selected { neutral(0.33 * alpha) }
                             else { color(1.0, 1.0, 1.0, if hover { 0.14 } else { 0.07 } * alpha) });
                         file_glyph(ctx, left + 12.0, y + 11.0, 0.85, alpha);
                         zones.push(row);
@@ -2102,7 +2128,12 @@ impl UiPass {
                         for (id, bl, x0, x1) in btns {
                             let bh = point_in_rect(snap.cursor_xy, x0, y + 2.0, x1, y + 20.0);
                             fill_round_rect(ctx, x0, y + 2.0, x1, y + 20.0, 5.0, color(1.0, 1.0, 1.0, if bh { 0.22 } else { 0.11 } * alpha));
-                            draw_text(ctx, bl, &self.font_small_center, D2D_RECT_F { left: x0, top: y + 2.0, right: x1, bottom: y + 20.0 }, color(1.0, 1.0, 1.0, 0.92 * alpha));
+                            let zone = HitZone {id,left:x0,top:y+2.,right:x1,bottom:y+20.};
+                            match id {
+                                HitZoneId::ShelfCopyFile(_) => self.action(ctx,snap,zone,Glyph::Copy,bl,alpha),
+                                HitZoneId::ShelfOpen(_) => self.action(ctx,snap,zone,Glyph::ExternalLink,bl,alpha),
+                                _ => draw_close_icon(ctx,(x0+x1)*0.5,y+11.,3.,color(1.,1.,1.,alpha)),
+                            }
                             zones.push(HitZone { id, left: x0, top: y + 2.0, right: x1, bottom: y + 20.0 });
                         }
                         y += 23.0;
@@ -2173,9 +2204,9 @@ impl UiPass {
                             }
                         }
                         let text_end = if clip.image.is_none() {
-                            draw_text(ctx, "QR", &self.font_small_center,
+                            if point_in_rect(snap.cursor_xy,right-81.,y,right-45.,y+20.) || !self.glyph(ctx,Glyph::QrCode,right-63.,y+10.,alpha) { draw_text(ctx, "QR", &self.font_small_center,
                                 D2D_RECT_F { left: right - 80., top: y, right: right - 46., bottom: y + 20. },
-                                color(0.70, 0.90, 1., alpha));
+                                neutral(alpha)); }
                             right - 82.
                         } else { right - 44. };
                         draw_text(
@@ -2185,13 +2216,13 @@ impl UiPass {
                             D2D_RECT_F { left: label_left, top: y, right: text_end, bottom: y + 20.0 },
                             color(1.0, 1.0, 1.0, 0.90 * alpha),
                         );
-                        draw_text(
+                        if ch || !self.glyph(ctx,Glyph::Copy,right-24.,y+10.,alpha) { draw_text(
                             ctx,
                             snap.locale.t("copy"),
                             &self.font_small_right,
                             D2D_RECT_F { left: right - 42.0, top: y, right: right - 8.0, bottom: y + 20.0 },
-                            color(0.70, 0.90, 1.0, 0.72 * alpha),
-                        );
+                            neutral(0.72 * alpha),
+                        ); }
                         zones.push(HitZone { id: HitZoneId::ClipCopy(clip.id), left, top: y, right, bottom: y + 20.0 });
                         if clip.image.is_none() {
                             zones.push(HitZone { id: HitZoneId::ClipQr(clip.id), left: right - 81., top: y, right: right - 45., bottom: y + 20. });
@@ -2216,22 +2247,24 @@ impl UiPass {
                 ] {
                     let bh = point_in_rect(snap.cursor_xy, x0, body_t + 6.0, x1, body_t + 28.0);
                     fill_round_rect(ctx, x0, body_t + 6.0, x1, body_t + 28.0, 8.0, color(1.0, 1.0, 1.0, if bh { 0.22 } else { 0.12 } * alpha));
-                    draw_text(ctx, bl, &self.font_small_center, D2D_RECT_F { left: x0, top: body_t + 6.0, right: x1, bottom: body_t + 28.0 }, color(1.0, 1.0, 1.0, 0.94 * alpha));
+                    let icon = if id == HitZoneId::PomodoroReset { Glyph::RotateCcw }
+                        else if snap.pomodoro.running { Glyph::Pause } else { Glyph::Play };
+                    self.action(ctx,snap,HitZone {id,left:x0,top:body_t+6.,right:x1,bottom:body_t+28.},icon,bl,alpha);
                     zones.push(HitZone { id, left: x0, top: body_t + 6.0, right: x1, bottom: body_t + 28.0 });
                 }
                 let py = body_t + 44.0;
                 fill_round_rect(ctx, left, py, right, py + 4.0, 2.0, color(1.0, 1.0, 1.0, 0.15 * alpha));
                 let pf = snap.pomodoro.progress();
                 if pf > 0.005 {
-                    fill_round_rect(ctx, left, py, left + (right - left) * pf, py + 4.0, 2.0, color(0.32, 0.85, 1.0, 0.92 * alpha));
+                    fill_round_rect(ctx, left, py, left + (right - left) * pf, py + 4.0, 2.0, neutral(0.92 * alpha));
                 }
                 let cy = body_t + 58.0;
                 let mut px = left;
-                for mins in [15u32, 25, 45] {
+                for &(mins, ref label) in snap.locale.focus_presets() {
                     let act = snap.pomodoro.total_secs == mins * 60;
                     let ph = point_in_rect(snap.cursor_xy, px, cy, px + 54.0, cy + 22.0);
                     fill_round_rect(ctx, px, cy, px + 54.0, cy + 22.0, 8.0, color(1.0, 1.0, 1.0, if act { 0.22 } else if ph { 0.14 } else { 0.08 } * alpha));
-                    draw_text(ctx, &format!("{mins}m"), &self.font_small_center, D2D_RECT_F { left: px, top: cy, right: px + 54.0, bottom: cy + 22.0 }, color(1.0, 1.0, 1.0, 0.92 * alpha));
+                    draw_text(ctx, label, &self.font_small_center, D2D_RECT_F { left: px, top: cy, right: px + 54.0, bottom: cy + 22.0 }, color(1.0, 1.0, 1.0, 0.92 * alpha));
                     zones.push(HitZone { id: HitZoneId::PomodoroPreset(mins), left: px, top: cy, right: px + 54.0, bottom: cy + 22.0 });
                     px += 60.0;
                 }
@@ -2263,18 +2296,19 @@ impl UiPass {
                         6.0,
                         color(1.0, 1.0, 1.0, if sel { 0.20 } else if rh { 0.13 } else { 0.06 } * alpha),
                     );
+                    let indent = if self.glyph(ctx,actions::command(&item.action),left+14.,y+10.,0.85*alpha) {20.} else {0.};
                     draw_text(
                         ctx,
                         &item.title,
                         &self.font_small,
-                        D2D_RECT_F { left: left + 8.0, top: y, right: right - 120.0, bottom: y + 20.0 },
+                        D2D_RECT_F { left: left + 8.0 + indent, top: y, right: right - 120.0, bottom: y + 20.0 },
                         color(1.0, 1.0, 1.0, 0.94 * alpha),
                     );
                     draw_text(
                         ctx,
-                        if snap.config.alternate_ocr && matches!(item.action,
+                        if !snap.config.ocr_unavailable && matches!(item.action,
                             island_core::PaletteAction::Builtin(island_core::BuiltinCmd::TriggerOcr)) {
-                            "Ctrl+Alt+O"
+                            snap.config.ocr_keys()
                         } else {
                             &item.subtitle
                         },
@@ -2301,49 +2335,12 @@ impl UiPass {
         _bottom: f32,
         zones: &mut Vec<HitZone>,
     ) {
-        if snap.settings && snap.quick_edit {
+        if snap.settings == SettingsPage::Pins {
             self.draw_quick_editor(ctx, snap, alpha, left, top, right, zones);
             return;
         }
-        if snap.settings {
-            let t = |key: &'static str| snap.locale.t(key);
-            let config = snap.config;
-            let mut button = |id, label: &str, x: f32, y: f32, w: f32, selected: bool| {
-                let zone = HitZone { id, left: x, top: y, right: x + w, bottom: y + 24. };
-                let hover = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
-                let bg = if selected { 0.27 } else if hover { 0.19 } else { 0.09 };
-                fill_round_rect(ctx, x, y, zone.right, zone.bottom, 9., color(1.,1.,1.,bg * alpha));
-                draw_text(ctx, label, &self.font_small_center,
-                    D2D_RECT_F { left: x, top: y, right: zone.right, bottom: zone.bottom },
-                    color(1.,1.,1.,alpha));
-                zones.push(zone);
-            };
-            let step = (right - left + 4.) / 4.;
-            for (i, theme) in island_core::config::Theme::ALL.into_iter().enumerate() {
-                let x = left + i as f32 * step;
-                button(HitZoneId::Theme(theme), t(theme.key()), x, top, step - 4., config.theme == theme);
-                let minutes = [15,25,45,60][i];
-                button(HitZoneId::PomodoroPreset(minutes), &snap.locale.format("duration_minutes", &[("count", &minutes.to_string())]), x, top + 103.,
-                    step - 4., config.pomodoro_minutes == minutes);
-            }
-            let half = step * 2.;
-            let palette = if config.alternate_palette { "Ctrl+Alt+Space" } else { "Alt+Space" };
-            let ocr = if config.alternate_ocr { "Ctrl+Alt+O" } else { "Ctrl+Shift+O" };
-            button(HitZoneId::PaletteShortcut, &format!("{} · {palette}", t("palette")), left, top + 134., half - 4., false);
-            button(HitZoneId::OcrShortcut, &format!("{} · {ocr}", t("ocr")), left + half, top + 134., half - 4., false);
-            let follow = if config.follow_mouse_monitor { t("on") } else { t("off") };
-            button(HitZoneId::FollowCursor, &format!("{} · {follow}", t("follow_cursor")), left, top + 165., half - 4., config.follow_mouse_monitor);
-            button(HitZoneId::QuickEdit, t("quick_bar"), left, top + 196., right - left, false);
-            button(HitZoneId::Settings, t("settings_back"), left + half, top + 165., half - 4., false);
-            for (id, key, y, frac, value) in [
-                (HitZoneId::RefractionBar, "refraction", top + 43., config.glass_refraction_strength / 2.5, format!("{:.2}", config.glass_refraction_strength)),
-                (HitZoneId::WidthBar, "compact_width", top + 69., f32::from(config.compact_extra_width) / 80., format!("+{}", config.compact_extra_width)),
-            ] {
-                draw_text(ctx, t(key), &self.font_small, D2D_RECT_F { left, top: y - 10., right: left + 90., bottom: y + 10. }, color(1.,1.,1.,alpha));
-                self.draw_jelly_slider(ctx, snap, id, left + 96., right - 6., y, frac, &value, alpha, zones);
-            }
-            draw_text(ctx, t(if snap.shortcut_error { "key_conflict" } else { "focus" }), &self.font_small,
-                D2D_RECT_F { left, top: top + 81., right, bottom: top + 101. }, color(1.,1.,1.,alpha));
+        if snap.settings != SettingsPage::Home {
+            self.preferences(ctx, snap, alpha, D2D_RECT_F { left, top, right, bottom: _bottom }, zones);
             return;
         }
         if let Some(stats) = snap.hardware {
@@ -2362,167 +2359,87 @@ impl UiPass {
             };
             let summary = format!("{temperature} °C   ·   {}   ·   Open-Meteo", snap.locale.t(key));
             draw_text(ctx, &summary, &self.font_small,
-                D2D_RECT_F { left, top, right, bottom: top + 18. }, color(0.76, 0.89, 1., alpha));
+                D2D_RECT_F { left, top, right, bottom: top + 18. }, neutral(alpha));
             top + 19.
         } else { top };
-        let bt_extra = if snap.battery.bluetooth.is_empty() {
-            String::new()
-        } else {
-            let joined = snap
-                .battery
-                .bluetooth
-                .iter()
-                .take(2)
-                .map(|b| format!("{} {}%", b.name, b.percent))
-                .collect::<Vec<_>>()
-                .join(" · ");
-            format!("   |   BT: {joined}")
-        };
         let t = |key: &'static str| snap.locale.t(key);
-        let bat_str = if snap.battery.has_battery {
+        let mut bat_str = if snap.battery.has_battery {
             let status = if snap.battery.charging { t("charging") }
                 else if snap.battery.on_ac { t("mains") } else { t("discharging") };
-            format!("{} {}% ({status}){bt_extra}", t("battery"), snap.battery.percent)
+            format!("{} {} ({status})", t("battery"), snap.locale.percent(snap.battery.percent))
         } else {
-            format!("{}{bt_extra}", t("power"))
+            t("power").to_owned()
         };
-        let priv_str = format!("{} {}    ·    {} {}", t("mic"),
-            snap.privacy.mic_app.as_deref().unwrap_or(t(if snap.privacy.mic_active { "privacy_in_use" } else { "privacy_idle" })),
-            t("camera"),
-            snap.privacy.cam_app.as_deref().unwrap_or(t(if snap.privacy.cam_active { "privacy_in_use" } else { "privacy_idle" })));
-        let lang_left = right - 104.0;
-        for (text, y) in [(&bat_str, top), (&priv_str, top + 18.0)] {
-            draw_text(ctx, text, &self.font_small,
-                D2D_RECT_F { left, top: y, right: lang_left - 6.0, bottom: y + 18.0 },
-                color(1.0, 1.0, 1.0, 0.84 * alpha));
+        for (i, device) in snap.battery.bluetooth.iter().take(2).enumerate() {
+            use std::fmt::Write;
+            bat_str.push_str(" · ");
+            if i == 0 {
+                bat_str.push_str(t("bluetooth_label"));
+                bat_str.push(' ');
+            }
+            let _ = write!(bat_str, "{} {}", device.name, snap.locale.percent(device.percent));
         }
-        let lang = match snap.config.language.as_str() {
-            "auto" => t("auto"),
-            "vi" => t("lang_vi"),
-            "en" => t("lang_en"),
-            code => code,
-        };
-        let zone = HitZone { id: HitZoneId::CycleLanguage, left: lang_left, top: top + 5.0, right, bottom: top + 31.0 };
-        let hover = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
-        fill_round_rect(ctx, lang_left, zone.top, right, zone.bottom, 10.0,
-            color(1.0, 1.0, 1.0, if hover { 0.20 } else { 0.10 } * alpha));
-        draw_text(ctx, &format!("{lang}  ›"), &self.font_small_center,
-            D2D_RECT_F { left: lang_left, top: zone.top, right, bottom: zone.bottom },
-            color(1.0, 1.0, 1.0, 0.96 * alpha));
-        zones.push(zone);
-
+        draw_text(ctx, &bat_str, &self.font_small,
+            D2D_RECT_F { left: left + 4., top, right: right - 4., bottom: top + 17. },
+            neutral(0.96 * alpha));
+        // A long microphone client must never push camera access off the panel.
+        let middle = (left + right) * 0.5;
+        for (device, client, active, x, end) in [
+            ("mic", snap.privacy.mic_app.as_deref(), snap.privacy.mic_active, left + 4., middle - 4.),
+            ("camera", snap.privacy.cam_app.as_deref(), snap.privacy.cam_active, middle + 4., right - 4.),
+        ] {
+            let label = match client {
+                Some(name) => format!("{} · {name}", t(device)),
+                None => format!("{} {}", t(device), t(if active { "privacy_in_use" } else { "privacy_idle" })),
+            };
+            draw_text(ctx, &label, &self.font_small,
+                D2D_RECT_F { left: x, top: top + 17., right: end, bottom: top + 34. },
+                neutral(0.73 * alpha));
+        }
         let quick_top = top + 40.0;
         let quick_bottom = quick_top + 27.0;
-        let mic_key = match snap.mic_muted {
-            Some(true) => "mic_muted",
-            Some(false) => "mic_on",
-            None => "mic_error",
+        let on = snap.caffeine.is_some();
+        let mic_key = match (snap.mic_muted, on) {
+            (Some(true), true) => "mic_muted_short",
+            (Some(false), true) => "mic_on_short",
+            (None, true) => "mic_error_short",
+            (Some(true), false) => "mic_muted",
+            (Some(false), false) => "mic_on",
+            (None, false) => "mic_error",
         };
-        let awake = format!("{} · {}", t("awake"), if snap.caffeine.is_some() { t("on") } else { t("off") });
+        let awake = awake_label(snap.locale, on, snap.awake_seconds);
         let w = right - left;
+        let split = left + if on { 86. } else { (w - 4.) * 0.5 };
         let mut x = left;
         for (id, label, end, selected) in [
-            (HitZoneId::MicMute(snap.mic_muted), t(mic_key), left + w * 0.30, snap.mic_muted == Some(true)),
-            (HitZoneId::Caffeine, awake.as_str(), left + w * 0.61, snap.caffeine.is_some()),
-            (HitZoneId::CaffeineDuration(30), "30m", left + w * 0.75, snap.caffeine == Some(30)),
-            (HitZoneId::CaffeineDuration(60), "1h", left + w * 0.88, snap.caffeine == Some(60)),
-            (HitZoneId::CaffeineDuration(120), "2h", right, snap.caffeine == Some(120)),
+            (HitZoneId::MicMute(snap.mic_muted), t(mic_key), split, snap.mic_muted == Some(true)),
+            (HitZoneId::Caffeine, awake.as_str(), if on { right - 144. } else { right }, on),
+            (HitZoneId::CaffeineDuration(30), t("awake_30"), right - 96., snap.caffeine == Some(30)),
+            (HitZoneId::CaffeineDuration(60), t("awake_60"), right - 48., snap.caffeine == Some(60)),
+            (HitZoneId::CaffeineDuration(120), t("awake_120"), right, snap.caffeine == Some(120)),
         ] {
+            if !on && matches!(id, HitZoneId::CaffeineDuration(_)) { break; }
             let zone = HitZone { id, left: x, top: quick_top, right: end, bottom: quick_bottom };
-            let hover = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
-            let a = (if hover { 0.38 } else if selected { 0.25 } else { 0.11 }) * alpha;
-            let bg = if id == HitZoneId::MicMute(snap.mic_muted) && selected { color(1.0, 0.30, 0.26, a) }
-                else if selected { color(1.0, 0.74, 0.30, a) } else { color(1.0, 1.0, 1.0, a) };
-            fill_round_rect(ctx, x, quick_top, end, quick_bottom, 9.0, bg);
-            draw_text(ctx, label, &self.font_small_center,
-                D2D_RECT_F { left: x, top: quick_top, right: end, bottom: quick_bottom },
-                color(1.0, 1.0, 1.0, 0.96 * alpha));
+            preferences::surface(ctx, zone, alpha, selected, zone.contains(snap.cursor_xy[0],snap.cursor_xy[1]));
+            let rect = D2D_RECT_F {left:x,top:quick_top,right:end,bottom:quick_bottom};
+            match id {
+                HitZoneId::MicMute(muted) => self.caption(ctx,if muted==Some(true) {Glyph::MicOff} else {Glyph::Mic},label,rect,alpha),
+                HitZoneId::Caffeine => self.caption(ctx,Glyph::Coffee,label,rect,alpha),
+                _ => draw_text(ctx,label,&self.font_small_center,rect,color(1.,1.,1.,alpha)),
+            }
             zones.push(zone);
-            x = end + 4.0;
+            x = end + 4.;
         }
-        let py0 = top + 89.0;
-        let py1 = py0 + 25.0;
-        let py2 = py1 + 6.0;
-        let py3 = py2 + 25.0;
-        let gap = 6.0;
-        let w3 = ((right - left) - gap * 2.0) / 3.0;
-        draw_text(ctx, t("system_preferences"), &self.font_small,
-            D2D_RECT_F { left, top: quick_bottom + 5.0, right, bottom: py0 - 2.0 },
-            color(1.0, 1.0, 1.0, 0.58 * alpha));
-        let shape_lbl = match snap.config.shape_mode {
-            ShapeMode::FloatingPill => t("pill"),
-            ShapeMode::MacBookNotch => t("notch"),
-        };
-        let mat_lbl = match snap.config.material_mode {
-            MaterialMode::LiquidGlass => t("glass"),
-            MaterialMode::Obsidian => t("obsidian"),
-        };
-        let cap_lbl = if !snap.config.live_backdrop_capture { t("wallpaper") }
-            else if snap.live_capture_active { t("live") } else { t("fallback") };
-        let toggle = |key, on| format!("{} · {}", t(key), if on { t("on") } else { t("off") });
-        let vinyl_lbl = &toggle("vinyl", snap.config.vinyl_artwork);
-        let drop_lbl = &toggle("auto_hide", snap.config.auto_hide_when_idle);
-        let start_lbl = &toggle("startup", snap.config.run_at_startup);
-
-        let c0 = left;
-        let c1 = left + w3 + gap;
-        let c2 = left + (w3 + gap) * 2.0;
-        let items = [
-            (HitZoneId::ToggleShape, shape_lbl, c0, py0, c0 + w3, py1),
-            (HitZoneId::ToggleMaterial, mat_lbl, c1, py0, c1 + w3, py1),
-            (HitZoneId::ToggleLiveCapture, cap_lbl, c2, py0, right, py1),
-            (HitZoneId::ToggleVinyl, vinyl_lbl, c0, py2, c0 + w3, py3),
-            (HitZoneId::ToggleAutoHide, drop_lbl, c1, py2, c1 + w3, py3),
-            (HitZoneId::ToggleStartup, start_lbl, c2, py2, right, py3),
-        ];
-        for (id, lbl, x0, y0, x1, y1) in items {
-            let hover = point_in_rect(snap.cursor_xy, x0, y0, x1, y1);
-            fill_round_rect(
-                ctx,
-                x0,
-                y0,
-                x1,
-                y1,
-                10.0,
-                color(1.0, 1.0, 1.0, if hover { 0.20 } else { 0.11 } * alpha),
-            );
-            draw_text(
-                ctx,
-                lbl,
-                &self.font_small_center,
-                D2D_RECT_F {
-                    left: x0 + 4.0,
-                    top: y0,
-                    right: x1 - 4.0,
-                    bottom: y1,
-                },
-                color(1.0, 1.0, 1.0, 0.94 * alpha),
-            );
-            zones.push(HitZone {
-                id,
-                left: x0,
-                top: y0,
-                right: x1,
-                bottom: y1,
-            });
-        }
-
-        let update_top = py3 + 19.0;
-        let update_bottom = update_top + 25.0;
-        let hardware = HitZone { id: HitZoneId::Hardware, left, top: update_top, right: left+w3, bottom: update_bottom };
-        let over = hardware.contains(snap.cursor_xy[0],snap.cursor_xy[1]);
-        fill_round_rect(ctx,left,update_top,hardware.right,update_bottom,10.,color(1.,1.,1.,if over {0.2} else {0.11} * alpha));
-        draw_text(ctx,t("hardware"),&self.font_small_center,
-            D2D_RECT_F {left, top:update_top,right:hardware.right,bottom:update_bottom},color(1.,1.,1.,0.94*alpha));
+        self.preferences(ctx, snap, alpha, D2D_RECT_F {left,top:top+75.,right,bottom:_bottom}, zones);
+        let update_top = top + 164.;
+        let update_bottom = update_top + 26.;
+        let hardware = HitZone { id: HitZoneId::Hardware, left, top: update_top, right:left+w*0.42, bottom:update_bottom };
+        preferences::surface(ctx, hardware, alpha, false, hardware.contains(snap.cursor_xy[0],snap.cursor_xy[1]));
+        self.caption(ctx,Glyph::Cpu,t("hardware"),
+            D2D_RECT_F {left, top:update_top,right:hardware.right,bottom:update_bottom},alpha);
         zones.push(hardware);
-        let custom = HitZone { id: HitZoneId::Settings, left: hardware.right + gap, top: update_top,
-            right: hardware.right + gap + 82., bottom: update_bottom };
-        fill_round_rect(ctx, custom.left, custom.top, custom.right, custom.bottom, 10., color(1., 1., 1., 0.12 * alpha));
-        draw_text(ctx,t("customize"),&self.font_small_center,
-            D2D_RECT_F { left: custom.left, top: custom.top, right: custom.right, bottom: custom.bottom }, color(1.,1.,1.,alpha));
-        zones.push(custom);
         let row_left = left;
-        let left = custom.right + gap;
+        let left = hardware.right + 6.;
         let zone = HitZone {
             id: HitZoneId::CheckUpdates,
             left,
@@ -2534,7 +2451,7 @@ impl UiPass {
             if percent == 100 {
                 t("update_verifying").to_owned()
             } else {
-                format!("{} {percent}%", t("update_downloading"))
+                format!("{} {}", t("update_downloading"), snap.locale.percent(percent))
             }
         } else if let Some(version) = snap.update_version {
             format!("{} · {version}", t("update_install_short"))
@@ -2543,7 +2460,7 @@ impl UiPass {
         };
         let hover = snap.download_percent.is_none() && zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
         let update_bg = if snap.update_version.is_some() && snap.download_percent.is_none() {
-            color(0.46, 0.72, 1.0, if hover { 0.27 } else { 0.16 } * alpha)
+            neutral(if hover { 0.27 } else { 0.16 } * alpha)
         } else {
             color(1.0, 1.0, 1.0, if hover { 0.20 } else { 0.11 } * alpha)
         };
@@ -2553,9 +2470,7 @@ impl UiPass {
             fill_round_rect(ctx, left, update_top, progress_right, update_bottom, 10.0,
                 color(1.0, 1.0, 1.0, 0.12 * alpha));
         }
-        draw_text(ctx, &label, &self.font_small_center,
-            D2D_RECT_F { left, top: update_top, right, bottom: update_bottom },
-            color(1.0, 1.0, 1.0, 0.94 * alpha));
+        self.caption(ctx,Glyph::RefreshCw,&label,D2D_RECT_F {left,top:update_top,right,bottom:update_bottom},alpha);
         if snap.download_percent.is_none() {
             zones.push(zone);
         }
@@ -2582,6 +2497,14 @@ impl UiPass {
     }
 }
 
+fn speaker_glyph(muted: bool, level: f32) -> &'static str {
+    if muted { "\u{e74f}" }
+            else if level == 0.0 { "\u{e992}" }
+            else if level <= 0.33 { "\u{e993}" }
+            else if level <= 0.66 { "\u{e994}" }
+            else { "\u{e995}" }
+}
+
 fn luminous_wave_color(rgb: [f32; 3], alpha: f32) -> D2D1_COLOR_F {
     let r = (rgb[0] * 0.35 + 0.65).clamp(0.76, 1.0);
     let g = (rgb[1] * 0.35 + 0.65).clamp(0.76, 1.0);
@@ -2591,7 +2514,7 @@ fn luminous_wave_color(rgb: [f32; 3], alpha: f32) -> D2D1_COLOR_F {
 
 fn file_glyph(ctx: &DrawContext<'_>, x: f32, y: f32, s: f32, a: f32) {
     fill_round_rect(ctx, x - 6.0*s, y - 8.0*s, x + 6.0*s, y + 8.0*s, 2.0*s,
-        color(0.68, 0.86, 1.0, a));
+        neutral(a));
     for (dy, w) in [(-3.0, 3.0), (0.0, 3.0), (3.0, 1.0)] {
         fill_round_rect(ctx, x - 3.0*s, y + dy*s, x + w*s, y + (dy + 1.2)*s, 0.5*s,
             color(0.12, 0.33, 0.55, a));
@@ -2933,7 +2856,7 @@ fn draw_battery_glyph(
     } else if percent <= 25 {
         color(1.0, 0.70, 0.25, 0.96 * alpha)
     } else {
-        color(0.95, 0.98, 1.0, 0.94 * alpha)
+        neutral(0.94 * alpha)
     };
     let frac = (percent as f32 / 100.0).clamp(0.10, 1.0);
     fill_round_rect(
@@ -2957,6 +2880,10 @@ fn draw_battery_glyph(
 
 fn point_in_rect(pt: [f32; 2], l: f32, t: f32, r: f32, b: f32) -> bool {
     pt[0] >= l && pt[0] <= r && pt[1] >= t && pt[1] <= b
+}
+
+fn neutral(alpha: f32) -> D2D1_COLOR_F {
+    color(1., 1., 1., alpha)
 }
 
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
@@ -3219,6 +3146,16 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+fn awake_label(locale: &island_core::i18n::Locale, on: bool, seconds: Option<u32>) -> String {
+    if on && let Some(left) = seconds {
+        let (h, m, s) = (left / 3600, left / 60 % 60, left % 60);
+        let label = locale.t("awake");
+        return if h > 0 { format!("{label} {h}:{m:02}:{s:02}") }
+            else { format!("{label} {m:02}:{s:02}") };
+    }
+    format!("{} · {}", locale.t("awake"), locale.t(if on { "on" } else { "off" }))
+}
+
 fn fmt_ms(ms: i64) -> String {
     let total = (ms.max(0) / 1000) as u64;
     let m = total / 60;
@@ -3301,20 +3238,41 @@ mod layout_tests {
             let locale = island_core::i18n::Locale::load(code, 0);
             for (key, width) in [
                 ("media", 72.0), ("now_playing", 72.0), ("media_paused", 72.0), ("tools", 54.0), ("mixer", 63.0),
-                ("agents", 50.0), ("system", 63.0),
+                ("agents", 50.0), ("quick_settings", 63.0),
             ] {
                 measure(locale.t(key), &ui.font_tab, width - 4.0)?;
             }
             for (key, width) in [
                 ("photo_copy_image", 100.0), ("photo_copy", 100.0), ("photo_retake", 96.0),
-                ("photo_open", 104.0), ("photo_open_failed", 104.0), ("photo_save", 100.0),
+                ("photo_open", 104.0), ("photo_open_failed", 340.0), ("photo_save", 100.0),
+                ("photo_save_recovery", 340.), ("photo_failed", 340.), ("photo_missing", 340.),
                 ("photo_retry_save", 100.0), ("photo_permissions", 162.0), ("photo_shoot", 128.0),
-                ("shelf", 49.0), ("clips", 59.0), ("notes", 52.0), ("focus", 60.0), ("palette", 66.0),
-                ("note_task", 64.0), ("note_unpin", 53.0), ("note_save", 48.0), ("note_add", 48.0),
+                ("camera", 59.), ("quick_pin", 88.), ("shelf", 49.0), ("clips", 59.0), ("notes", 52.0), ("focus", 60.0), ("palette", 66.0),
+                ("note_delete", 40.), ("note_task", 64.0), ("note_unpin", 53.0), ("note_save", 48.0), ("note_add", 48.0),
                 ("ocr", 54.0), ("copy", 40.0), ("open", 40.0), ("pause", 58.0),
                 ("start", 58.0), ("reset", 60.0), ("clear", 54.0), ("add", 58.0), ("audio_master", 64.0), ("audio_muted", 64.0), ("remember_shelf", 57.0), ("saved_shelf", 57.0),
             ] {
                 measure(locale.t(key), &ui.font_small_center, width - 4.0)?;
+            }
+            for (_, label) in locale.focus_presets() {
+                measure(label, &ui.font_small_center, 50.)?;
+            }
+            for tool in island_core::quick::Tool::ALL {
+                measure(locale.t(tool.key()), &ui.font_compact_title, 210.)?;
+                if tool != island_core::quick::Tool::Hardware {
+                    measure(locale.t(tool.key()), &ui.font_small_center, tool.width() - 4.)?;
+                }
+            }
+            for key in ["awake_30", "awake_60", "awake_120"] {
+                measure(locale.t(key), &ui.font_small_center, 42.)?;
+            }
+            for key in ["mic_on_short", "mic_muted_short", "mic_error_short"] {
+                measure(locale.t(key), &ui.font_small_center, 57.)?;
+            }
+            for (seconds, text) in [(7200, "2:00:00"), (3600, "1:00:00"), (3599, "59:59"), (1, "00:01")] {
+                let label = awake_label(&locale, true, Some(seconds));
+                assert!(label.ends_with(text));
+                measure(&label, &ui.font_small_center, 97.)?;
             }
             for key in ["mic_on", "mic_muted", "mic_error"] {
                 measure(locale.t(key), &ui.font_small_center, 104.0)?;

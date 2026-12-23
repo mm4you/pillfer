@@ -4,8 +4,9 @@ use image::{GenericImageView, ImageDecoder, Rgb, RgbaImage, codecs::bmp::BmpDeco
 use island_core::{ClipImage, ClipPixels};
 use sha2::{Digest, Sha256};
 use island_core::{ClipEntry, IslandEvent};
+#[cfg(test)]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     io::{Cursor, Read, Write},
     sync::Arc,
 };
@@ -276,6 +277,7 @@ fn store_dib(dib: Vec<u8>) -> ClipPixels {
     ClipPixels::Raw(dib)
 }
 
+#[cfg(test)]
 fn read_dib(pixels: &ClipPixels) -> Result<Cow<'_, [u8]>> {
     match pixels {
         ClipPixels::Raw(bytes) => Ok(Cow::Borrowed(bytes)),
@@ -427,14 +429,21 @@ fn push_image_with_budget(
 
 // CF_DIB uses bottom-up rows padded to DWORD boundaries. The preview is
 // already mirrored and filtered, so retain its horizontal order and colors.
-fn camera_dib(frame: &island_core::booth::Frame) -> Result<Vec<u8>> {
+fn camera_size(frame: &island_core::booth::Frame) -> Result<usize> {
     let (width, height) = (frame.width, frame.height);
     ensure!(width > 0 && height > 0 && width.checked_mul(height).and_then(|n| n.checked_mul(4))
         .is_some_and(|n| n as usize == frame.rgba.len()), "Invalid photo dimensions");
     let stride = (width as usize * 3).next_multiple_of(4);
     let size = stride * height as usize;
     ensure!(size + 40 <= MAX_BYTES, "Photo exceeds clipboard limit");
-    let mut dib = vec![0u8; size + 40];
+    Ok(size + 40)
+}
+
+// Both Vec and GMEM_ZEROINIT provide zeroed header fields and row padding.
+fn fill_camera(frame: &island_core::booth::Frame, dib: &mut [u8]) {
+    let (width, height) = (frame.width, frame.height);
+    let size = dib.len() - 40;
+    let stride = size / height as usize;
     dib[0..4].copy_from_slice(&40u32.to_le_bytes());
     dib[4..8].copy_from_slice(&width.to_le_bytes());
     dib[8..12].copy_from_slice(&height.to_le_bytes());
@@ -447,16 +456,43 @@ fn camera_dib(frame: &island_core::booth::Frame) -> Result<Vec<u8>> {
             pixel.copy_from_slice(&[rgba[2], rgba[1], rgba[0]]);
         }
     }
+}
+
+#[cfg(test)]
+fn camera_dib(frame: &island_core::booth::Frame) -> Result<Vec<u8>> {
+    let mut dib = vec![0; camera_size(frame)?];
+    fill_camera(frame, &mut dib);
     Ok(dib)
 }
 
+fn camera_block(frame: &island_core::booth::Frame) -> Result<GlobalBlock> {
+    GlobalBlock::new(camera_size(frame)?, |dst| {
+        fill_camera(frame, dst);
+        Ok(())
+    })
+}
+
+fn image_block(pixels: &ClipPixels) -> Result<GlobalBlock> {
+    match pixels {
+        ClipPixels::Raw(data) => GlobalBlock::copy(data),
+        ClipPixels::Compressed { bytes, original_len } => {
+            ensure!((1..=MAX_BYTES).contains(original_len), "Invalid clipboard DIB length");
+            GlobalBlock::new(*original_len, |dst| {
+                let mut decoder = ZlibDecoder::new(bytes.as_slice());
+                decoder.read_exact(dst)?;
+                ensure!(decoder.read(&mut [0])? == 0, "Clipboard DIB size mismatch");
+                Ok(())
+            })
+        }
+    }
+}
+
 pub(crate) fn write_camera_photo(frame: &island_core::booth::Frame) -> Result<()> {
-    write_bytes(CF_DIB, &camera_dib(frame)?)
+    camera_block(frame)?.publish(CF_DIB)
 }
 
 pub fn write_clipboard_image(image: &ClipImage) -> Result<()> {
-    let dib = read_dib(&image.pixels)?;
-    write_bytes(if image.v5 { CF_DIBV5 } else { CF_DIB }, &dib)
+    image_block(&image.pixels)?.publish(if image.v5 { CF_DIBV5 } else { CF_DIB })
 }
 
 pub fn write_clipboard_text(text: &str) -> Result<()> {
@@ -472,6 +508,10 @@ pub fn write_clipboard_files(paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
+    write_bytes(CF_HDROP, &file_drop_bytes(paths)?)
+}
+
+fn file_drop_bytes(paths: &[String]) -> Result<Vec<u8>> {
     anyhow::ensure!(paths.iter().all(|p| std::path::Path::new(p).exists()), "Missing file");
     // DROPFILES header, offset 20, wide names.
     let mut bytes: Vec<_> = [20u32, 0, 0, 0, 1]
@@ -482,31 +522,68 @@ pub fn write_clipboard_files(paths: &[String]) -> Result<()> {
         bytes.extend(p.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
     }
     bytes.extend([0, 0]);
-    write_bytes(CF_HDROP, &bytes)
+    Ok(bytes)
+}
+
+// Own the allocation until SetClipboardData succeeds. Prepare everything
+// before opening the clipboard so decode failures leave its contents intact.
+struct GlobalBlock(HGLOBAL);
+
+impl Drop for GlobalBlock {
+    fn drop(&mut self) {
+        unsafe { let _ = GlobalFree(Some(self.0)); }
+    }
+}
+
+impl GlobalBlock {
+    fn new(size: usize, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<Self> {
+        ensure!(size > 0, "Empty clipboard block");
+        let mut block = Self(unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size)? });
+        block.with_bytes(size, fill)?;
+        Ok(block)
+    }
+
+    fn with_bytes<T>(&mut self, size: usize, visit: impl FnOnce(&mut [u8]) -> Result<T>) -> Result<T> {
+        struct Lock(HGLOBAL);
+        impl Drop for Lock {
+            fn drop(&mut self) {
+                unsafe { let _ = GlobalUnlock(self.0); }
+            }
+        }
+        ensure!(size <= unsafe { GlobalSize(self.0) }, "Clipboard block too small");
+        let ptr = unsafe { GlobalLock(self.0) }.cast::<u8>();
+        ensure!(!ptr.is_null(), "GlobalLock failed");
+        let _lock = Lock(self.0);
+        visit(unsafe { std::slice::from_raw_parts_mut(ptr, size) })
+    }
+
+    fn copy(data: &[u8]) -> Result<Self> {
+        Self::new(data.len(), |dst| {
+            dst.copy_from_slice(data);
+            Ok(())
+        })
+    }
+
+    fn publish(self, format: u32) -> Result<()> {
+        let owner = Owner::new()?;
+        unsafe {
+            OpenClipboard(Some(owner.0))?;
+            let result = EmptyClipboard().and_then(|_| SetClipboardData(format, Some(HANDLE(self.0.0))));
+            let _ = CloseClipboard();
+            result?;
+        }
+        std::mem::forget(self);
+        Ok(())
+    }
 }
 
 fn write_bytes(format: u32, data: &[u8]) -> Result<()> {
-    let owner = Owner::new()?;
-    unsafe {
-        let mem = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len())?;
-        let result = (|| -> Result<()> {
-            let dst = GlobalLock(mem).cast::<u8>();
-            anyhow::ensure!(!dst.is_null(), "GlobalLock failed");
-            std::ptr::copy_nonoverlapping(data.as_ptr(), dst, data.len());
-            let _ = GlobalUnlock(mem);
-            OpenClipboard(Some(owner.0))?;
-            let write =
-                EmptyClipboard().and_then(|_| SetClipboardData(format, Some(HANDLE(mem.0))));
-            let _ = CloseClipboard();
-            write?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = GlobalFree(Some(mem));
-        }
-        result
-    }
+    GlobalBlock::copy(data)?.publish(format)
 }
+
+#[cfg(test)]
+#[path = "clipboard_isolated.rs"]
+mod isolated;
 
 #[cfg(test)]
 mod tests {
@@ -520,6 +597,10 @@ mod tests {
                 let pixels = (0..width * 3 * 4).map(|n| (n * 5) as u8).collect();
                 let frame = Frame::from_bgra(width, 3, pixels, filter).unwrap();
                 let dib = camera_dib(&frame)?;
+                camera_block(&frame)?.with_bytes(dib.len(), |bytes| {
+                    ensure!(bytes == dib);
+                    Ok(())
+                })?;
                 let decoded = BmpDecoder::new_without_file_header(Cursor::new(&dib))?;
                 assert_eq!(image::DynamicImage::from_decoder(decoded)?.to_rgba8().as_raw(), &frame.rgba);
                 let (_, clip) = decode_image(dib.clone(), false, [0; 32]).unwrap();

@@ -221,7 +221,29 @@ impl Default for BrightnessState {
 pub struct ToastState {
     pub title: String,
     pub body: String,
-    pub until_sec: f32,
+    pub error: bool,
+    pub remaining_sec: f32,
+}
+
+impl ToastState {
+    pub fn tick(&mut self, elapsed: f32, paused: bool) -> bool {
+        if !paused {
+            self.remaining_sec = (self.remaining_sec - elapsed).max(0.);
+        }
+        self.remaining_sec > 0.
+    }
+}
+
+#[test]
+fn feedback_counts_only_visible_time() {
+    let mut toast = ToastState {
+        title: String::new(), body: String::new(), error: true, remaining_sec: 3.,
+    };
+    assert!(toast.tick(1., false));
+    assert!(toast.tick(7., true));
+    assert_eq!(toast.remaining_sec, 2.);
+    assert!(!toast.tick(2., false));
+    assert!(!toast.tick(1., true));
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +258,7 @@ pub enum BuiltinCmd {
     TogglePomodoro,
     OpenClocks,
     OpenQuickActions,
+    OpenTool(crate::quick::Tool),
     OpenSettings,
     OpenTerminal,
     OpenExplorer,
@@ -324,7 +347,7 @@ impl MediaState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppAudioSession {
     pub pid: u32,
     pub name: String,

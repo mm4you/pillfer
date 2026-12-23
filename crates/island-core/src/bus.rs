@@ -3,6 +3,14 @@ use crate::state::{
     PendingPermission, PrivacyState,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrOutcome {
+    Empty,
+    Copied(usize),
+    CopyFailed,
+    ScanFailed,
+}
+
 #[derive(Debug, Clone)]
 pub enum IslandEvent {
     LookupResult(u64,Option<crate::conversion::Answer>),
@@ -10,8 +18,10 @@ pub enum IslandEvent {
     Meeting { title: String, starts: String, url: Option<String> },
     MediaUpdated(MediaState),
     SpectrumUpdated([f32; 24]),
-    MasterAudioUpdated { volume: f32, muted: bool, feedback: bool },
-    AudioSessionsUpdated(AudioState),
+    // Nonzero route identifies a continuous binding to one default device.
+    // A reconnect receives a new route even when Windows reuses the ID.
+    MasterAudioUpdated { route: u64, volume: f32, muted: bool, feedback: bool },
+    AudioSessionsUpdated(u64, AudioState),
     OutputsUpdated(Vec<crate::audio_output::AudioOutput>),
     MicUpdated { muted: Option<bool>, feedback: bool },
     OutputSwitched(Result<String, ()>),
@@ -23,8 +33,8 @@ pub enum IslandEvent {
     ImageExported(Result<std::path::PathBuf, ()>),
     ShelfArchiveFinished(Result<std::path::PathBuf, ()>),
     StartupChanged(Result<bool, ()>),
-    OcrCompleted(String),
-    Toast { title: String, body: String },
+    OcrCompleted(OcrOutcome),
+    AgentCompleted { kind: crate::AgentKind, workspace: String },
     AgentsUpdated(Vec<AgentSession>),
     PermissionRequested(PendingPermission),
     PermissionCleared(String),
@@ -50,15 +60,16 @@ pub enum IslandCommand {
     MediaPrev,
     MediaSeekMs(i64),
     SetAudioOutput(String),
-    SetMasterVolume(f32),
-    ToggleMasterMute,
+    SetMasterVolume { route: u64, volume: f32 },
+    ToggleMasterMute { route: u64 },
     ToggleMic,
     SetMicMuted(bool),
-    SetAppVolume { pid: u32, volume: f32 },
+    SetAppMute { route: u64, pid: u32, muted: bool },
+    SetAppVolume { route: u64, pid: u32, volume: f32 },
     SetBrightness(u64, u8),
     CopyText(String),
     CopyImage(std::sync::Arc<crate::ClipImage>),
-    CopyPhoto(std::sync::Arc<crate::booth::Frame>),
+    CopyPhoto(crate::booth::PhotoCopy, std::sync::mpsc::SyncSender<crate::booth::FileAction>),
     CopyFiles(Vec<String>),
     ExportImage(String, crate::shelf::ImageAction),
     ZipShelfFiles(Vec<String>),

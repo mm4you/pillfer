@@ -44,6 +44,7 @@ jobs:
           $process = Start-Process -FilePath $innoSetup -ArgumentList $arguments -Wait -PassThru -WindowStyle Hidden
           if ($process.ExitCode -ne 0) { throw "Inno Setup failed ($($process.ExitCode))." }
           ./scripts/package-release.ps1 -Destination dist -InnoCompiler (Join-Path $inno 'ISCC.exe')
+          ./scripts/test-installer.ps1 -InnoCompiler (Join-Path $inno 'ISCC.exe') -Previous dist -Current dist
 
       - name: Upload packaged files
         uses: actions/upload-artifact@v4

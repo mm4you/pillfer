@@ -1,7 +1,7 @@
 use crate::clipboard::write_clipboard_text;
 use anyhow::Result;
 use crossbeam_channel::Sender;
-use island_core::IslandEvent;
+use island_core::{IslandEvent, bus::OcrOutcome};
 use std::ffi::c_void;
 use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
@@ -20,34 +20,40 @@ pub fn spawn_region_ocr(x: i32, y: i32, w: i32, h: i32, event_tx: Sender<IslandE
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            match run_region_ocr(x, y, w, h) {
-                Ok(text) => {
-                    let trimmed = text.trim().to_string();
-                    if trimmed.is_empty() {
-                        let _ = event_tx.send(IslandEvent::Toast {
-                            title: "OCR".into(),
-                            body: "No text detected".into(),
-                        });
-                    } else {
-                        let _ = write_clipboard_text(&trimmed);
-                        let lines = trimmed.lines().count();
-                        let _ = event_tx.send(IslandEvent::OcrCompleted(trimmed));
-                        let _ = event_tx.send(IslandEvent::Toast {
-                            title: "OCR Copied".into(),
-                            body: format!("{lines} line(s) copied"),
-                        });
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("OCR failed: {e}");
-                    let _ = event_tx.send(IslandEvent::Toast {
-                        title: "OCR Failed".into(),
-                        body: "See log".into(),
-                    });
-                }
-            }
+            let outcome = copy_scan(run_region_ocr(x, y, w, h), write_clipboard_text);
+            let _ = event_tx.send(IslandEvent::OcrCompleted(outcome));
         })
         .ok();
+}
+
+// The UI needs only a result and line count, never the captured text.
+fn copy_scan(result: Result<String>, copy: impl FnOnce(&str) -> Result<()>) -> OcrOutcome {
+    let text = match result {
+        Ok(text) => text,
+        Err(e) => {
+            tracing::warn!("OCR failed: {e}");
+            return OcrOutcome::ScanFailed;
+        }
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        OcrOutcome::Empty
+    } else if copy(trimmed).is_err() {
+        OcrOutcome::CopyFailed
+    } else {
+        OcrOutcome::Copied(trimmed.lines().count())
+    }
+}
+
+#[test]
+fn scan_reports_actual_copy_result() {
+    assert_eq!(copy_scan(Ok("  ".into()), |_| panic!()), OcrOutcome::Empty);
+    assert_eq!(copy_scan(Err(anyhow::anyhow!("scan")), |_| panic!()), OcrOutcome::ScanFailed);
+    assert_eq!(copy_scan(Ok("a".into()), |_| anyhow::bail!("busy")), OcrOutcome::CopyFailed);
+    assert_eq!(copy_scan(Ok(" a\nb ".into()), |s| {
+        assert_eq!(s, "a\nb");
+        Ok(())
+    }), OcrOutcome::Copied(2));
 }
 
 pub fn run_region_ocr(x: i32, y: i32, w: i32, h: i32) -> Result<String> {

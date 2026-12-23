@@ -14,7 +14,7 @@ use windows::Win32::Media::Audio::AUDIO_VOLUME_NOTIFICATION_DATA;
 use windows::Win32::Media::Audio::{
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AudioSessionStateActive,
     IAudioCaptureClient, IAudioClient, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
+    IMMDevice, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, WAVEFORMATEX, eCapture, eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -88,10 +88,28 @@ impl Drop for VolumeWatch {
 #[derive(Default)]
 struct MasterMonitor {
     id: Option<String>,
+    route: u64,
     watch: Option<VolumeWatch>,
 }
 
 impl MasterMonitor {
+    fn accepts(&self, route: u64, current_id: &str) -> bool {
+        route != 0 && route == self.route && self.id.as_deref() == Some(current_id)
+    }
+
+    // Resolve once. A subsequent default-device change cannot redirect the
+    // write because activation uses this exact COM device, not a new lookup.
+    fn device_for(&self, devices: &IMMDeviceEnumerator, route: u64) -> Option<IMMDevice> {
+        let device = unsafe { devices.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
+        let id = crate::audio_output::take_string(unsafe { device.GetId() }.ok()?).ok()?;
+        self.accepts(route, &id).then_some(device)
+    }
+
+    fn unbind(&mut self) {
+        self.id = None;
+        self.watch = None;
+    }
+
     fn sample(&mut self, devices: &IMMDeviceEnumerator, wake: &crossbeam_channel::Sender<()>)
         -> windows_core::Result<(f32, bool, bool)>
     {
@@ -113,6 +131,9 @@ impl MasterMonitor {
         };
         let volume = unsafe { endpoint.GetMasterVolumeLevelScalar()? };
         let muted = unsafe { endpoint.GetMute()?.as_bool() };
+        if !same_output {
+            self.route = self.route.wrapping_add(1).max(1);
+        }
         self.id = Some(id);
         Ok((volume, muted, same_output))
     }
@@ -124,6 +145,27 @@ fn audio_interval(activity: ProviderActivity) -> Duration {
         ProviderActivity::Idle => 2000,
         ProviderActivity::Mixer => 400,
         _ => 650,
+    })
+}
+
+// Keep callback processing responsive under a rapid drag. Only consecutive
+// writes to the same control can be collapsed. A device change, mute or
+// another PID always separates two writes.
+fn audio_batch(commands: impl Iterator<Item = IslandCommand>) -> impl Iterator<Item = IslandCommand> {
+    use IslandCommand::{SetAppVolume, SetMasterVolume};
+    let mut batch = commands.take(64).peekable();
+    std::iter::from_fn(move || {
+        let mut cmd = batch.next()?;
+        while let Some(next) = batch.peek() {
+            match (&cmd, next) {
+                (SetMasterVolume { route, .. }, SetMasterVolume { route: next, .. }) if route == next => {}
+                (SetAppVolume { route, pid, .. }, SetAppVolume { route: next, pid: other, .. })
+                    if pid == other && route == next => {}
+                _ => break,
+            }
+            cmd = batch.next()?;
+        }
+        Some(cmd)
     })
 }
 
@@ -170,7 +212,7 @@ pub fn spawn_audio_workers(
                     recv(changes) -> _ => { changed = true; None },
                     default(delay) => None,
                 };
-                for cmd in cmd.into_iter().chain(cmd_rx.try_iter()) {
+                for cmd in audio_batch(cmd.into_iter().chain(cmd_rx.try_iter())) {
                     match cmd {
                         IslandCommand::SetActivity(next) => {
                             if next == ProviderActivity::Mixer {
@@ -187,20 +229,38 @@ pub fn spawn_audio_workers(
                             last_poll = Instant::now() - Duration::from_secs(5);
                             inventory_at = Instant::now();
                         }
-                        IslandCommand::SetMasterVolume(v) => {
-                            let clamped = v.clamp(0.0, 1.0);
-                            if let Some(ep) = default_endpoint_volume(&enumerator) {
-                                unsafe {
-                                    let _ = ep.SetMasterVolumeLevelScalar(clamped, &GUID::zeroed());
+                        IslandCommand::SetMasterVolume { route, .. }
+                        | IslandCommand::ToggleMasterMute { route }
+                        | IslandCommand::SetAppMute { route, .. }
+                        | IslandCommand::SetAppVolume { route, .. } => {
+                            let Some(device) = monitor.device_for(&enumerator, route) else {
+                                changed = true;
+                                last_poll = Instant::now() - Duration::from_secs(5);
+                                continue;
+                            };
+                            if let IslandCommand::SetAppVolume { pid, volume, .. } = cmd {
+                                set_app_session_volume(&device, pid, volume.clamp(0., 1.));
+                                last_poll = Instant::now() - Duration::from_secs(5);
+                                continue;
+                            }
+                            if let IslandCommand::SetAppMute { pid, muted, .. } = cmd {
+                                set_app_session_mute(&device, pid, muted);
+                                last_poll = Instant::now() - Duration::from_secs(5);
+                                continue;
+                            }
+                            match apply_master(&device, cmd) {
+                                Ok((volume, muted)) => {
+                                    last_vol = volume;
+                                    last_muted = muted;
+                                    let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
+                                        route, volume, muted, feedback: false,
+                                    });
                                 }
-                                let muted = unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-                                last_vol = clamped;
-                                last_muted = muted;
-                                let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
-                                    feedback: false,
-                                    volume: clamped,
-                                    muted,
-                                });
+                                Err(err) => {
+                                    tracing::warn!("Could not adjust audio output: {err}");
+                                    changed = true;
+                                    last_vol = -1.;
+                                }
                             }
                         }
                         IslandCommand::ToggleMic | IslandCommand::SetMicMuted(_) => {
@@ -212,31 +272,11 @@ pub fn spawn_audio_workers(
                             last_mic = muted;
                             let _ = tx_core.send(IslandEvent::MicUpdated { muted, feedback: true });
                         }
-                        IslandCommand::ToggleMasterMute => {
-                            if let Some(ep) = default_endpoint_volume(&enumerator) {
-                                let cur = unsafe { ep.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-                                unsafe {
-                                    let _ = ep.SetMute(!cur, &GUID::zeroed());
-                                }
-                                let vol = unsafe { ep.GetMasterVolumeLevelScalar().unwrap_or(0.5) };
-                                last_vol = vol;
-                                last_muted = !cur;
-                                let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
-                                    feedback: false,
-                                    volume: vol,
-                                    muted: !cur,
-                                });
-                            }
-                        }
-                        IslandCommand::SetAppVolume { pid, volume } => {
-                            set_app_session_volume(&enumerator, pid, volume.clamp(0.0, 1.0));
-                            last_poll = Instant::now() - Duration::from_secs(5);
-                        }
                         _ => {}
                     }
                 }
 
-                let poll = last_poll.elapsed() >= audio_interval(activity);
+                let mut poll = last_poll.elapsed() >= audio_interval(activity);
                 if poll {
                     last_poll = Instant::now();
                     let mic = microphone(&enumerator, MicAction::Read);
@@ -250,6 +290,7 @@ pub fn spawn_audio_workers(
                     match monitor.sample(&enumerator, &wake) {
                         Ok((volume, muted, same_output)) => {
                             if !same_output {
+                                poll = true;
                                 inventory_at = Instant::now();
                                 let _ = rebind.try_send(());
                             }
@@ -257,13 +298,18 @@ pub fn spawn_audio_workers(
                                 last_vol = volume;
                                 last_muted = muted;
                                 let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
-                                    volume, muted, feedback: same_output,
+                                    route: monitor.route, volume, muted, feedback: same_output,
                                 });
                             }
                         }
                         Err(_) => {
                             if had_endpoint { let _ = rebind.try_send(()); }
-                            monitor = MasterMonitor::default();
+                            monitor.unbind();
+                            if had_endpoint {
+                                let _ = tx_core.send(IslandEvent::MasterAudioUpdated {
+                                    route: 0, volume: 0., muted: true, feedback: false,
+                                });
+                            }
                         }
                     }
                 }
@@ -280,8 +326,9 @@ pub fn spawn_audio_workers(
                             }
                         }
                     }
-                    let sessions = read_app_sessions(&enumerator);
-                    let _ = tx_core.send(IslandEvent::AudioSessionsUpdated(AudioState {
+                    let Some(device) = monitor.device_for(&enumerator, monitor.route) else { continue; };
+                    let sessions = read_device_sessions(&device);
+                    let _ = tx_core.send(IslandEvent::AudioSessionsUpdated(monitor.route, AudioState {
                         master_volume: last_vol.max(0.0),
                         master_muted: last_muted,
                         spectrum: [0.0; 24],
@@ -359,16 +406,28 @@ fn live_mic_read_only() {
     }
 }
 
-fn default_endpoint_volume(enumerator: &IMMDeviceEnumerator) -> Option<IAudioEndpointVolume> {
-    let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }.ok()?;
-    unsafe { dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) }.ok()
+fn apply_master(device: &IMMDevice, command: IslandCommand) -> windows_core::Result<(f32, bool)> {
+    unsafe {
+        let ep = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)?;
+        match command {
+            IslandCommand::SetMasterVolume { volume, .. } =>
+                ep.SetMasterVolumeLevelScalar(volume.clamp(0., 1.), &GUID::zeroed())?,
+            IslandCommand::ToggleMasterMute { .. } =>
+                ep.SetMute(!ep.GetMute()?.as_bool(), &GUID::zeroed())?,
+            _ => unreachable!(),
+        }
+        Ok((ep.GetMasterVolumeLevelScalar()?, ep.GetMute()?.as_bool()))
+    }
 }
 
+#[cfg(test)]
 fn read_app_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AppAudioSession> {
+    unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .map(|device| read_device_sessions(&device)).unwrap_or_default()
+}
+
+fn read_device_sessions(dev: &IMMDevice) -> Vec<AppAudioSession> {
     let mut map: HashMap<u32, AppAudioSession> = HashMap::new();
-    let Ok(dev) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
-        return Vec::new();
-    };
     let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
         return Vec::new();
     };
@@ -396,7 +455,18 @@ fn read_app_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AppAudioSession> {
         };
         let volume = unsafe { simple.GetMasterVolume() }.unwrap_or(1.0);
         let muted = unsafe { simple.GetMute().map(|b| b.as_bool()).unwrap_or(false) };
-        let name = process_name(pid).map(mixer_name).unwrap_or_else(|| format!("PID {pid}"));
+        // One row controls every active session for this PID. Prefer the
+        // loudest unmuted level, or the highest saved level if all are muted.
+        if let Some(row) = map.get_mut(&pid) {
+            if row.muted == muted {
+                row.volume = row.volume.max(volume);
+            } else if !muted {
+                row.muted = false;
+                row.volume = volume;
+            }
+            continue;
+        }
+        let name = process_name(pid).map(crate::system::app_name).unwrap_or_else(|| format!("PID {pid}"));
         map.entry(pid).or_insert(AppAudioSession {
             pid,
             name,
@@ -405,14 +475,42 @@ fn read_app_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AppAudioSession> {
         });
     }
     let mut out: Vec<_> = map.into_values().collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name));
+    sort_mixer_rows(&mut out);
     out
 }
 
-fn set_app_session_volume(enumerator: &IMMDeviceEnumerator, target_pid: u32, volume: f32) {
-    let Ok(dev) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
-        return;
-    };
+fn sort_mixer_rows(rows: &mut [AppAudioSession]) {
+    // HashMap iteration order varies between polls, even for identical names.
+    rows.sort_unstable_by(|a, b| a.name.cmp(&b.name).then_with(|| a.pid.cmp(&b.pid)));
+}
+
+#[test]
+fn same_name_audio_sessions_keep_their_rows() {
+    let mut rows = [91, 42, 6].map(|pid| AppAudioSession {
+        pid, name: crate::system::app_name(if pid == 6 { "chrome" } else { "msedge" }.into()),
+        volume: 0.5, muted: false,
+    });
+    for _ in 0..3 {
+        rows.rotate_left(1);
+        sort_mixer_rows(&mut rows);
+        assert_eq!(rows.each_ref().map(|s| s.pid), [6, 42, 91]);
+    }
+}
+
+fn set_app_session_volume(dev: &IMMDevice, target_pid: u32, volume: f32) {
+    update_app_sessions(dev, target_pid, |simple| unsafe {
+        let _ = simple.SetMasterVolume(volume, &GUID::zeroed());
+    });
+}
+
+fn set_app_session_mute(dev: &IMMDevice, target_pid: u32, muted: bool) {
+    update_app_sessions(dev, target_pid, |simple| unsafe {
+        let _ = simple.SetMute(muted, &GUID::zeroed());
+    });
+}
+
+fn update_app_sessions(dev: &IMMDevice, target_pid: u32, mut apply: impl FnMut(&ISimpleAudioVolume)) {
+    if target_pid == 0 { return; }
     let Ok(mgr) = (unsafe { dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) }) else {
         return;
     };
@@ -428,41 +526,12 @@ fn set_app_session_volume(enumerator: &IMMDeviceEnumerator, target_pid: u32, vol
             continue;
         };
         let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
-        if pid == target_pid {
+        if pid == target_pid && unsafe { ctrl.GetState() }.ok() == Some(AudioSessionStateActive) {
             if let Ok(simple) = ctrl.cast::<ISimpleAudioVolume>() {
-                unsafe {
-                    let _ = simple.SetMasterVolume(volume, &GUID::zeroed());
-                }
+                apply(&simple);
             }
         }
     }
-}
-
-fn mixer_name(process: String) -> String {
-    let lower = process.to_ascii_lowercase();
-    match lower.strip_suffix(".exe").unwrap_or(&lower) {
-        "msedge" => "Microsoft Edge",
-        "msedgewebview2" => "Edge WebView2",
-        "chrome" => "Google Chrome",
-        "firefox" => "Mozilla Firefox",
-        "brave" => "Brave",
-        "opera" => "Opera",
-        "coccoc" => "Cốc Cốc",
-        "spotify" => "Spotify",
-        "discord" => "Discord",
-        "vlc" => "VLC",
-        "ms-teams" | "teams" => "Microsoft Teams",
-        "wmplayer" => "Media Player",
-        "applemusic" => "Apple Music",
-        _ => return process,
-    }.into()
-}
-
-#[test]
-fn mixer_uses_exact_app_names() {
-    assert_eq!(mixer_name("msedge".into()), "Microsoft Edge");
-    assert_eq!(mixer_name("CHROME.EXE".into()), "Google Chrome");
-    assert_eq!(mixer_name("MyEdgePlayer".into()), "MyEdgePlayer");
 }
 
 pub fn process_name(pid: u32) -> Option<String> {
@@ -646,8 +715,63 @@ fn init_loopback(
 }
 
 #[cfg(test)]
+#[path = "audio_mixer_test.rs"]
+mod mixer_test;
+
+#[cfg(test)]
 mod activity_tests {
     use super::*;
+
+    #[test]
+    fn stale_output_commands_do_not_cross_rebinds_or_coalesce() {
+        use IslandCommand::*;
+        let mut monitor = MasterMonitor {
+            route: 1, id: Some("speaker".into()), watch: None,
+        };
+        assert!(monitor.accepts(1, "speaker"));
+        assert!(!monitor.accepts(1, "headphones"));
+        assert!(!monitor.accepts(0, "speaker"));
+        monitor.unbind();
+        assert!(!monitor.accepts(1, "speaker"));
+        let batch = [
+            SetMasterVolume { route: 1, volume: 0.9 },
+            SetMasterVolume { route: 2, volume: 0.3 },
+            SetAppVolume { route: 1, pid: 8, volume: 0.8 },
+            SetAppVolume { route: 2, pid: 8, volume: 0.1 },
+        ];
+        assert_eq!(audio_batch(batch.into_iter()).count(), 4);
+    }
+
+    #[test]
+    fn drag_bursts_keep_last_value_without_crossing_controls_or_outputs() {
+        use IslandCommand::*;
+        let app = |pid, volume| SetAppVolume { route: 1, pid, volume };
+        let mut input = [
+            app(2, 0.1), app(2, 0.5), app(3, 0.3), app(2, 0.6),
+            SetAppMute { route: 1, pid: 2, muted: true }, app(2, 0.4),
+            SetMasterVolume { route: 1, volume: 0.1 }, SetMasterVolume { route: 1, volume: 0.9 }, ToggleMasterMute { route: 1 },
+            SetMasterVolume { route: 1, volume: 0.2 }, SetAudioOutput("other".into()), SetMasterVolume { route: 1, volume: 0.7 },
+        ].into_iter();
+        let batch: Vec<_> = audio_batch(&mut input).collect();
+        assert!(matches!(batch.as_slice(), [
+            SetAppVolume { route: 1, pid: 2, volume: 0.5 }, SetAppVolume { route: 1, pid: 3, volume: 0.3 },
+            SetAppVolume { route: 1, pid: 2, volume: 0.6 },
+            SetAppMute { route: 1, pid: 2, muted: true }, SetAppVolume { route: 1, pid: 2, volume: 0.4 },
+            SetMasterVolume { route: 1, volume: 0.9 }, ToggleMasterMute { route: 1 },
+            SetMasterVolume { route: 1, volume: 0.2 }, SetAudioOutput(_), SetMasterVolume { route: 1, volume: 0.7 },
+        ]));
+        let mut drag = (1u16..=1000).map(|n| app(42, n as f32 / 1000.));
+        let mut writes = 0;
+        while drag.len() > 0 {
+            let remaining = drag.len();
+            let mut batch = audio_batch(&mut drag);
+            let Some(SetAppVolume { route: 1, pid: 42, volume }) = batch.next() else { panic!() };
+            assert_eq!(volume, (1000 - remaining.saturating_sub(64)) as f32 / 1000.);
+            assert!(batch.next().is_none());
+            writes += 1;
+        }
+        assert_eq!(writes, 16);
+    }
 
     #[test]
     fn default_output_wakes_only_for_the_render_console_role() -> windows_core::Result<()> {
@@ -691,7 +815,17 @@ mod activity_tests {
             let (volume, _, feedback) = monitor.sample(&devices, &wake)?;
             assert!(!feedback && (0.0..=1.0).contains(&volume));
             assert!(monitor.watch.is_some());
+            let old_route = monitor.route;
             assert!(monitor.sample(&devices, &wake)?.2);
+            assert_eq!(monitor.route, old_route);
+            assert!(monitor.device_for(&devices, old_route).is_some());
+            // Simulate the monitor losing its binding without touching the
+            // Windows default. Reacquiring the same ID invalidates old input.
+            monitor.unbind();
+            assert!(!monitor.sample(&devices, &wake)?.2);
+            assert_ne!(monitor.route, old_route);
+            assert!(monitor.device_for(&devices, old_route).is_none());
+            assert!(monitor.device_for(&devices, monitor.route).is_some());
         }
         drop(devices);
         unsafe { windows::Win32::System::Com::CoUninitialize(); }

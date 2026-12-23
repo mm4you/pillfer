@@ -1,4 +1,24 @@
-# Pillfer 0.2.13
+# Pillfer 0.2.14
+
+## Tiếng Việt
+
+- Bấm chuột trái hoặc phải trên biểu tượng khay để mở cùng một bảng. Đã sửa lỗi bảng hiện nhưng cú bấm xuyên qua.
+- Đảo khi rảnh hiển thị giờ và ngày tháng. Rê chuột để xem pin và công cụ đã ghim. Nút bánh răng mở trang Cài đặt chính.
+- Bấm tên ứng dụng trong Âm lượng để bật hoặc tắt tiếng riêng. Hạn chế phản hồi cũ khi kéo độ sáng và đổi thiết bị.
+- Nếu thu Đảo lúc ảnh đang lưu, bấm Mở ảnh trên thông báo sau khi lưu xong. Khi lưu lỗi, có thể quay lại Camera để thử lưu lại trong vòng hai phút.
+- Hiển thị cảnh báo khi Windows từ chối phím tắt. Giảm số lần vẽ lại thông báo tĩnh.
+
+## English
+
+- Both mouse buttons open the same tray panel. Fixed clicks passing through its rows.
+- The idle island shows the time and date. Hover for battery and pinned tools. The gear opens the settings overview.
+- Click an app name in Mixer to toggle mute. Stale brightness and output changes are filtered while adjusting controls.
+- Open a saved photo from the confirmation if you collapsed the island during saving. Failed saves can be retried in Camera for up to two minutes.
+- Added shortcut registration warnings and reduced redraws for static notifications.
+
+Windows x64 preview. Unsigned binaries. Physical webcam, live Vietnamese input and long-running stability checks are pending.
+
+## Previous preview · Pillfer 0.2.13
 
 Bản xem trước dành cho quay demo và kiểm thử Windows.
 

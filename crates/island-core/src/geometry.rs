@@ -51,6 +51,15 @@ impl Default for PillLayout {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SettingsPage {
+    #[default]
+    Home,
+    Appearance,
+    General,
+    Pins,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HitZoneId {
     IslandBody,
@@ -79,6 +88,7 @@ pub enum HitZoneId {
     CameraShutter,
     CameraSave,
     CameraOpen,
+    CameraRecover,
     CameraCopy,
     CameraCopyImage,
     CameraFilter(u8),
@@ -115,11 +125,13 @@ pub enum HitZoneId {
     MediaSeekBar,
     MasterVolumeBar,
     MasterMute,
+    AppMute(u32),
     MicMute(Option<bool>),
     Caffeine,
     CaffeineDuration(u16),
     ChooseOutput(usize, u32),
     NextOutputs,
+    NextAudioApps,
     AppVolumeBar(u32),
     PermissionAllow,
     PermissionDeny,
@@ -132,7 +144,7 @@ pub enum HitZoneId {
     CheckUpdates,
     DeferUpdate,
     SkipUpdate,
-    Settings,
+    Settings(SettingsPage),
     Theme(crate::config::Theme),
     RefractionBar,
     WidthBar,
@@ -140,7 +152,6 @@ pub enum HitZoneId {
     PaletteShortcut,
     OcrShortcut,
     Quick(crate::quick::Tool),
-    QuickEdit,
     QuickPin(crate::quick::Tool),
     QuickDrag(crate::quick::Tool),
     Hardware,

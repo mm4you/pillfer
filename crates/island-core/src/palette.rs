@@ -134,6 +134,23 @@ struct IndexedItem {
     action: PaletteAction,
 }
 
+impl crate::PaletteState {
+    pub fn reopen(&mut self, index: &PaletteIndex, locale: &crate::i18n::Locale) {
+        self.query.clear();
+        self.refresh(index, locale);
+    }
+
+    pub fn refresh(&mut self, index: &PaletteIndex, locale: &crate::i18n::Locale) {
+        self.results = index.search(&self.query, locale);
+        self.selected = 0;
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        self.selected = self.selected.saturating_add_signed(delta)
+            .min(self.results.len().saturating_sub(1));
+    }
+}
+
 pub struct PaletteIndex {
     items: Vec<IndexedItem>,
 }
@@ -141,11 +158,16 @@ pub struct PaletteIndex {
 impl PaletteIndex {
     pub fn builtins(locale: &crate::i18n::Locale) -> Self {
         use BuiltinCmd::*;
+        use crate::quick::Tool;
         let tools = [
             (OpenNotes, "cmd_notes", "notes todo task checklist ghi chu viec can lam nhac viec", "notes"),
             (OpenShelf, "cmd_shelf", "file shelf drop stash ke file giu tep", "shelf"),
             (OpenClips, "cmd_clips", "clipboard clips paste history lich su sao chep dan", "clips"),
             (OpenClocks, "cmd_clocks", "stopwatch focus bam gio tap trung", "focus"),
+            (OpenTool(Tool::Hardware), "quick_hardware", "hardware cpu gpu ram memory disk drive phan cung bo nho o dia nhiet do", "system"),
+            (OpenTool(Tool::Audio), "cmd_mixer", "audio mixer volume brightness speakers headphones am thanh am luong do sang loa tai nghe dau ra", "audio_device"),
+            (OpenTool(Tool::Camera), "camera", "camera webcam photo booth chup anh", "tools"),
+            (OpenTool(Tool::Settings), "cmd_pillfer", "pillfer settings cai dat pillfer tuy chinh giao dien theme thanh tien ich ghim nut", "system"),
             (TogglePomodoro, "cmd_focus", "pomodoro focus start pause tap trung", "focus"),
             (TriggerOcr, "cmd_ocr", "ocr screenshot snip text capture quet chu chup man hinh", "ocr"),
             (OpenQuickActions, "cmd_quick_actions", "caffeine keep awake sleep chong ngu giu sang man hinh microphone mute tat mic bat mic micro", "system"),
@@ -160,7 +182,7 @@ impl PaletteIndex {
         let items = tools.into_iter().map(|(cmd, key, aliases, hint)| IndexedItem {
             name: locale.t(key).into(),
             lower: aliases.into(),
-            subtitle: if cmd == TriggerOcr { "Ctrl+Shift+O" } else { locale.t(hint) }.into(),
+            subtitle: locale.t(hint).into(),
             action: PaletteAction::Builtin(cmd),
         }).collect::<Vec<_>>();
 
@@ -356,6 +378,28 @@ fn urlencoded(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_tools_work_without_pins_and_keep_windows_settings_separate() {
+        use crate::quick::Tool;
+        for code in ["vi", "en"] {
+            let locale = crate::i18n::Locale::load(code, 0);
+            let index = PaletteIndex::builtins(&locale);
+            for (q, tool) in [
+                ("CPU", Tool::Hardware), ("phần cứng", Tool::Hardware),
+                ("độ sáng", Tool::Audio), ("tai nghe", Tool::Audio),
+                ("mixer", Tool::Audio), ("webcam", Tool::Camera),
+                ("chup anh", Tool::Camera), ("cài đặt Pillfer", Tool::Settings),
+                ("Pillfer settings", Tool::Settings),
+            ] {
+                assert!(matches!(index.search(q, &locale)[0].action,
+                    PaletteAction::Builtin(BuiltinCmd::OpenTool(t)) if t == tool), "{code} {q}");
+            }
+            assert!(matches!(index.search(locale.t("cmd_settings"), &locale)[0].action,
+                PaletteAction::Builtin(BuiltinCmd::OpenSettings)));
+            assert_eq!(index.search("", &locale).len(), 4);
+        }
+    }
 
     #[test]
     fn vietnamese_queries_find_tools_in_both_languages() {

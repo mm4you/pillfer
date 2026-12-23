@@ -8,8 +8,8 @@ impl UiPass {
         x: f32, top: f32, end: f32, zones: &mut Vec<HitZone>) {
         let notes = snap.notes;
         let palette = snap.tools_sub == ToolsSubTab::Palette;
-        let ink = color(0.98, 0.99, 1., alpha);
-        let soft = color(0.84, 0.91, 1., 0.75 * alpha);
+        let ink = neutral(alpha);
+        let soft = neutral(0.75 * alpha);
         fill_round_rect(
             ctx,
             x,
@@ -85,7 +85,7 @@ impl UiPass {
                         span.left + span.width,
                         top + 21.,
                         0.,
-                        color(0.26, 0.65, 1., 0.42 * alpha),
+                        neutral(0.42 * alpha),
                     );
                 }
             }
@@ -111,14 +111,19 @@ impl UiPass {
             unsafe {
                 ctx.PopAxisAlignedClip();
             }
-            self.note_line.replace(Some((layout, origin)));
+            let mut matrix = Matrix3x2::identity();
+            unsafe { ctx.GetTransform(&mut matrix); }
+            self.note_line.replace(Some((layout, origin * matrix.M11 + matrix.M31, matrix.M11)));
         }
+    }
+
+    pub(crate) fn commit_note_line(&mut self) {
+        self.presented_line = self.note_line.get_mut().take();
     }
 
     // DirectWrite and the Windows edit both address positions in UTF-16 units.
     pub(crate) fn note_position(&self, x: f32) -> u32 {
-        let line = self.note_line.borrow();
-        let Some((layout, origin)) = line.as_ref() else {
+        let Some((layout, origin, scale)) = self.presented_line.as_ref() else {
             return 0;
         };
         let mut hit = DWRITE_HIT_TEST_METRICS::default();
@@ -126,7 +131,7 @@ impl UiPass {
         let mut inside = windows_core::BOOL::default();
         unsafe {
             if layout
-                .HitTestPoint(x - origin, 12., &mut trailing, &mut inside, &mut hit)
+                .HitTestPoint((x - origin) / scale, 12., &mut trailing, &mut inside, &mut hit)
                 .is_err()
             {
                 return 0;
@@ -149,8 +154,8 @@ impl UiPass {
     ) {
         let notes = snap.notes;
         let t = |key: &'static str| snap.locale.t(key);
-        let ink = color(0.98, 0.99, 1., alpha);
-        let soft = color(0.84, 0.91, 1., 0.75 * alpha);
+        let ink = neutral(alpha);
+        let soft = neutral(0.75 * alpha);
         let button =
             |zones: &mut Vec<HitZone>, id, label: &str, x: f32, y: f32, w: f32, active: bool| {
                 let zone = HitZone {
@@ -162,11 +167,23 @@ impl UiPass {
                 };
                 let hover = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
                 let bg = if active {
-                    color(0.26, 0.65, 1., if hover { 0.52 } else { 0.34 } * alpha)
+                    neutral(if hover { 0.32 } else { 0.18 } * alpha)
                 } else {
                     color(1., 1., 1., if hover { 0.23 } else { 0.09 } * alpha)
                 };
                 fill_round_rect(ctx, x, y, x + w, y + 24., 8., bg);
+                let icon = match id {
+                    HitZoneId::NoteSave => Some(if notes.editing.is_some(){Glyph::Check}else{Glyph::Plus}),
+                    HitZoneId::NotePin(_) => Some(if active {Glyph::Check}else{Glyph::Pin}),
+                    HitZoneId::NoteCopy(_) => Some(Glyph::Copy),
+                    HitZoneId::NoteDelete(_) => Some(Glyph::Trash2),
+                    _ => None,
+                };
+                if let Some(icon) = icon {
+                    self.action(ctx,snap,zone,icon,label,alpha);
+                    zones.push(zone);
+                    return;
+                }
                 draw_text(
                     ctx,
                     label,
@@ -244,7 +261,7 @@ impl UiPass {
             } else {
                 left
             };
-            let r = right - 133.;
+            let r = right - 147.;
             let row = HitZone {
                 id: HitZoneId::NoteEdit(i),
                 left: l,
@@ -261,7 +278,7 @@ impl UiPass {
                     r,
                     y + 24.,
                     7.,
-                    color(0.55, 0.78, 1., 0.16 * alpha),
+                    neutral(0.16 * alpha),
                 );
             }
             let bounds = D2D_RECT_F {
@@ -293,7 +310,7 @@ impl UiPass {
                 } else {
                     "note_pin"
                 }),
-                right - 129.,
+                right - 143.,
                 y,
                 53.,
                 note.pinned,
@@ -302,7 +319,7 @@ impl UiPass {
                 zones,
                 HitZoneId::NoteCopy(i),
                 t("copy"),
-                right - 72.,
+                right - 86.,
                 y,
                 42.,
                 false,
@@ -310,10 +327,10 @@ impl UiPass {
             button(
                 zones,
                 HitZoneId::NoteDelete(i),
-                "×",
-                right - 26.,
+                t("note_delete"),
+                right - 40.,
                 y,
-                26.,
+                40.,
                 false,
             );
         }

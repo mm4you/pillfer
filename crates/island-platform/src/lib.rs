@@ -6,6 +6,7 @@ mod responsiveness;
 mod session;
 mod note_input;
 mod note_ime;
+mod navigation;
 pub mod fullscreen;
 pub mod region_picker;
 pub mod tab_guard;

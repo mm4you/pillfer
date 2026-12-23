@@ -2,6 +2,7 @@
 //! Keep those calls off the window thread and never queue launches behind a hang.
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 use std::path::PathBuf;
+use island_core::booth::FileAction;
 use windows::Win32::{
     System::{
         Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance},
@@ -21,7 +22,7 @@ const MAX_ACTIVE: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Open(String),
-    Photo(PathBuf),
+    Photo(island_core::booth::SavedPhoto),
     Folder(PathBuf),
     Notification { app: String, id: String },
 }
@@ -31,7 +32,8 @@ impl Target {
         let file = match self {
             Self::Open(value) => HSTRING::from(value.as_str()),
             Self::Folder(path) if !path.is_dir() => return false,
-            Self::Photo(path) | Self::Folder(path) => HSTRING::from(path.as_os_str()),
+            Self::Photo(photo) => HSTRING::from(photo.path.as_os_str()),
+            Self::Folder(path) => HSTRING::from(path.as_os_str()),
             Self::Notification { id, .. } => unsafe {
                 let manager: windows_core::Result<IApplicationActivationManager> =
                     CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER);
@@ -48,7 +50,7 @@ impl Target {
 
 #[derive(Default)]
 pub(crate) struct Launches {
-    active: Vec<(Option<Target>, Receiver<bool>)>,
+    active: Vec<(Option<Target>, Receiver<FileAction>)>,
     rejected: Option<Target>,
 }
 
@@ -81,7 +83,10 @@ impl Launches {
                 if unsafe { OleInitialize(None) }.is_err() {
                     return;
                 }
-                let ok = run(&job);
+                let ok = match &job {
+                    Target::Photo(path) => island_providers::booth::with_saved_photo(path, || run(&job)),
+                    _ => FileAction::from(run(&job)),
+                };
                 unsafe {
                     OleUninitialize();
                 }
@@ -106,15 +111,15 @@ impl Launches {
         }
     }
 
-    pub fn poll(&mut self, mut report: impl FnMut(&Target, bool)) {
+    pub fn poll(&mut self, mut report: impl FnMut(&Target, FileAction)) {
         if let Some(target) = self.rejected.take() {
-            report(&target, false);
+            report(&target, FileAction::Failed);
         }
         self.active.retain(|(key, rx)| {
             let ok = match rx.try_recv() {
                 Ok(ok) => ok,
                 Err(TryRecvError::Empty) => return true,
-                Err(TryRecvError::Disconnected) => false,
+                Err(TryRecvError::Disconnected) => FileAction::Failed,
             };
             if let Some(target) = key {
                 report(target, ok);
@@ -137,12 +142,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_photo_never_reaches_the_shell() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("missing-camera-test.png");
+        assert!(!path.exists());
+        let mut pending = Launches::default();
+        let target = Target::Photo(island_core::booth::SavedPhoto { path, bytes: 0, sha256: [0; 32] });
+        pending.dispatch(target.clone(), |_| panic!("should not call ShellExecute"));
+        let start = std::time::Instant::now();
+        let mut result = None;
+        while result.is_none() {
+            pending.poll(|job, outcome| {
+                assert_eq!(job, &target);
+                result = Some(outcome);
+            });
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::yield_now();
+        }
+        assert_eq!(result, Some(FileAction::Missing));
+    }
+
+    #[test]
     fn blocked_shell_is_bounded_and_does_not_delay_other_results() {
         let mut pending = Launches::default();
         let (release, wait) = bounded(MAX_ACTIVE);
         for n in 0..MAX_ACTIVE - 1 {
             let wait = wait.clone();
-            let target = Target::Photo(format!("{n}.png").into());
+            let target = Target::Open(format!("blocked-{n}"));
             pending.dispatch(target.clone(), move |_| {
                 wait.recv_timeout(Duration::from_secs(5)).is_ok()
             });
@@ -154,21 +181,25 @@ mod tests {
         let overflow = Target::Open("overflow".into());
         pending.dispatch(overflow.clone(), |_| true);
         assert_eq!(pending.active.len(), MAX_ACTIVE);
-        let mut ready = crossbeam_channel::Select::new();
-        ready.recv(&pending.active[MAX_ACTIVE - 1].1);
-        ready.ready_timeout(Duration::from_secs(3)).unwrap();
-        drop(ready);
         let mut results = Vec::new();
-        pending.poll(|target, ok| results.push((target.clone(), ok)));
-        assert_eq!(results, [(overflow, false), (fast, true)]);
-        pending.forget(|t| matches!(t, Target::Photo(_)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while results.len() < 2 {
+            pending.poll(|target, ok| results.push((target.clone(), ok)));
+            assert!(std::time::Instant::now() < deadline, "fast launch stalled");
+            std::thread::yield_now();
+        }
+        assert_eq!(results, [(overflow, FileAction::Failed), (fast, FileAction::Done)]);
+        pending.forget(|t| matches!(t, Target::Open(name) if name.starts_with("blocked-")));
         for _ in 0..MAX_ACTIVE - 1 {
             release.send(()).unwrap();
         }
-        for (_, rx) in &pending.active {
-            assert!(rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        // Only poll consumes results. Direct recv would race the worker dropping
+        // its sender, and would bypass the stale-result filter under test.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !pending.active.is_empty() {
+            pending.poll(|_, _| panic!("stale result"));
+            assert!(std::time::Instant::now() < deadline, "workers did not finish");
+            std::thread::yield_now();
         }
-        pending.poll(|_, _| panic!("stale result"));
-        assert!(pending.active.is_empty());
     }
 }

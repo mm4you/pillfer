@@ -4,8 +4,9 @@ use island_core::{Config, MaterialMode, ShapeMode, Spring, i18n::Locale};
 use island_render::ui_pass::flyout::{Flyout, HEIGHT, KEYS, ROW, State, TOP, WIDTH};
 use std::time::Instant;
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
+    System::SystemServices::SS_NOTIFY,
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::*,
@@ -13,21 +14,57 @@ use windows::Win32::{
 };
 use windows_core::w;
 
+struct Placement {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    from_left: bool,
+    from_top: bool,
+}
+
+fn placement(point: POINT, area: RECT, scale: f32) -> Result<Placement> {
+    let w = (WIDTH * scale).ceil() as i32;
+    let h = (HEIGHT * scale).ceil() as i32;
+    anyhow::ensure!(
+        w > 0 && h > 0 && area.right - area.left >= w && area.bottom - area.top >= h,
+        "Tray menu exceeds work area"
+    );
+    let from_left = point.x < area.left + (area.right - area.left) / 2;
+    let from_top = point.y < area.top + (area.bottom - area.top) / 2;
+    let x = (point.x - if from_left { 0 } else { w }).clamp(area.left, area.right - w);
+    let y = (point.y - if from_top { 0 } else { h }).clamp(area.top, area.bottom - h);
+    Ok(Placement {
+        x,
+        y,
+        w,
+        h,
+        from_left,
+        from_top,
+    })
+}
+
 pub struct Popup {
     hwnd: HWND,
     panel: Flyout,
-    state: State,
     open: Spring,
     switches: [Spring; 3],
-    scale: f32,
     previous: Instant,
-    pressed: Option<usize>,
+    menu: Menu,
+}
+
+struct Menu {
+    state: State,
+    scale: f32,
+    presented: Option<f32>,
+    parents: Vec<(Page, usize)>,
+    pressed: Option<(usize, Option<bool>)>,
     dirty: bool,
-    pub close: bool,
+    close: bool,
     page: Page,
     last_options: Option<([bool; 7], island_core::config::Theme, Option<u16>)>,
     choices: Vec<Choice>,
-    pub action: Option<TrayAction>,
+    action: Option<TrayAction>,
 }
 
 impl Drop for Popup {
@@ -47,6 +84,20 @@ fn values(cfg: &Config) -> [f32; 3] {
     .map(|v| if v { 1. } else { 0. })
 }
 
+fn popup_window(x: i32, y: i32, width: i32, height: i32) -> Result<HWND> {
+    Ok(unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
+            w!("STATIC"),
+            w!(""),
+            // Without SS_NOTIFY, STATIC returns HTTRANSPARENT for every row.
+            WS_POPUP | WINDOW_STYLE(SS_NOTIFY.0),
+            x, y, width, height,
+            None, None, None, None,
+        )?
+    })
+}
+
 impl Popup {
     pub fn new(point: POINT, cfg: &Config, update: bool) -> Result<Self> {
         let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
@@ -60,33 +111,15 @@ impl Popup {
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy)?;
         }
         let scale = dx as f32 / 96.;
-        let w = (WIDTH * scale).ceil() as i32;
-        let h = (HEIGHT * scale).ceil() as i32;
-        let area = info.rcWork;
-        anyhow::ensure!(
-            area.right - area.left >= w && area.bottom - area.top >= h,
-            "Tray menu exceeds work area"
-        );
-        let from_left = point.x < (area.right + area.left) / 2;
-        let from_top = point.y < (area.bottom + area.top) / 2;
-        let x = (point.x - if from_left { 0 } else { w }).clamp(area.left, area.right - w);
-        let y = (point.y - if from_top { 0 } else { h }).clamp(area.top, area.bottom - h);
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
-                w!("STATIC"),
-                w!(""),
-                WS_POPUP,
-                x,
-                y,
-                w,
-                h,
-                None,
-                None,
-                None,
-                None,
-            )?
-        };
+        let Placement {
+            x,
+            y,
+            w,
+            h,
+            from_left,
+            from_top,
+        } = placement(point, info.rcWork, scale)?;
+        let hwnd = popup_window(x, y, w, h)?;
         let panel = match Flyout::new(hwnd, scale) {
             Ok(panel) => panel,
             Err(error) => {
@@ -121,11 +154,70 @@ impl Popup {
         Ok(Self {
             hwnd,
             panel,
-            state,
             open,
             switches: switches.map(Spring::morph),
-            scale,
             previous: Instant::now(),
+            menu: Menu::new(state, scale),
+        })
+    }
+
+    pub fn closing(&self) -> bool {
+        self.menu.close
+    }
+
+    pub fn take_action(&mut self) -> Option<TrayAction> {
+        self.menu.action.take()
+    }
+
+    pub fn input(&mut self, msg: &MSG, cfg: &Config) -> bool {
+        msg.hwnd == self.hwnd && self.menu.input(msg, cfg)
+    }
+
+    pub fn tick(
+        &mut self,
+        cfg: &Config,
+        locale: &Locale,
+        displays: &[Display],
+        awake: Option<u16>,
+    ) -> Result<()> {
+        let menu = &mut self.menu;
+        menu.refresh(cfg, locale, displays, awake);
+        if unsafe { GetForegroundWindow() } != self.hwnd {
+            if menu.state.open == 0. {
+                anyhow::bail!("Tray popup could not acquire focus");
+            }
+            menu.close = true;
+            return Ok(());
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.previous).as_secs_f32().min(0.05);
+        self.previous = now;
+        self.open.step(dt);
+        menu.dirty |= menu.state.open != self.open.value;
+        menu.state.open = self.open.value;
+        for (i, target) in values(cfg).into_iter().enumerate() {
+            self.switches[i].set_target(target);
+            self.switches[i].step(dt);
+            menu.dirty |= menu.state.switches[i] != self.switches[i].value;
+            menu.state.switches[i] = self.switches[i].value;
+        }
+        if menu.dirty {
+            menu.dirty = !self.panel.draw(cfg, locale, &menu.state)?;
+            if !menu.dirty {
+                menu.presented = Some(menu.state.open);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Menu {
+    fn new(state: State, scale: f32) -> Self {
+        Self {
+            state,
+            scale,
+            presented: None,
+            parents: Vec::new(),
             pressed: None,
             dirty: true,
             close: false,
@@ -133,13 +225,64 @@ impl Popup {
             last_options: None,
             choices: Vec::new(),
             action: None,
-        })
+        }
     }
 
-    pub fn input(&mut self, msg: &MSG, cfg: &Config) -> bool {
-        if msg.hwnd != self.hwnd {
-            return false;
+    fn refresh(&mut self, cfg: &Config, locale: &Locale, displays: &[Display], awake: Option<u16>) {
+        let signature = (
+            [
+                cfg.live_notifications,
+                cfg.run_at_startup,
+                cfg.live_backdrop_capture,
+                cfg.vinyl_artwork,
+                cfg.pin_hotkey,
+                cfg.mic_hotkey,
+                cfg.notes_hotkey,
+            ],
+            cfg.theme,
+            awake,
+        );
+        if self.page != Page::Main
+            && (self.choices.is_empty() || self.last_options != Some(signature))
+        {
+            self.last_options = Some(signature);
+            let (rows, choices) = self.page.options(cfg, locale, displays, awake);
+            if self.state.options != rows {
+                self.state.options = rows;
+                self.choices = choices;
+                self.dirty = true;
+            }
         }
+    }
+
+    fn input(&mut self, msg: &MSG, cfg: &Config) -> bool {
+        if matches!(msg.message, WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED) {
+            self.close = true;
+            self.pressed = None;
+            self.action = None;
+            return true;
+        }
+        if self.close || self.action.is_some() {
+            return true;
+        }
+        if msg.message == WM_KEYDOWN {
+            self.pressed = None;
+            // A held Enter must not run the first command of a newly opened page.
+            if msg.lParam.0 & (1 << 30) != 0 && !matches!(msg.wParam.0, 38 | 40) {
+                return true;
+            }
+            if msg.wParam.0 == 27 || (msg.wParam.0 == 37 && self.page != Page::Main) {
+                if self.page == Page::Main {
+                    self.close = true;
+                } else {
+                    self.navigate(self.page.parent());
+                }
+                return true;
+            }
+        }
+        let Some(open) = self.presented else {
+            return true;
+        };
         let count = if self.page == Page::Main {
             KEYS.len()
         } else {
@@ -148,11 +291,8 @@ impl Popup {
         if count == 0 {
             return true;
         }
-        let mut segment = None;
         match msg.message {
             WM_KEYDOWN => match msg.wParam.0 {
-                27 | 37 if self.page != Page::Main => self.navigate(self.page.parent()),
-                27 => self.close = true,
                 39 if self.page != Page::Main
                     && self.state.row.is_some_and(|i| {
                         i > 0 && matches!(self.choices.get(i), Some(Choice::Go(_)))
@@ -161,33 +301,43 @@ impl Popup {
                     self.activate(cfg, None)
                 }
                 39 if self.page == Page::Main && self.state.row == Some(9) => {
-                    self.navigate(Page::More)
+                    self.activate(cfg, None)
                 }
+                36 => self.state.row = Some(0),
+                35 => self.state.row = Some(count - 1),
                 38 => self.state.row = Some((self.state.row.unwrap_or(0) + count - 1) % count),
                 40 => self.state.row = Some(self.state.row.map_or(0, |i| (i + 1) % count)),
-                13 => self.activate(cfg, None),
+                13 | 32 => self.activate(cfg, None),
                 37 | 39 if self.page == Page::Main && matches!(self.state.row, Some(4 | 5)) => {
                     self.activate(cfg, Some(msg.wParam.0 == 39))
                 }
                 _ => return false,
             },
             WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP => {
-                let x = (msg.lParam.0 as i16) as f32 / self.scale;
-                let y = ((msg.lParam.0 >> 16) as i16) as f32 / self.scale;
+                let (zoom, ax, ay) = self.state.transform(open);
+                let x = ax + (((msg.lParam.0 as i16) as f32 + 0.5) / self.scale - ax) / zoom;
+                let y =
+                    ay + ((((msg.lParam.0 >> 16) as i16) as f32 + 0.5) / self.scale - ay) / zoom;
                 let index = ((y - TOP) / ROW).floor() as i32;
-                self.state.row = (index >= 0 && index < count as i32 && x >= 8. && x < WIDTH - 8.)
-                    .then_some(index as usize);
-                if x >= WIDTH - 167. {
-                    segment = Some(x >= WIDTH - 92.);
-                }
+                self.state.row =
+                    (index >= 0 && index < count as i32 && (8. ..WIDTH - 8.).contains(&x))
+                        .then_some(index as usize);
+                let target = self.state.row.map(|i| {
+                    let segment =
+                        (self.page == Page::Main && matches!(i, 4 | 5) && x >= WIDTH - 167.)
+                            .then_some(x >= WIDTH - 92.);
+                    (i, segment)
+                });
                 if msg.message == WM_LBUTTONDOWN {
-                    self.pressed = self.state.row;
+                    self.pressed = target;
                 }
-                if msg.message == WM_LBUTTONUP && self.pressed.take() == self.state.row {
-                    self.activate(cfg, segment);
+                if msg.message == WM_LBUTTONUP
+                    && let Some(pressed) = self.pressed.take()
+                    && Some(pressed) == target
+                {
+                    self.activate(cfg, pressed.1);
                 }
             }
-            WM_CLOSE | WM_DISPLAYCHANGE | WM_DPICHANGED => self.close = true,
             _ => return false,
         }
         self.dirty = true;
@@ -195,10 +345,21 @@ impl Popup {
     }
 
     fn navigate(&mut self, page: Page) {
+        let row = if self
+            .parents
+            .last()
+            .is_some_and(|(parent, _)| *parent == page)
+        {
+            self.parents.pop().unwrap().1
+        } else {
+            self.parents.push((self.page, self.state.row.unwrap_or(0)));
+            1
+        };
         self.page = page;
-        self.state.row = if page == Page::Main { Some(9) } else { Some(1) };
+        self.state.row = Some(row);
         self.choices.clear();
         self.state.options.clear();
+        self.presented = None;
         self.pressed = None;
         self.dirty = true;
     }
@@ -226,6 +387,10 @@ impl Popup {
             }
             return;
         }
+        if row == 9 {
+            self.navigate(Page::More);
+            return;
+        }
         self.close = !(4..=8).contains(&row);
         self.action = Some(match row {
             0 => OpenPalette,
@@ -249,68 +414,9 @@ impl Popup {
             6 => ToggleAutoHide,
             7 => ToggleTabDodge,
             8 => ToggleFullscreenHide,
-            9 => {
-                self.navigate(Page::More);
-                return;
-            }
-            _ => Quit,
+            10 => Quit,
+            _ => return,
         });
-    }
-
-    pub fn tick(
-        &mut self,
-        cfg: &Config,
-        locale: &Locale,
-        displays: &[Display],
-        awake: Option<u16>,
-    ) -> Result<()> {
-        let signature = (
-            [
-                cfg.live_notifications,
-                cfg.run_at_startup,
-                cfg.live_backdrop_capture,
-                cfg.vinyl_artwork,
-                cfg.pin_hotkey,
-                cfg.mic_hotkey,
-                cfg.notes_hotkey,
-            ],
-            cfg.theme,
-            awake,
-        );
-        if self.page != Page::Main
-            && (self.choices.is_empty() || self.last_options != Some(signature))
-        {
-            self.last_options = Some(signature);
-            let (rows, choices) = self.page.options(cfg, locale, displays, awake);
-            if self.state.options != rows {
-                self.state.options = rows;
-                self.choices = choices;
-                self.dirty = true;
-            }
-        }
-        if unsafe { GetForegroundWindow() } != self.hwnd {
-            if self.state.open == 0. {
-                anyhow::bail!("Tray popup could not acquire focus");
-            }
-            self.close = true;
-            return Ok(());
-        }
-        let now = Instant::now();
-        let dt = now.duration_since(self.previous).as_secs_f32().min(0.05);
-        self.previous = now;
-        self.open.step(dt);
-        self.dirty |= self.state.open != self.open.value;
-        self.state.open = self.open.value;
-        for (i, target) in values(cfg).into_iter().enumerate() {
-            self.switches[i].set_target(target);
-            self.switches[i].step(dt);
-            self.dirty |= self.state.switches[i] != self.switches[i].value;
-            self.state.switches[i] = self.switches[i].value;
-        }
-        if self.dirty {
-            self.dirty = !self.panel.draw(cfg, locale, &self.state)?;
-        }
-        Ok(())
     }
 }
 
@@ -361,6 +467,12 @@ impl Page {
                 icon,
                 checked,
                 forward: matches!(action, Go(_)) && !choices.is_empty(),
+                shortcut: match action {
+                    Run(TogglePinHotkey) => Some("Ctrl+Shift+T"),
+                    Run(ToggleMicHotkey) => Some("Ctrl+Shift+M"),
+                    Run(ToggleNotesHotkey) => Some("Ctrl+Shift+N"),
+                    _ => None,
+                },
             });
             choices.push(action);
         };
@@ -431,19 +543,19 @@ impl Page {
             }
             Self::Keys => {
                 add(
-                    t("tray_pin"),
+                    t("tray_pin_action"),
                     '\u{E718}',
                     Run(TogglePinHotkey),
                     Some(cfg.pin_hotkey),
                 );
                 add(
-                    t("tray_mic"),
+                    t("tray_mic_action"),
                     '\u{E720}',
                     Run(ToggleMicHotkey),
                     Some(cfg.mic_hotkey),
                 );
                 add(
-                    t("tray_notes"),
+                    t("notes"),
                     '\u{E70B}',
                     Run(ToggleNotesHotkey),
                     Some(cfg.notes_hotkey),
@@ -574,6 +686,291 @@ fn options_are_reachable_and_fit_the_flyout() {
         }
         for theme in island_core::config::Theme::ALL {
             assert!(actions.contains(&Theme(theme)));
+        }
+    }
+}
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+
+    fn menu(scale: f32, left: bool, top: bool, open: f32) -> Menu {
+        let mut menu = Menu::new(
+            State {
+                options: vec![],
+                row: None,
+                open,
+                switches: [0.; 3],
+                light: false,
+                update: false,
+                from_left: left,
+                from_top: top,
+            },
+            scale,
+        );
+        menu.presented = Some(open);
+        menu
+    }
+
+    fn key(code: usize) -> MSG {
+        MSG {
+            message: WM_KEYDOWN,
+            wParam: WPARAM(code),
+            ..Default::default()
+        }
+    }
+
+    fn mouse(m: &Menu, message: u32, row: usize, x: f32) -> MSG {
+        let (scale, ax, ay) = m.state.transform(m.state.open);
+        let screen = |p: f32, a: f32| ((a + (p - a) * scale) * m.scale).floor() as u16 as u32;
+        let pos = screen(x, ax) | (screen(TOP + ROW * (row as f32 + 0.5), ay) << 16);
+        MSG {
+            message,
+            lParam: LPARAM(pos as isize),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tray_window_receives_mouse_input() -> Result<()> {
+        let cfg = Config::default();
+        let expected = [
+            Some(OpenPalette), Some(TriggerOcr), Some(OpenNotes), Some(OpenCamera),
+            Some(Shape(ShapeMode::FloatingPill)), Some(Material(MaterialMode::LiquidGlass)),
+            Some(ToggleAutoHide), Some(ToggleTabDodge), Some(ToggleFullscreenHide), None, Some(Quit),
+        ];
+        assert_eq!(expected.len(), KEYS.len());
+        for dpi in [1., 1.25, 1.5, 2.] {
+            // Origin (0,0) makes client and screen coordinates identical.
+            let hwnd = popup_window(0, 0, (WIDTH * dpi).ceil() as i32, (HEIGHT * dpi).ceil() as i32)?;
+            let result = (|| -> Result<()> {
+                for (row, action) in expected.iter().enumerate() {
+                    let mut m = menu(dpi, true, true, 1.);
+                    let pos = mouse(&m, WM_MOUSEMOVE, row, WIDTH - 130.).lParam;
+                    let hit = unsafe { SendMessageW(hwnd, WM_NCHITTEST, None, Some(pos)) };
+                    anyhow::ensure!(hit.0 == HTCLIENT as isize, "row {row} at {dpi}: {hit:?}");
+                    for kind in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                        let mut msg = MSG::default();
+                        unsafe {
+                            PostMessageW(Some(hwnd), kind, WPARAM(0), pos)?;
+                            anyhow::ensure!(PeekMessageW(&mut msg, Some(hwnd), kind, kind, PM_REMOVE).as_bool());
+                        }
+                        anyhow::ensure!(msg.hwnd == hwnd && m.input(&msg, &cfg));
+                    }
+                    // Compare the selected command without executing it.
+                    anyhow::ensure!(m.action == *action, "row {row} at {dpi}: {:?}", m.action);
+                    anyhow::ensure!((m.page == Page::More) == (row == 9));
+                }
+                Ok(())
+            })();
+            unsafe { DestroyWindow(hwnd)? };
+            result?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "draws into a hidden DirectComposition popup with the hardware driver"]
+    fn hidden_hardware_flyout() -> Result<()> {
+        let cfg = Config::default();
+        let mut frames = 0;
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let hwnd = popup_window(0, 0, (WIDTH * dpi).ceil() as i32, (HEIGHT * dpi).ceil() as i32)?;
+            let result = (|| -> Result<()> {
+                let mut panel = Flyout::new(hwnd, dpi)?;
+                for code in ["vi", "en"] {
+                    let locale = Locale::load(code, 0);
+                    for light in [false, true] {
+                        let mut m = menu(dpi, light, code == "vi", 1.);
+                        m.state.light = light;
+                        let mut show = |m: &mut Menu| -> Result<()> {
+                            m.refresh(&cfg, &locale, &[], None);
+                            let start = Instant::now();
+                            while !panel.draw(&cfg, &locale, &m.state)? {
+                                anyhow::ensure!(
+                                    start.elapsed().as_secs() < 2,
+                                    "tray frame stalled"
+                                );
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            frames += 1;
+                            m.presented = Some(m.state.open);
+                            Ok(())
+                        };
+                        show(&mut m)?;
+                        for k in [35, 38, 13] {
+                            m.input(&key(k), &cfg);
+                        }
+                        assert_eq!(m.page, Page::More);
+                        assert!(!m.close);
+                        show(&mut m)?;
+                        for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                            m.input(&mouse(&m, msg, 5, 72.), &cfg);
+                        }
+                        assert_eq!(m.page, Page::Language);
+                        show(&mut m)?;
+                        m.input(&key(27), &cfg);
+                        assert_eq!(m.state.row, Some(5));
+                        show(&mut m)?;
+                        for k in [36, 40, 40, 39] {
+                            m.input(&key(k), &cfg);
+                        }
+                        assert_eq!(m.page, Page::Keys);
+                        show(&mut m)?;
+                        assert_eq!(m.state.options[1].shortcut, Some("Ctrl+Shift+T"));
+                        assert_eq!(m.state.options[2].shortcut, Some("Ctrl+Shift+M"));
+                        assert_eq!(m.state.options[3].shortcut, Some("Ctrl+Shift+N"));
+                        m.input(&key(37), &cfg);
+                        assert_eq!(m.state.row, Some(2));
+                        show(&mut m)?;
+                        m.input(&key(37), &cfg);
+                        assert_eq!(m.state.row, Some(9));
+                        show(&mut m)?;
+                        m.input(&key(27), &cfg);
+                        assert!(m.close && m.action.is_none());
+                    }
+                }
+                Ok(())
+            })();
+            unsafe {
+                DestroyWindow(hwnd)?;
+            }
+            result?;
+        }
+        assert_eq!(frames, 112);
+        eprintln!("Presented {frames} hidden hardware tray frames");
+        Ok(())
+    }
+
+    #[test]
+    fn more_stays_open_and_back_restores_the_parent_row() {
+        let cfg = Config::default();
+        for code in ["vi", "en"] {
+            let locale = Locale::load(code, 0);
+            for activate in [13, 32, 39] {
+                let mut m = menu(1.25, false, false, 1.);
+                for k in [38, 40, 35, 38, activate] {
+                    assert!(m.input(&key(k), &cfg));
+                }
+                assert_eq!(m.page, Page::More);
+                assert!(!m.close && m.action.is_none());
+                m.refresh(&cfg, &locale, &[], None);
+                m.presented = Some(1.);
+                let held = MSG {
+                    lParam: LPARAM(1 << 30),
+                    ..key(13)
+                };
+                m.input(&held, &cfg);
+                assert_eq!(m.page, Page::More);
+                for k in [40, 40, 40, 40, activate] {
+                    m.input(&key(k), &cfg);
+                }
+                assert_eq!(m.page, Page::Language);
+                m.refresh(&cfg, &locale, &[], None);
+                m.presented = Some(1.);
+                m.input(&key(37), &cfg);
+                assert_eq!((m.page, m.state.row), (Page::More, Some(5)));
+                m.refresh(&cfg, &locale, &[], None);
+                m.presented = Some(1.);
+                m.input(&key(27), &cfg);
+                assert_eq!((m.page, m.state.row), (Page::Main, Some(9)));
+                assert!(!m.close);
+                m.input(&key(27), &cfg);
+                assert!(m.close && m.action.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn taskbar_edges_and_animated_hit_regions_match_at_each_scale() {
+        let cfg = Config::default();
+        let locale = Locale::load("vi", 0);
+        let work = RECT {
+            left: -1872,
+            top: -1032,
+            right: -48,
+            bottom: -48,
+        };
+        for dpi in [1., 1.25, 1.5, 2.] {
+            for (x, y) in [
+                (-1900, -1024),
+                (-1900, -52),
+                (-16, -1024),
+                (-16, -52),
+                (-1840, -1060),
+                (-60, -1060),
+                (-1840, -12),
+                (-60, -12),
+            ] {
+                let p = placement(POINT { x, y }, work, dpi).unwrap();
+                assert!(
+                    p.x >= work.left
+                        && p.y >= work.top
+                        && p.x + p.w <= work.right
+                        && p.y + p.h <= work.bottom
+                );
+                assert_eq!(p.from_left, x < -960);
+                assert_eq!(p.from_top, y < -540);
+                for open in [0.12, 0.5, 1., 1.045] {
+                    let mut m = menu(dpi, p.from_left, p.from_top, open);
+                    for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                        m.input(&mouse(&m, msg, 9, 60.), &cfg);
+                    }
+                    assert_eq!(m.page, Page::More);
+                    assert!(!m.close && m.action.is_none());
+                    m.refresh(&cfg, &locale, &[], None);
+                    m.presented = Some(open);
+                    for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                        m.input(&mouse(&m, msg, 5, 60.), &cfg);
+                    }
+                    assert_eq!(m.page, Page::Language);
+                    m.refresh(&cfg, &locale, &[], None);
+                    m.presented = Some(open);
+                    for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+                        m.input(&mouse(&m, msg, 2, 60.), &cfg);
+                    }
+                    assert!(m.close);
+                    assert_eq!(m.action, Some(Language("vi")));
+                }
+            }
+        }
+        assert!(
+            placement(
+                POINT::default(),
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 300,
+                    bottom: 200
+                },
+                1.
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn crossed_press_and_display_changes_never_trigger_stale_choices() {
+        let cfg = Config::default();
+        for msg in [WM_DPICHANGED, WM_DISPLAYCHANGE, WM_CLOSE] {
+            let mut m = menu(1.5, true, false, 1.);
+            m.input(&mouse(&m, WM_LBUTTONDOWN, 4, 180.), &cfg);
+            m.input(&mouse(&m, WM_LBUTTONUP, 4, 270.), &cfg);
+            assert!(m.action.is_none());
+            m.input(&mouse(&m, WM_LBUTTONDOWN, 9, 60.), &cfg);
+            m.input(&mouse(&m, WM_LBUTTONUP, 10, 60.), &cfg);
+            assert!(!m.close && m.action.is_none());
+            m.input(&mouse(&m, WM_LBUTTONDOWN, 9, 60.), &cfg);
+            m.input(&mouse(&m, WM_LBUTTONUP, 9, 60.), &cfg);
+            assert_eq!(m.page, Page::More);
+            m.input(
+                &MSG {
+                    message: msg,
+                    ..Default::default()
+                },
+                &cfg,
+            );
+            assert!(m.close && m.action.is_none());
         }
     }
 }

@@ -1,4 +1,4 @@
-use crate::backdrop::{BackdropGpuPipeline, compile_shader};
+use crate::backdrop::{BackdropGpuPipeline, fullscreen_shader, shader_bytes};
 use anyhow::Result;
 use island_core::{Config, MaterialMode, OVERSCAN_PX, PillLayout, STAGE_H, STAGE_W};
 use std::ffi::c_void;
@@ -35,21 +35,13 @@ pub struct GlassPass {
 
 impl GlassPass {
     pub fn new(device: &ID3D11Device) -> Result<Self> {
-        let vs_blob = compile_shader(include_str!("shaders/fullscreen.hlsl"), "vs_5_0")?;
-        let ps_blob = compile_shader(include_str!("shaders/liquid_glass.hlsl"), "ps_5_0")?;
-
+        static GLASS: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let vs_bytes = fullscreen_shader()?;
+        let ps_bytes = shader_bytes(&GLASS, include_str!("shaders/liquid_glass.hlsl"), "ps_5_0")?;
         let mut vs_fullscreen = None;
         let mut ps_glass = None;
         unsafe {
-            let vs_bytes = std::slice::from_raw_parts(
-                vs_blob.GetBufferPointer() as *const u8,
-                vs_blob.GetBufferSize(),
-            );
             device.CreateVertexShader(vs_bytes, None, Some(&mut vs_fullscreen))?;
-            let ps_bytes = std::slice::from_raw_parts(
-                ps_blob.GetBufferPointer() as *const u8,
-                ps_blob.GetBufferSize(),
-            );
             device.CreatePixelShader(ps_bytes, None, Some(&mut ps_glass))?;
         }
         let vs_fullscreen = vs_fullscreen.ok_or_else(|| anyhow::anyhow!("Glass VS failed"))?;

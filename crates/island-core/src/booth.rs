@@ -46,6 +46,8 @@ pub enum Phase {
     Saving,
     Saved,
     SaveFailed,
+    Recoverable,
+    Missing,
 }
 
 #[derive(Debug)]
@@ -57,13 +59,40 @@ pub struct Frame {
     pub filter: Filter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileAction {
+    Done,
+    Failed,
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedPhoto {
+    pub path: std::path::PathBuf,
+    pub bytes: u64,
+    pub sha256: [u8; 32],
+}
+
+impl From<bool> for FileAction {
+    fn from(ok: bool) -> Self {
+        if ok { Self::Done } else { Self::Failed }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PhotoCopy {
+    Image(Arc<Frame>),
+    File(SavedPhoto),
+}
+
 #[derive(Default)]
 pub struct View {
     pub phase: Phase,
     pub filter: Filter,
     pub frame: Option<Arc<Frame>>,
-    pub saved: Option<std::path::PathBuf>,
+    pub saved: Option<SavedPhoto>,
     pub open_failed: bool,
+    pub recovery_seconds: u8,
 }
 
 impl View {

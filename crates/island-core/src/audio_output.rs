@@ -49,12 +49,31 @@ pub struct OutputPanel {
     pub devices: Vec<AudioOutput>,
     pub first: usize,
     revision: u32,
+    app_page: usize,
     pub switching: bool,
     pub feedback: Option<(bool, String, f32)>,
 }
 
 impl OutputPanel {
     pub const PAGE_SIZE: usize = 2;
+    pub const APP_ROWS: usize = 3;
+    pub const APP_FOOTER: f32 = 30.;
+
+    pub fn app_pages(count: usize) -> usize {
+        count.div_ceil(Self::APP_ROWS).max(1)
+    }
+
+    pub fn app_page(&self, count: usize) -> usize {
+        self.app_page.min(Self::app_pages(count) - 1)
+    }
+
+    pub fn refresh_apps(&mut self, count: usize) {
+        self.app_page = self.app_page(count);
+    }
+
+    pub fn next_apps(&mut self, count: usize) {
+        self.app_page = (self.app_page(count) + 1) % Self::app_pages(count);
+    }
 
     pub fn revision(&self) -> u32 { self.revision }
 
@@ -88,6 +107,25 @@ impl OutputPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_pages_wrap_and_shrink_independently_of_devices() {
+        let mut panel = OutputPanel::default();
+        panel.update((0..4).map(output).collect());
+        let revision = panel.revision();
+        for expected in [1, 2, 0, 1, 2] {
+            panel.next_apps(7);
+            assert_eq!(panel.app_page(7), expected);
+        }
+        assert_eq!(panel.first, 2);
+        assert_eq!(panel.revision(), revision);
+        panel.refresh_apps(6);
+        assert_eq!(panel.app_page(7), 1);
+        panel.refresh_apps(0);
+        assert_eq!(panel.app_page(7), 0);
+        panel.next_apps(3);
+        assert_eq!(panel.app_page(3), 0);
+    }
 
     fn output(i: usize) -> AudioOutput {
         AudioOutput {

@@ -31,7 +31,7 @@ impl Publisher {
             ClipboardUpdated(_)
                 | SpectrumUpdated(_)
                 | MediaUpdated(_)
-                | AudioSessionsUpdated(_)
+                | AudioSessionsUpdated(..)
                 | MasterAudioUpdated { .. }
         ) {
             return self.ordered.send(event).map_err(|_| ());
@@ -76,16 +76,18 @@ mod tests {
             publisher.send(SpectrumUpdated([i as f32; 24])).unwrap();
             publisher
                 .send(MasterAudioUpdated {
+                    route: 1,
                     feedback: true,
                     volume: 0.1,
                     muted: true,
                 })
                 .unwrap();
             publisher
-                .send(AudioSessionsUpdated(Default::default()))
+                .send(AudioSessionsUpdated(1, Default::default()))
                 .unwrap();
             publisher
                 .send(MasterAudioUpdated {
+                    route: 1,
                     feedback: true,
                     volume: 0.9,
                     muted: false,
@@ -101,7 +103,7 @@ mod tests {
         snapshots.take_into(&mut batch);
         assert_eq!(batch.len(), 3);
         assert!(matches!(&batch[0], SpectrumUpdated(v) if v[0] == 9999.));
-        assert!(matches!(batch[1], AudioSessionsUpdated(_)));
+        assert!(matches!(batch[1], AudioSessionsUpdated(..)));
         assert!(matches!(batch[2], MasterAudioUpdated { muted: false, .. }));
         batch.clear();
         snapshots.take_into(&mut batch);

@@ -26,6 +26,7 @@ pub struct Flyout {
     glass: GlassPass,
     ui: UiPass,
     solid: ID2D1SolidColorBrush,
+    action_icons: [[std::cell::OnceCell<Option<TabIcon>>; 3]; 2],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub struct OptionRow {
     pub icon: char,
     pub checked: Option<bool>,
     pub forward: bool,
+    pub shortcut: Option<&'static str>,
 }
 
 pub struct State {
@@ -45,6 +47,15 @@ pub struct State {
     pub update: bool,
     pub from_left: bool,
     pub from_top: bool,
+}
+
+impl State {
+    pub fn transform(&self, open: f32) -> (f32, f32, f32) {
+        let scale = 0.90 + open.min(1.05) * 0.10;
+        let x = if self.from_left { 0. } else { WIDTH };
+        let y = if self.from_top { 0. } else { HEIGHT };
+        (scale, x, y)
+    }
 }
 
 impl Flyout {
@@ -71,6 +82,7 @@ impl Flyout {
             glass,
             ui,
             solid,
+            action_icons: Default::default(),
         })
     }
 
@@ -80,9 +92,7 @@ impl Flyout {
             return Ok(false);
         }
         let a = state.open.clamp(0., 1.);
-        let scale = 0.90 + state.open.min(1.05) * 0.10;
-        let x = if state.from_left { 0. } else { WIDTH };
-        let y = if state.from_top { 0. } else { HEIGHT };
+        let (scale, x, y) = state.transform(state.open);
         let layout = PillLayout {
             center_x: x + (WIDTH * 0.5 - x) * scale,
             top_y: y * (1. - scale) + 2.,
@@ -144,7 +154,7 @@ impl Flyout {
                 WIDTH - 3.,
                 HEIGHT - 3.,
                 15.,
-                color(0.96, 0.97, 1., 0.95 * a),
+                neutral(0.95 * a),
             );
         }
         let ink = |opacity| {
@@ -193,19 +203,40 @@ impl Flyout {
             if state.row == Some(i) {
                 fill_round_rect(ctx, 8., top + 1., WIDTH - 8., top + ROW - 1., 9., ink(0.13));
             }
-            let icon = option.map_or(icons[i], |row| row.icon);
-            draw_text(
-                ctx,
-                icon.encode_utf8(&mut [0; 4]),
-                &ui.font_speaker,
-                D2D_RECT_F {
-                    left: 14.,
-                    top,
-                    right: 35.,
-                    bottom: top + ROW,
-                },
-                ink(0.72),
-            );
+            let action_icon = option.is_none()
+                && (1..=3).contains(&i)
+                && self.action_icons[usize::from(light)][i - 1]
+                    .get_or_init(|| {
+                        let svg = [
+                            include_str!("../../assets/tool-icons/scan-text.svg"),
+                            include_str!("../../assets/tool-icons/sticky-note.svg"),
+                            include_str!("../../assets/tool-icons/camera.svg"),
+                        ][i - 1];
+                        if light {
+                            TabIcon::new(ctx, svg.replace("#ffffff", "#0d141f").as_bytes())
+                        } else {
+                            TabIcon::new(ctx, svg.as_bytes())
+                        }
+                    })
+                    .as_ref()
+                    .is_some_and(|icon| {
+                        icon.draw(24.5 - ICON_SIZE * 0.5, cy - ICON_SIZE * 0.5, 0.8 * a)
+                    });
+            if !action_icon {
+                let icon = option.map_or(icons[i], |row| row.icon);
+                draw_text(
+                    ctx,
+                    icon.encode_utf8(&mut [0; 4]),
+                    &ui.font_speaker,
+                    D2D_RECT_F {
+                        left: 14.,
+                        top,
+                        right: 35.,
+                        bottom: top + ROW,
+                    },
+                    ink(0.72),
+                );
+            }
             draw_text(
                 ctx,
                 option.map_or_else(|| locale.t(key), |row| row.label.as_str()),
@@ -215,6 +246,10 @@ impl Flyout {
                     top,
                     right: if option.is_none() && matches!(i, 4 | 5) {
                         WIDTH - 171.
+                    } else if option.is_some_and(|row| row.shortcut.is_some()) {
+                        WIDTH - 130.
+                    } else if option.is_none() && i <= 2 {
+                        WIDTH - 109.
                     } else {
                         WIDTH - 46.
                     },
@@ -223,6 +258,20 @@ impl Flyout {
                 ink(0.96),
             );
             if let Some(row) = option {
+                if let Some(shortcut) = row.shortcut {
+                    draw_text(
+                        ctx,
+                        shortcut,
+                        &ui.font_small_right,
+                        D2D_RECT_F {
+                            left: WIDTH - 128.,
+                            top,
+                            right: WIDTH - 40.,
+                            bottom: top + ROW,
+                        },
+                        ink(0.68),
+                    );
+                }
                 if row.forward || row.checked == Some(true) {
                     draw_text(
                         ctx,
@@ -234,13 +283,7 @@ impl Flyout {
                             right: WIDTH - 10.,
                             bottom: top + ROW,
                         },
-                        if row.forward {
-                            ink(0.7)
-                        } else if light {
-                            color(0., 0.44, 0.28, a)
-                        } else {
-                            color(0.4, 0.95, 0.74, a)
-                        },
+                        ink(if row.forward { 0.7 } else { 1. }),
                     );
                 }
             } else if (6..=8).contains(&i) {
@@ -261,9 +304,10 @@ impl Flyout {
                     WIDTH - 18.,
                     cy + 8.,
                     8.,
-                    color(0.12, 0.72, 0.46, t * a),
+                    ink(t),
                 );
-                fill_circle(ctx, WIDTH - 40. + 14. * t, cy, 6., color(1., 1., 1., a));
+                let knob = if (t >= 0.5) == light { neutral(a) } else { color(0.08, 0.08, 0.08, a) };
+                fill_circle(ctx, WIDTH - 40. + 14. * t, cy, 6., knob);
             } else if i == 4 || i == 5 {
                 let (keys, second) = if i == 4 {
                     (["pill", "notch"], cfg.shape_mode == ShapeMode::MacBookNotch)
@@ -300,10 +344,8 @@ impl Flyout {
                 }
             } else {
                 let hint = match i {
-                    0 if cfg.alternate_palette => "Ctrl+Alt+Space",
-                    0 => "Alt+Space",
-                    1 if cfg.alternate_ocr => "Ctrl+Alt+O",
-                    1 => "Ctrl+Shift+O",
+                    0 if !cfg.palette_unavailable => cfg.palette_keys(),
+                    1 if !cfg.ocr_unavailable => cfg.ocr_keys(),
                     2 if cfg.notes_hotkey => "Ctrl+Shift+N",
                     9 => "›",
                     _ => "",
@@ -420,6 +462,7 @@ fn software_tray() -> Result<()> {
                     icon,
                     checked: (i == 6 || i == 7).then_some(i == 6),
                     forward: matches!(i, 1..=5 | 8),
+                    shortcut: None,
                 })
                 .collect();
             }

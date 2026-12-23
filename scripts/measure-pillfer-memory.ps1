@@ -38,21 +38,22 @@ $writer = [IO.StreamWriter]::new($stream)
 $peakWorking = $peakPrivate = $count = 0
 $clock = [Diagnostics.Stopwatch]::StartNew()
 try {
-    $writer.WriteLine('Utc,ProcessId,ElapsedMs,WorkingSetBytes,PrivateBytes,LifetimePeakWorkingSetBytes')
+    $writer.WriteLine('Utc,ProcessId,ElapsedMs,WorkingSetBytes,PrivateBytes,LifetimePeakWorkingSetBytes,ProcessAgeMs')
     do {
         $process.Refresh()
         if ($process.HasExited) { throw 'Process exited. Partial samples are preserved in the CSV.' }
         $utc = [DateTime]::UtcNow
         $ws = $process.WorkingSet64
         $private = $process.PrivateMemorySize64
+        $processAgeMs = [long]($utc - $process.StartTime.ToUniversalTime()).TotalMilliseconds
         if (!$count) {
             $initialPrivate = $private
-            $age = ($utc - $process.StartTime.ToUniversalTime()).TotalMilliseconds
+            $age = $processAgeMs
         }
         $peakWorking = [Math]::Max([long]$peakWorking, $ws)
         $peakPrivate = [Math]::Max([long]$peakPrivate, $private)
         $writer.WriteLine((@($utc.ToString('o'), $process.Id, $clock.ElapsedMilliseconds,
-            $ws, $private, $process.PeakWorkingSet64) -join ','))
+            $ws, $private, $process.PeakWorkingSet64, $processAgeMs) -join ','))
         $count++
         if ($count % 20 -eq 0) { $writer.Flush() }
         $remaining = $Seconds * 1000 - $clock.ElapsedMilliseconds
@@ -65,7 +66,7 @@ try {
         PeakWorkingSetMiB = [Math]::Round($peakWorking / 1MB, 2)
         LifetimePeakWorkingSetMiB = [Math]::Round($process.PeakWorkingSet64 / 1MB, 2)
         PeakPrivateMiB = [Math]::Round($peakPrivate / 1MB, 2)
-        PrivateDeltaMiB = [Math]::Round(($private - $initialPrivate) / 1MB, 2)
+        PrivateDeltaMiB = [Math]::Round(($private - $initialPrivate) / 1MB, 3)
         Csv = $path
     }
 } finally {

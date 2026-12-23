@@ -36,17 +36,19 @@ Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có th
 
 1. Vào [trang phát hành Pillfer](https://github.com/mm4you/pillfer/releases), chọn bộ cài `pillfer-setup-x64.exe` hoặc bản chạy trực tiếp `pillfer-win-x64.exe`. Nếu chọn gói ZIP, giải nén trước khi mở.
 2. Nếu Windows SmartScreen hiện cảnh báo, kiểm tra lại nguồn tải và đối chiếu mã SHA-256 với bản phát hành. Nếu chưa xác minh được tệp, chọn **Không chạy**.
-3. Mở Pillfer. Rê chuột đến giữa mép trên màn hình, bấm vào Đảo để mở rộng và bấm ra ngoài để thu gọn. Bấm chuột phải vào biểu tượng Pillfer ở khay hệ thống để đổi cài đặt hoặc thoát.
-4. Trên bản phát triển, chọn **Language → Tiếng Việt**. Chế độ **Tự động** theo ngôn ngữ giao diện Windows. Bạn cũng có thể bấm nút ngôn ngữ ở góc phải tab **Hệ thống** để chuyển lần lượt giữa Tự động, Tiếng Việt và English.
+3. Mở Pillfer. Rê chuột đến giữa mép trên màn hình, bấm vào Đảo để mở rộng và bấm ra ngoài để thu gọn. Bấm chuột trái hoặc chuột phải vào biểu tượng Pillfer ở khay hệ thống để đổi cài đặt hoặc thoát.
+4. Trên bản phát triển, chọn **Language → Tiếng Việt**. Chế độ **Tự động** theo ngôn ngữ giao diện Windows. Bạn cũng có thể chọn **Cài đặt → Cài đặt chung → Ngôn ngữ** để chuyển lần lượt giữa Tự động, Tiếng Việt và English.
 
 ## Dùng nhanh
 
-- Rê chuột lên Đảo để xem CPU, GPU, RAM và mở thẳng Âm thanh, Camera, Clipboard hoặc Cài đặt. Vào **Hệ thống → Tùy chỉnh → Thanh tiện ích** để kéo đổi thứ tự, ghim hoặc bỏ ghim. Bỏ ghim tất cả để ẩn thanh.
-- Bấm **Alt + Space** để tìm nhanh. Có thể bôi đen và sửa chữ ngay trong ô tìm kiếm như khi nhập Ghi chú.
-- Bấm chuột phải vào biểu tượng ở khay rồi chọn **Tất cả tùy chọn** để xem các nhóm cài đặt.
+- Trên v0.2.14, bấm tên ứng dụng trong **Âm lượng** để tắt hoặc bật tiếng riêng. Nếu thu Đảo khi ảnh đang lưu, bấm **Mở ảnh** trên thông báo khi lưu xong.
+- Rê chuột lên Đảo để xem CPU, GPU, RAM và mở thẳng Âm thanh, Camera, Clipboard hoặc Cài đặt. Vào **Cài đặt → Thanh tiện ích** để kéo đổi thứ tự, ghim hoặc bỏ ghim. Bỏ ghim tất cả để ẩn thanh.
+- Bấm **Alt + Space**, gõ `CPU`, `độ sáng`, `chụp ảnh` hoặc `cài đặt Pillfer`, rồi nhấn **Enter** để mở trực tiếp, kể cả khi đã bỏ ghim. Có thể bôi đen và sửa chữ như trong Ghi chú.
+- Khi Pillfer đang nhận bàn phím, dùng **Tab** hoặc **Shift + Tab** để di chuyển khung chọn. Nhấn **Enter** hoặc **phím cách** để bấm nút. Trong bảng Âm lượng, dùng phím mũi tên để chỉnh thanh đang chọn, mỗi nấc 5 điểm phần trăm. **Esc** hủy lượt sửa ghi chú hoặc đóng bảng.
+- Bấm biểu tượng ở khay rồi chọn **Tất cả tùy chọn** để xem các nhóm cài đặt.
 - Mặc định Pillfer ẩn Agent, dừng theo dõi phiên lập trình và không mở cổng duyệt quyền. Để dùng lại, thoát Pillfer, đặt `agent_enabled = true` ở đầu tệp `%APPDATA%\Pillfer\config.toml` hoặc sửa dòng đã có rồi mở lại ứng dụng.
 
-Khi rảnh, Đảo hiện giờ kèm mức pin và trạng thái sạc. Máy không có pin sẽ hiện ngày/tháng bên cạnh giờ. Khi bạn chỉnh âm lượng lúc nghe nhạc, Đảo tạm hiện mức âm trong 1,4 giây rồi trở về bài đang phát.
+Khi rảnh, Đảo hiện giờ bên trái và ngày/tháng bên phải. Trên laptop, rê chuột lên Đảo để xem mức pin và trạng thái sạc trên thanh tiện ích. Khi bạn chỉnh âm lượng lúc nghe nhạc, Đảo tạm hiện mức âm trong 1,4 giây rồi trở về bài đang phát.
 
 | Bạn muốn | Cách làm |
 |---|---|
@@ -57,7 +59,7 @@ Khi rảnh, Đảo hiện giờ kèm mức pin và trạng thái sạc. Máy kh�
 | Dùng lại ảnh hoặc văn bản vừa sao chép | Mở **Công cụ → Clipboard**, chọn dòng cần chép, sau đó dán bằng Ctrl + V. |
 | Phần cứng | Trong **Hệ thống**, xem CPU, GPU, RAM, mạng và dung lượng từng ổ. Dấu — xuất hiện khi chưa có số đo. Đóng bảng để dừng lấy mẫu. |
 | Photo Booth | Mở **Công cụ**, chọn biểu tượng máy ảnh bên cạnh **Tập trung**, chọn màu rồi bấm **Chụp ảnh**. Chọn **Chép ảnh** để dán ngay hoặc **Lưu ảnh** để ghi PNG vào thư mục **Ảnh → Pillfer**. |
-| Tập trung | Mở **Công cụ → Tập trung**, chọn 15, 25 hoặc 45 phút rồi bấm **Bắt đầu**. |
+| Tập trung | Mở **Công cụ → Tập trung**, chọn 15, 25, 45 hoặc 60 phút rồi bấm **Bắt đầu**. Có thể ghim **Tập trung** trong **Cài đặt → Thanh tiện ích**. |
 
 Khi mở Camera, Windows có thể hỏi quyền dùng webcam. Photo Booth chỉ yêu cầu hình ảnh. Khung xem trước được lật ngang như gương và ảnh lưu giữ đúng chiều cùng màu đã chọn. Chụp ảnh, rời Camera hoặc thu Đảo sẽ dừng phiên camera. Sau khi bấm **Lưu ảnh**, chọn **Mở ảnh** để xem PNG hoặc **Chép file** rồi nhấn Ctrl + V ở nơi muốn gửi. Nếu thu Đảo trong lúc lưu, hãy vào lại Camera để mở ảnh gần nhất hoặc chép file. Trong cùng phiên, chỉ đường dẫn ảnh đã lưu được giữ lại. Bấm **Chụp lại** để bật webcam. Ảnh chưa lưu sẽ mất khi bạn rời khung xem lại.
 
@@ -119,7 +121,7 @@ Khi chọn một ảnh PNG, JPG hoặc WebP, chọn **PNG**, **JPG 82%**, **WebP
 
 Cài đặt nằm trong `%APPDATA%\Pillfer\config.toml`. Để chỉnh bản dịch, đặt tệp `vi.toml` hoặc `en.toml` trong `%APPDATA%\Pillfer\locales`. Tham khảo [các chuỗi tiếng Việt](https://github.com/mm4you/pillfer/blob/main/locales/vi.toml) và giữ nguyên các tham số trong ngoặc nhọn. Chuyển ngôn ngữ rồi chuyển lại để nạp thay đổi.
 
-Trong **Hệ thống → Tùy chỉnh**, chọn Pha lê, Đêm, Sương hoặc Hổ phách. Kéo thanh Khúc xạ và Độ rộng, chọn thời lượng tập trung hoặc bật Theo chuột. Bấm nút Lệnh để đổi giữa Alt + Space và Ctrl + Alt + Space. Quét chữ có hai lựa chọn Ctrl + Shift + O và Ctrl + Alt + O. Nếu tổ hợp mới bị chiếm, Pillfer giữ phím đang dùng.
+Trong **Cài đặt → Giao diện**, chọn Pha lê, Đêm, Sương hoặc Hổ phách. Kéo thanh Khúc xạ và Độ rộng để tinh chỉnh. Chọn thời lượng trong **Công cụ → Tập trung**. Vào **Cài đặt → Cài đặt chung → Bảng lệnh nhanh** để đổi giữa Alt + Space và Ctrl + Alt + Space. Quét chữ có hai lựa chọn Ctrl + Shift + O và Ctrl + Alt + O. Nếu tổ hợp mới bị chiếm, Pillfer giữ phím đang dùng.
 
 Nhấp phải biểu tượng khay để mở menu nhanh. Dùng ↑ ↓ để chọn, Enter để thực hiện, ← → để đổi hình dạng hoặc chất liệu và Esc để đóng. **Tất cả tùy chọn** mở các nhóm lệnh ngay trong bảng.
 

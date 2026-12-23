@@ -30,7 +30,7 @@ pub struct Notes {
 
 const HEADER: &str = "# Pillfer Notes";
 const PIN: &str = "<!-- pinned --> ";
-const MAX_CHARS: usize = 240;
+pub const MAX_CHARS: usize = 240;
 
 fn existing(path: &Path) -> Result<Option<String>> {
     match fs::read_to_string(path) {

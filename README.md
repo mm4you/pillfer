@@ -36,7 +36,7 @@ The trailer previews v0.2.13. Features may differ from the release you download.
 
 1. Open [Releases](https://github.com/mm4you/pillfer/releases) and choose the Windows x64 installer (`pillfer-setup-x64.exe`) or the portable app (`pillfer-win-x64.exe`).
 2. Launch Pillfer. Move the pointer to the top center of the screen, click the island to expand it and click outside to collapse it.
-3. Press **Alt + Space**, type `(12+8)*3` and press **Enter** to copy the result. Right-click the tray icon to change settings or quit.
+3. Press **Alt + Space**, type `(12+8)*3` and press **Enter** to copy the result. Left-click or right-click the tray icon to change settings or quit.
 
 | To… | Use… |
 | --- | --- |
@@ -50,8 +50,10 @@ The trailer previews v0.2.13. Features may differ from the release you download.
 
 ### Using the preview
 
-- Hover over the island to see CPU, GPU and memory usage. Open the mixer, camera, clipboard or settings in one click. Under **System → Customize → Quick tools**, drag rows to reorder or unpin all to hide the bar.
-- **Alt+Space** supports inline composition and selection. The tray menu keeps additional options in the same panel.
+- In v0.2.14, click an app name in Mixer to mute or unmute it. If you collapse the island while a photo is saving, click **Open photo** on the confirmation.
+- Hover over the island to see CPU, GPU and memory usage. Open the mixer, camera, clipboard or settings in one click. Under **Settings → Quick tools**, drag rows to reorder or unpin all to hide the bar.
+- Press **Alt+Space**, type `CPU`, `brightness`, `webcam` or `Pillfer settings`, then press **Enter** to open the panel even if you unpinned it. You can select and edit text in the search field.
+- With Pillfer focused, use **Tab** or **Shift+Tab** to move the focus outline. Press **Enter** or **Space** to activate a button. In Mixer, use the arrow keys to adjust the selected slider in steps of five percentage points. **Esc** cancels a note edit or closes the panel.
 - In **Mixer**, the green dot marks your default output. Icons distinguish speakers, headphones, Bluetooth, displays and other audio devices. A Bluetooth battery reading appears when a device can be matched.
 - After saving a camera photo, choose **Open photo** or **Copy file**. During playback, a volume change briefly replaces track details and then restores them.
 - Export a shelf image as PNG, JPEG, WebP or at half size. Select files and choose **Zip files** to save a ZIP next to the first selected file. The archive appears on the shelf for dragging, copying or sharing. To send a file to a phone, select **QR** on a trusted private network. Anyone with the HTTP link and network access can download it while the panel is open, for up to five minutes. A change to the default route’s IPv4 address ends the share. Clipboard QR codes encode text directly.
@@ -134,7 +136,7 @@ See [docs/CHECKLIST.md](docs/CHECKLIST.md) for the live feature & implementation
 - **Direct3D 11 + DirectComposition (`DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` + `DXGI_ALPHA_MODE_PREMULTIPLIED`)** + **Direct2D / DirectWrite (`Segoe UI Variable Text`)** on a fixed `760×340` DIP logical stage with `32px` overscan.
 - **Snell's Law Chromatic Glass (`liquid_glass.hlsl`, `ps_5_0`)**: 2-pass separable GPU Gaussian frost blur (`blur.hlsl`) over live `Magnification.dll` screen capture behind the island, clean `10:30 / 4:30` optical hairline, cursor proximity glow, and zero muddy outer black shadow (`shadow_alpha = 0`).
 - **Tactile Controls**: Spring-animated **JellySlider** (velocity stretch + floating `%`/`mm:ss` value pill on hover/drag), optional **Spinning Vinyl Artwork** with concentric track ring, and subtle **Magnetic Reach** (`±2.5px` edge pull when hovering nearby outside the pill).
-- **Idle island** shows local time and battery status, or the date on a PC without a battery.
+- **Idle island** shows local time on the left and the date (DD/MM) on the right. On laptops, hover to see battery level and charging status in the quick tools bar.
 
 ### 2. Smart 4-Signal `TabGuard` Auto-Dodge + 1:1 SDF Click-Through
 - **Pixel-Exact Click-Through**: Dynamic `WS_EX_LAYERED | WS_EX_TRANSPARENT` synchronized 1:1 with the analytical Signed Distance Function (`sdf_island` in `geometry.rs` & `liquid_glass.hlsl`), `WM_NCHITTEST`, and `MA_NOACTIVATE` (focus-stealing disabled outside Palette input).
@@ -152,7 +154,7 @@ See [docs/CHECKLIST.md](docs/CHECKLIST.md) for the live feature & implementation
 - **Clipboard History (development build)** keeps up to 18 recent text and image entries in memory. Select a thumbnail or text row to copy it again. The history holds up to six images and 64 MiB of original DIB data.
 - **Region Screenshot + Windows Native OCR (`Ctrl+Shift+O`)**: Full-screen crosshair overlay captures any screen region via GDI and extracts text using Windows' built-in `Windows.Media.Ocr` engine (zero external OCR models), copying recognized text straight to clipboard.
 - **Command Palette + Live Calculator (`Alt+Space`)**: Indexed Start Menu app launcher (`.lnk`), instant arithmetic evaluator (`2 + 3 * 4`, `(10 + 5) / 3`), built-in Pillfer switches (`notch`, `pill`, `glass`, `obsidian`, `vinyl`, `ocr`, `pomodoro`), system actions (`terminal`, `explorer`, `settings`, `lock`), and `web <query>` search.
-- **Pomodoro Focus Timer**: Built-in `15m` / `25m` / `45m` presets with live countdown on the Compact pill and completion toast banner.
+- **Pomodoro Focus Timer**: Pin Focus from **Settings → Quick tools**. Choose a 15, 25, 45 or 60 minute preset with live countdown on the Compact pill and completion toast banner.
 
 On development builds, open **Monitor** in the tray menu to pin the island to a display or enable **Follow Mouse Monitor**. The island waits 200 ms before switching. If the saved display is disconnected, Pillfer uses the primary display.
 

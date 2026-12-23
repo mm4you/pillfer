@@ -49,6 +49,11 @@ pub struct Config {
     pub compact_extra_width: u8,
     pub alternate_palette: bool,
     pub alternate_ocr: bool,
+    // Registration belongs to the current Windows session, not user preferences.
+    #[serde(skip)]
+    pub palette_unavailable: bool,
+    #[serde(skip)]
+    pub ocr_unavailable: bool,
     pub weather_coordinates: Option<[f64; 2]>,
     pub calendar_file: Option<PathBuf>,
     pub remember_shelf: bool,
@@ -84,11 +89,13 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             language: "auto".into(),
-            quick_tools: crate::quick::Tool::ALL.to_vec(),
+            quick_tools: crate::quick::Tool::DEFAULTS.to_vec(),
             theme: Theme::Crystal,
             compact_extra_width: 0,
             alternate_palette: false,
             alternate_ocr: false,
+            palette_unavailable: false,
+            ocr_unavailable: false,
             weather_coordinates: None,
             calendar_file: None,
             remember_shelf: false,
@@ -123,6 +130,14 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn palette_keys(&self) -> &'static str {
+        if self.alternate_palette { "Ctrl+Alt+Space" } else { "Alt+Space" }
+    }
+
+    pub fn ocr_keys(&self) -> &'static str {
+        if self.alternate_ocr { "Ctrl+Alt+O" } else { "Ctrl+Shift+O" }
+    }
+
     pub fn edit_quick_tool(&mut self, tool: crate::quick::Tool, delta: i8) {
         let pins = &mut self.quick_tools;
         match pins.iter().position(|t| *t == tool) {
@@ -225,6 +240,21 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_failures_are_session_only() {
+        let mut cfg = Config::default();
+        assert_eq!((cfg.palette_keys(), cfg.ocr_keys()), ("Alt+Space", "Ctrl+Shift+O"));
+        cfg.alternate_palette = true;
+        cfg.alternate_ocr = true;
+        cfg.palette_unavailable = true;
+        cfg.ocr_unavailable = true;
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(!saved.contains("_unavailable"));
+        let next: Config = toml::from_str(&saved).unwrap();
+        assert!(!next.palette_unavailable && !next.ocr_unavailable);
+        assert_eq!((next.palette_keys(), next.ocr_keys()), ("Ctrl+Alt+Space", "Ctrl+Alt+O"));
+    }
+
+    #[test]
     fn theme_presets_roundtrip_without_changing_user_preferences() {
         let mut config = Config { follow_mouse_monitor: true, ..Default::default() };
         for theme in Theme::ALL {
@@ -251,7 +281,7 @@ mod tests {
     fn quick_tools_keep_order_and_support_disabling_the_bar() {
         use crate::quick::Tool;
         let mut config: Config = toml::from_str("language = 'vi'").unwrap();
-        assert_eq!(config.quick_tools, Tool::ALL);
+        assert_eq!(config.quick_tools, Tool::DEFAULTS);
         config.edit_quick_tool(Tool::Settings, -4);
         assert_eq!(config.quick_tools[1..], Tool::ALL[..4]);
         config.edit_quick_tool(Tool::Settings, 4);
@@ -264,6 +294,9 @@ mod tests {
         assert!(config.quick_tools.is_empty());
         config.edit_quick_tool(Tool::Audio, 0);
         assert_eq!(config.quick_tools, [Tool::Audio]);
+        config.edit_quick_tool(Tool::Focus, 0);
+        let restored: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored.quick_tools, [Tool::Audio, Tool::Focus]);
     }
 
     #[test]

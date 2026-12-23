@@ -61,11 +61,21 @@ impl UiPass {
             bottom,
         } = bounds;
         let view = snap.booth;
-        let body = bottom - top - 31.;
-        if body < 80. || right - left < 250. {
+        let live = view.phase == Phase::Live;
+        let returning = view.frame.is_none() && matches!(view.phase,
+            Phase::Saved | Phase::Saving | Phase::SaveFailed | Phase::Recoverable | Phase::Missing);
+        let warning = match view.phase {
+            Phase::SaveFailed if view.frame.is_some() => Some("photo_save_recovery"),
+            Phase::SaveFailed | Phase::Recoverable => Some("photo_failed"),
+            Phase::Missing => Some("photo_missing"),
+            Phase::Saved if view.open_failed => Some("photo_open_failed"),
+            _ => None,
+        };
+        let warning_ink = color(1., 0.74, 0.55, alpha);
+        let body = bottom - top - if live { 52. } else { 34. };
+        if body < (if returning { 52. } else { 80. }) || right - left < 250. {
             return;
         }
-        let live = view.phase == Phase::Live;
         let edge = if live { right - 88. } else { right };
         let white = |a| color(1., 1., 1., a * alpha);
         let mut button = |id, label: &str, area: D2D_RECT_F, active: bool, enabled: bool| {
@@ -101,7 +111,7 @@ impl UiPass {
                         bottom - 0.5,
                         6.5,
                         1.,
-                        white(if active { 0.88 } else { 0.28 }),
+                        neutral(if active { 1. } else { 0.4 } * alpha),
                     );
                 }
                 if let Some(preview) = self.camera.borrow().as_ref() {
@@ -154,7 +164,17 @@ impl UiPass {
             } else {
                 0.09
             };
-            fill_round_rect(ctx, left, top, right, bottom, 8., white(intensity));
+            if active {
+                fill_round_rect(ctx, left, top, right, bottom, 8.,
+                    if hover { white(1.) } else { neutral(intensity * alpha) });
+            } else {
+                preferences::surface(ctx, zone, alpha, false, hover);
+            }
+            if !active && enabled && matches!(label, "photo_retake" | "photo_copy" | "photo_copy_image") {
+                self.caption(ctx,if label=="photo_retake" {Glyph::Camera} else {Glyph::Copy},snap.locale.t(label),area,alpha);
+                zones.push(zone);
+                return;
+            }
             draw_text(
                 ctx,
                 snap.locale.t(label),
@@ -176,19 +196,20 @@ impl UiPass {
             right,
             bottom,
         };
-        let returning = view.frame.is_none() && matches!(view.phase, Phase::Saved | Phase::Saving | Phase::SaveFailed);
         if returning {
             let mid = top + body * 0.5;
-            let key = match view.phase {
-                Phase::Saved if view.open_failed => "photo_open_failed",
-                Phase::Saved => "photo_saved",
-                Phase::Saving => "photo_saving",
-                _ => "photo_failed",
-            };
+            let key = warning.unwrap_or(if view.phase == Phase::Saving { "photo_saving" } else { "photo_saved" });
+            let label_y = if matches!(view.phase, Phase::Saved | Phase::Recoverable) { mid - 25. } else { mid - 12.5 };
             draw_text(ctx, snap.locale.t(key), &self.font_small_center,
-                D2D_RECT_F { left, top: mid - 25., right, bottom: mid }, white(0.94));
-            if view.phase == Phase::Saved
-                && let Some(name) = view.saved.as_deref().and_then(|p| p.file_name())
+                D2D_RECT_F { left, top: label_y, right, bottom: label_y + 25. },
+                if warning.is_some() { warning_ink } else { white(0.94) });
+            if view.phase == Phase::Recoverable {
+                let remaining = fmt_ms(i64::from(view.recovery_seconds) * 1000);
+                let hint = snap.locale.format("photo_expires", &[("time", &remaining)]);
+                draw_text(ctx, &hint, &self.font_small_center,
+                    D2D_RECT_F { left, top: mid, right, bottom: mid + 25. }, white(0.78));
+            } else if view.phase == Phase::Saved
+                && let Some(name) = view.saved.as_ref().and_then(|p| p.path.file_name())
             {
                 draw_text(ctx, &name.to_string_lossy(), &self.font_small_center,
                     D2D_RECT_F { left, top: mid, right, bottom: mid + 25. }, white(0.68));
@@ -197,7 +218,15 @@ impl UiPass {
             let Some(bitmap) = self.camera_bitmap(ctx, frame) else {
                 return;
             };
-            let scale = ((edge - left) / frame.width as f32).min(body / frame.height as f32);
+            // Reserve space inside the preview so recovery buttons stay put
+            // and the message never covers pixels the user may want to copy.
+            let preview_height = if let Some(key) = warning {
+                draw_text(ctx, snap.locale.t(key), &self.font_small_center,
+                    D2D_RECT_F { left, top: top + body - 19., right, bottom: top + body + 4. },
+                    warning_ink);
+                body - 22.
+            } else { body };
+            let scale = ((edge - left) / frame.width as f32).min(preview_height / frame.height as f32);
             let w = frame.width as f32 * scale;
             let h = frame.height as f32 * scale;
             draw_rounded_bitmap(
@@ -205,7 +234,7 @@ impl UiPass {
                 ctx,
                 &bitmap,
                 (left + edge - w) * 0.5,
-                top + (body - h) * 0.5,
+                top + (preview_height - h) * 0.5,
                 w,
                 h,
                 10.,
@@ -231,19 +260,27 @@ impl UiPass {
                 }
             }
         }
-        if returning && view.phase == Phase::SaveFailed {
-            let mid = (left + right) * 0.5;
-            button(HitZoneId::CameraStart, "photo_retake", action(mid - 64., mid + 64.), true, true);
+        if returning && view.phase == Phase::Recoverable {
+            button(HitZoneId::CameraStart, "photo_retake", action(left, left + 96.), false, true);
+            button(HitZoneId::CameraRecover, "photo_restore", action(left + 103., right), true, true);
+        } else if returning && matches!(view.phase, Phase::SaveFailed | Phase::Missing) {
+            button(HitZoneId::CameraStart, "photo_retake", action(left, left + 96.), true, true);
         } else if view.frame.is_some() || returning {
             let mid = (left + right) * 0.5;
             if live {
-                button(
-                    HitZoneId::CameraShutter,
-                    "photo_shoot",
-                    action(mid - 64., mid + 64.),
-                    view.can_shoot(),
-                    view.can_shoot(),
-                );
+                let cy = bottom - 23.;
+                let zone = HitZone { id: HitZoneId::CameraShutter, left: mid - 23.,
+                    top: cy - 23., right: mid + 23., bottom };
+                let enabled = view.can_shoot();
+                let over = enabled && zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
+                let pressed = over && snap.active_drag_id == Some(zone.id);
+                let ring = if over { neutral(alpha) }
+                    else { white(if enabled { 0.96 } else { 0.43 }) };
+                fill_circle(ctx, mid, cy, 20., color(0.01, 0.025, 0.05, 0.48 * alpha));
+                draw_circle_stroke(ctx, mid, cy, 19., 2., ring);
+                fill_circle(ctx, mid, cy, if pressed { 12.5 } else if over { 16. } else { 15. },
+                    white(if !enabled { 0.32 } else if pressed { 0.76 } else { 1. }));
+                if enabled { zones.push(zone); }
             } else {
                 button(
                     HitZoneId::CameraStart,
@@ -261,7 +298,7 @@ impl UiPass {
                             None => "photo_copy",
                         };
                         button(HitZoneId::CameraCopy, copy, action(area.left, right - 111.), false, true);
-                        button(HitZoneId::CameraOpen, if view.open_failed && !returning { "photo_open_failed" } else { "photo_open" }, action(right - 104., right), true, true);
+                        button(HitZoneId::CameraOpen, "photo_open", action(right - 104., right), true, true);
                     }
                     Phase::Saving => {
                         let key = "photo_saving";
@@ -279,11 +316,11 @@ impl UiPass {
                             Some(false) => "copy_error",
                             None => "photo_copy_image",
                         };
-                        button(HitZoneId::CameraCopyImage, copy, action(area.left, right - 107.), false, true);
+                        button(HitZoneId::CameraCopyImage, copy, action(area.left, right - 111.), false, true);
                         button(
                             HitZoneId::CameraSave,
-                            if view.phase == Phase::SaveFailed { "photo_retry_save" } else { "photo_save" },
-                            action(right - 100., right),
+                            if matches!(view.phase, Phase::SaveFailed | Phase::Missing) { "photo_retry_save" } else { "photo_save" },
+                            action(right - 104., right),
                             true,
                             true,
                         );

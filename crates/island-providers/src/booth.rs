@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use crossbeam_channel::{Receiver, Sender, bounded};
-use island_core::booth::{Filter, Frame, Phase, View};
+use island_core::{IslandCommand, booth::{FileAction, Filter, Frame, Phase, PhotoCopy, SavedPhoto, View}};
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -32,19 +32,87 @@ pub struct Booth {
     pub view: View,
     camera: Option<Camera>,
     failed_while_closed: bool,
-    save: Option<Receiver<Result<PathBuf>>>,
+    recovery: Option<(Arc<Frame>, Instant)>,
+    save: Option<Receiver<Result<SavedPhoto>>>,
+    copy: CopyState,
+}
+
+#[derive(Default)]
+enum CopyState {
+    #[default]
+    Idle,
+    Pending(std::sync::mpsc::Receiver<FileAction>),
+    Done(bool, Instant),
 }
 
 impl Booth {
-    pub fn saved_path(&self) -> Option<&Path> {
-        if self.view.phase == Phase::Saved { self.view.saved.as_deref() } else { None }
+    // A reply belongs only to this photo and this action. Leaving the view
+    // drops the receiver without cancelling a clipboard write already requested.
+    pub fn copy(&mut self, commands: &Sender<IslandCommand>, as_file: bool) {
+        if matches!(self.copy, CopyState::Pending(_)) { return; }
+        let photo = match (self.view.phase, as_file) {
+            (Phase::Review | Phase::SaveFailed | Phase::Missing, false) => {
+                let Some(frame) = &self.view.frame else { return };
+                PhotoCopy::Image(frame.clone())
+            }
+            (Phase::Saved, true) => {
+                let Some(path) = self.saved_photo() else { return };
+                PhotoCopy::File(path.to_owned())
+            }
+            _ => return,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.copy = CopyState::Pending(rx);
+        let _ = commands.try_send(IslandCommand::CopyPhoto(photo, tx));
     }
 
-    // Returning to a saved photo should not activate the webcam. Only retain the
-    // path across tab changes, never the preview pixels or camera handles.
+    pub fn copy_feedback(&self) -> Option<bool> {
+        match self.copy {
+            CopyState::Done(ok, _) => Some(ok),
+            _ => None,
+        }
+    }
+
+    fn poll_copy(&mut self, now: Instant) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        self.copy = match &self.copy {
+            CopyState::Pending(reply) => match reply.try_recv() {
+                Err(TryRecvError::Empty) => return false,
+                Ok(FileAction::Missing) => {
+                    self.photo_missing();
+                    return true;
+                }
+                result => CopyState::Done(matches!(result, Ok(FileAction::Done)), now + Duration::from_millis(1800)),
+            },
+            CopyState::Done(_, until) if now >= *until => CopyState::Idle,
+            _ => return false,
+        };
+        true
+    }
+
+    pub fn photo_missing(&mut self) {
+        if self.view.phase != Phase::Saved { return; }
+        self.copy = CopyState::Idle;
+        self.view.saved = None;
+        self.view.open_failed = false;
+        self.view.phase = Phase::Missing;
+    }
+
+    #[cfg(test)]
+    fn saved_path(&self) -> Option<&Path> {
+        self.saved_photo().map(|photo| photo.path.as_path())
+    }
+
+    pub fn saved_photo(&self) -> Option<&SavedPhoto> {
+        if self.view.phase == Phase::Saved { self.view.saved.as_ref() } else { None }
+    }
+
+    // Only an explicit Camera command may reveal an unsaved recovery frame.
     pub fn enter(&mut self) {
         if self.view.phase == Phase::Off && !self.restore() {
             self.open();
+        } else {
+            self.recover();
         }
     }
 
@@ -52,8 +120,13 @@ impl Booth {
     // camera actions may start a capture session.
     pub fn restore(&mut self) -> bool {
         if self.view.phase != Phase::Off { return false; }
+        self.update_recovery(Instant::now());
         if self.save.is_some() {
             self.view.phase = Phase::Saving;
+        } else if self.recovery.is_some() {
+            self.failed_while_closed = false;
+            self.view.phase = Phase::Recoverable;
+            self.update_recovery(Instant::now());
         } else if std::mem::take(&mut self.failed_while_closed) {
             self.view.phase = Phase::SaveFailed;
         } else if self.view.saved.is_some() {
@@ -64,10 +137,61 @@ impl Booth {
         true
     }
 
+    fn update_recovery(&mut self, now: Instant) -> bool {
+        let Some((_, until)) = &self.recovery else { return false };
+        if now >= *until {
+            self.view.recovery_seconds = 0;
+            self.recovery = None;
+            if self.view.phase == Phase::Off && self.save.is_none() {
+                self.failed_while_closed = true;
+            }
+            if self.view.phase == Phase::Recoverable {
+                self.view.phase = Phase::SaveFailed;
+                return true;
+            }
+        } else if self.view.phase == Phase::Recoverable {
+            let left = (*until - now).as_secs_f32().ceil() as u8;
+            return std::mem::replace(&mut self.view.recovery_seconds, left) != left;
+        }
+        false
+    }
+
+    pub fn recover(&mut self) {
+        self.update_recovery(Instant::now());
+        if self.view.phase == Phase::Recoverable && let Some((frame, _)) = self.recovery.take() {
+            self.view.frame = Some(frame);
+            self.view.phase = Phase::SaveFailed;
+        }
+    }
+
+    pub fn interrupt(&mut self) {
+        self.close();
+        self.recovery = None;
+    }
+
+    pub fn hidden_failure(&self) -> bool {
+        self.view.phase == Phase::Off && self.failed_while_closed
+    }
+
+    // Only the save that retained a frame on close can announce completion.
+    // Locking the session drops recovery even if the writer is still running.
+    pub fn saving_while_closed(&self) -> bool {
+        self.view.phase == Phase::Off && self.save.is_some() && self.recovery.is_some()
+    }
+
+    pub fn hidden_photo(&self) -> Option<&SavedPhoto> {
+        if self.view.phase != Phase::Off || self.save.is_some() || self.failed_while_closed {
+            return None;
+        }
+        self.view.saved.as_ref()
+    }
+
     pub fn open(&mut self) {
         if self.camera.is_some() || self.save.is_some() {
             return;
         }
+        self.recovery = None;
+        self.copy = CopyState::Idle;
         self.view.open_failed = false;
         self.view.frame = None;
         self.view.phase = match Camera::start(self.view.filter) {
@@ -97,19 +221,24 @@ impl Booth {
     }
 
     pub fn save(&mut self) {
-        if !matches!(self.view.phase, Phase::Review | Phase::SaveFailed) {
+        self.save_in(|| dirs::picture_dir().map(|dir| dir.join("Pillfer")));
+    }
+
+    fn save_in(&mut self, directory: impl FnOnce() -> Option<PathBuf> + Send + 'static) {
+        if !matches!(self.view.phase, Phase::Review | Phase::SaveFailed | Phase::Missing) {
             return;
         }
         let Some(frame) = self.view.frame.clone() else {
             return;
         };
+        self.copy = CopyState::Idle;
         let (tx, rx) = bounded(1);
         let worker = std::thread::Builder::new()
             .name("pillfer-save-photo".into())
             .spawn(move || {
-                let result = dirs::picture_dir()
+                let result = directory()
                     .ok_or_else(|| anyhow::anyhow!("Pictures unavailable"))
-                    .and_then(|dir| save_png(&dir.join("Pillfer"), &frame));
+                    .and_then(|dir| save_png(&dir, &frame));
                 let _ = tx.send(result);
             });
         if worker.is_ok() {
@@ -121,6 +250,14 @@ impl Booth {
     }
 
     pub fn close(&mut self) {
+        // Keep one reference only for a requested save. A normal preview,
+        // a successful save and the live stream never survive closing.
+        if matches!(self.view.phase, Phase::Saving | Phase::SaveFailed)
+            && let Some(frame) = self.view.frame.take()
+        {
+            self.recovery = Some((frame, Instant::now() + Duration::from_secs(120)));
+        }
+        self.copy = CopyState::Idle;
         self.camera = None;
         self.view.frame = None;
         self.view.open_failed = false;
@@ -128,21 +265,31 @@ impl Booth {
     }
 
     pub fn poll(&mut self) -> bool {
+        if self.recovery.is_some() && self.update_recovery(Instant::now()) {
+            return true;
+        }
+        if !matches!(self.copy, CopyState::Idle) && self.poll_copy(Instant::now()) {
+            return true;
+        }
         if let Some(rx) = &self.save {
             match rx.try_recv() {
                 Err(crossbeam_channel::TryRecvError::Empty) => return false,
                 result => {
                     self.save = None;
                     let phase = if let Ok(Ok(path)) = result {
+                        self.recovery = None;
                         self.view.saved = Some(path);
                         Phase::Saved
+                    } else if self.recovery.is_some() {
+                        Phase::Recoverable
                     } else {
                         Phase::SaveFailed
                     };
                     if self.view.phase == Phase::Saving {
                         self.view.phase = phase;
+                        if phase == Phase::Recoverable { self.update_recovery(Instant::now()); }
                     } else {
-                        self.failed_while_closed = phase == Phase::SaveFailed;
+                        self.failed_while_closed = phase != Phase::Saved;
                     }
                     return true;
                 }
@@ -175,22 +322,81 @@ impl Booth {
     }
 }
 
-fn save_png(dir: &Path, frame: &Frame) -> Result<PathBuf> {
+fn digest(file: &mut std::fs::File, limit: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file.take(limit), &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+// Only invoked on the launch or clipboard worker. Never send a different
+// photo to the shell just because it occupies the same filename.
+pub fn with_saved_photo(photo: &SavedPhoto, run: impl FnOnce() -> bool) -> FileAction {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let check = || -> std::io::Result<Option<std::fs::File>> {
+        let meta = photo.path.symlink_metadata()?;
+        if !meta.is_file() || meta.len() != photo.bytes {
+            return Ok(None);
+        }
+        // Keep the file stable while handing off the path. Windows clipboard
+        // consumers may still resolve a file path later, after this returns.
+        let mut file = std::fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ).open(&photo.path)?;
+        let sum = digest(&mut file, photo.bytes.saturating_add(1))?;
+        Ok((sum == photo.sha256).then_some(file))
+    };
+    match check() {
+        Ok(Some(_guard)) => FileAction::from(run()),
+        Ok(None) => FileAction::Missing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileAction::Missing,
+        Err(_) => FileAction::Failed,
+    }
+}
+
+fn save_png(dir: &Path, frame: &Frame) -> Result<SavedPhoto> {
+    use image::ImageEncoder;
+    use sha2::{Digest, Sha256};
+    use std::io::{BufWriter, Write};
+
+    // Fingerprint the encoded bytes in one pass, including partial writes.
+    struct PngSink<'a> {
+        file: &'a mut std::fs::File,
+        hash: Sha256,
+        bytes: u64,
+    }
+    impl Write for PngSink<'_> {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let n = self.file.write(data)?;
+            self.hash.update(&data[..n]);
+            self.bytes += n as u64;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.file.flush()
+        }
+    }
+
     std::fs::create_dir_all(dir)?;
+    let prefix = format!("Pillfer-{}-", jiff::Zoned::now().strftime("%Y%m%d-%H%M%S"));
     let mut temp = tempfile::Builder::new()
-        .prefix("Pillfer-")
+        .prefix(&prefix)
         .tempfile_in(dir)?;
-    image::write_buffer_with_format(
-        &mut temp,
-        &frame.rgba,
-        frame.width,
-        frame.height,
-        image::ColorType::Rgba8,
-        image::ImageFormat::Png,
-    )?;
     let path = temp.path().with_extension("png");
+    let mut sink = PngSink { file: temp.as_file_mut(), hash: Sha256::new(), bytes: 0 };
+    {
+        let mut output = BufWriter::new(&mut sink);
+        image::codecs::png::PngEncoder::new(&mut output).write_image(
+            &frame.rgba, frame.width, frame.height, image::ExtendedColorType::Rgba8,
+        )?;
+        output.flush()?;
+    }
+    let bytes = sink.bytes;
+    let sha256 = sink.hash.finalize().into();
     temp.persist_noclobber(&path)?;
-    Ok(path)
+    Ok(SavedPhoto { path, bytes, sha256 })
 }
 
 fn failure_phase(error: &anyhow::Error) -> Phase {
@@ -403,16 +609,76 @@ fn create_reader(camera: &MediaCapture) -> Result<IAsyncOperation<MediaFrameRead
         size,
     )?)
 }
+
+// Camera buffers can have padding at the end of each row or run bottom-up.
+// Validate both ends before allocating, including a possibly negative stride.
+fn plane_rows(
+    plane: windows::Graphics::Imaging::BitmapPlaneDescription,
+    width: u32,
+    height: u32,
+    capacity: u32,
+) -> Result<impl Iterator<Item = std::ops::Range<usize>>> {
+    ensure!((1..=1280).contains(&width) && (1..=1280).contains(&height));
+    ensure!(plane.Width == width as i32 && plane.Height == height as i32);
+    let row_bytes = i64::from(width) * 4;
+    let first = i64::from(plane.StartIndex);
+    let stride = i64::from(plane.Stride);
+    ensure!(stride.abs() >= row_bytes);
+    let last = first + stride * i64::from(height - 1);
+    ensure!(first.min(last) >= 0);
+    let end = first.max(last) + row_bytes;
+    ensure!(end <= i64::from(capacity) && end <= isize::MAX as i64);
+    Ok((0..height).map(move |y| {
+        let start = (first + stride * i64::from(y)) as usize;
+        start..start + row_bytes as usize
+    }))
+}
+
+fn read_locked_bgra(bitmap: &SoftwareBitmap, width: u32, height: u32) -> Result<Vec<u8>> {
+    use windows::Graphics::Imaging::BitmapBufferAccessMode;
+    use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
+    use windows_core::Interface;
+
+    let lock = bitmap.LockBuffer(BitmapBufferAccessMode::Read)?;
+    let result = (|| -> Result<Vec<u8>> {
+        let plane = lock.GetPlaneDescription(0)?;
+        let reference = lock.CreateReference()?;
+        let access: IMemoryBufferByteAccess = reference.cast()?;
+        let mut data = std::ptr::null_mut();
+        let mut capacity = 0;
+        // The lock, reference and COM interface stay alive through the copy.
+        unsafe { access.GetBuffer(&mut data, &mut capacity)? };
+        ensure!(!data.is_null());
+        let rows = plane_rows(plane, width, height, capacity)?;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for row in rows {
+            // SAFETY: plane_rows checks every row against the locked allocation.
+            // Only initialized BGRA pixels are read, never driver padding.
+            let bytes = unsafe { std::slice::from_raw_parts(data.add(row.start), row.len()) };
+            pixels.extend_from_slice(bytes);
+        }
+        Ok(pixels)
+    })();
+    lock.Close()?;
+    result
+}
+
+fn copy_bgra(bitmap: &SoftwareBitmap, len: u32) -> Result<Vec<u8>> {
+    let buffer = Buffer::Create(len)?;
+    bitmap.CopyToBuffer(&buffer)?;
+    let mut pixels = vec![0; len as usize];
+    DataReader::FromBuffer(&buffer)?.ReadBytes(&mut pixels)?;
+    Ok(pixels)
+}
+
 fn read_frame(bitmap: &SoftwareBitmap, filter: Filter) -> Result<Frame> {
     ensure!(bitmap.BitmapPixelFormat()? == windows::Graphics::Imaging::BitmapPixelFormat::Bgra8);
     let (width, height) = (bitmap.PixelWidth()? as u32, bitmap.PixelHeight()? as u32);
     ensure!((1..=1280).contains(&width) && (1..=1280).contains(&height));
-    let len = width * height * 4;
-    let buffer = Buffer::Create(len)?;
-    bitmap.CopyToBuffer(&buffer)?;
-    let mut rgba = vec![0; len as usize];
-    DataReader::FromBuffer(&buffer)?.ReadBytes(&mut rgba)?;
-    Frame::from_bgra(width, height, rgba, filter)
+    // Some camera drivers expose only the WinRT copy path.
+    let pixels = read_locked_bgra(bitmap, width, height)
+        .or_else(|_| copy_bgra(bitmap, width * height * 4))?;
+    Frame::from_bgra(width, height, pixels, filter)
         .ok_or_else(|| anyhow::anyhow!("Invalid camera buffer"))
 }
 
@@ -432,6 +698,23 @@ mod tests {
     }
 
     #[test]
+    fn locked_rows_exclude_padding_and_reject_invalid_ranges() -> Result<()> {
+        use windows::Graphics::Imaging::BitmapPlaneDescription;
+        let plane = |start, stride| BitmapPlaneDescription {
+            StartIndex: start, Width: 2, Height: 3, Stride: stride,
+        };
+        let rows = |start, stride| plane_rows(plane(start, stride), 2, 3, 36);
+        assert_eq!(rows(4, 12)?.collect::<Vec<_>>(), [4..12, 16..24, 28..36]);
+        assert_eq!(rows(28, -12)?.collect::<Vec<_>>(), [28..36, 16..24, 4..12]);
+        for (start, stride) in [(0, 7), (27, -14), (5, 12), (-1, 8), (4, i32::MAX), (4, i32::MIN)] {
+            assert!(rows(start, stride).is_err());
+        }
+        assert!(plane_rows(plane(0, 8), 2, 0, 36).is_err());
+        assert!(plane_rows(plane(0, 8), 1, 3, 36).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn windows_bitmap_reads_bgra_and_mirrors_without_a_camera() -> Result<()> {
         use windows::{Graphics::Imaging::BitmapPixelFormat, Storage::Streams::DataWriter};
         unsafe {
@@ -446,6 +729,7 @@ mod tests {
                 2,
                 1,
             )?;
+            assert_eq!(read_locked_bgra(&bitmap, 2, 1)?, [10, 20, 30, 255, 40, 50, 60, 255]);
             let frame = read_frame(&bitmap, Filter::Original)?;
             bitmap.Close()?;
             assert_eq!(frame.rgba, [60, 50, 40, 255, 30, 20, 10, 255]);
@@ -454,6 +738,35 @@ mod tests {
         unsafe {
             CoUninitialize();
         }
+        result
+    }
+
+    #[test]
+    fn direct_and_fallback_match_at_camera_resolution() -> Result<()> {
+        use windows::{Graphics::Imaging::BitmapPixelFormat, Storage::Streams::DataWriter};
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+        let result = (|| -> Result<()> {
+            for (width, height) in [(1280, 720), (720, 1280)] {
+                let len: u32 = width * height * 4;
+                let writer = DataWriter::new()?;
+                let mut source = vec![0u8; len as usize];
+                for (i, pixel) in source.chunks_exact_mut(4).enumerate() {
+                    pixel.copy_from_slice(&[i as u8, (i >> 8) as u8, (i >> 16) as u8, 255]);
+                }
+                writer.WriteBytes(&source)?;
+                let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+                    &writer.DetachBuffer()?, BitmapPixelFormat::Bgra8, width as i32, height as i32,
+                )?;
+                for _ in 0..3 {
+                    let pixels = read_locked_bgra(&bitmap, width, height)?;
+                    assert!(pixels == source);
+                    assert!(pixels == copy_bgra(&bitmap, len)?);
+                }
+                bitmap.Close()?;
+            }
+            Ok(())
+        })();
+        unsafe { CoUninitialize() };
         result
     }
 
@@ -478,10 +791,145 @@ mod tests {
             }
             colors.insert(rgba[..4].to_vec());
             let file = save_png(temp.path(), &frame)?;
-            assert_eq!(image::open(file)?.to_rgba8().as_raw(), &frame.rgba);
+            assert_eq!(image::open(file.path)?.to_rgba8().as_raw(), &frame.rgba);
         }
         assert_eq!(colors.len(), 6);
         assert_eq!(std::fs::read_dir(temp.path())?.count(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn photo_replaced_with_same_size_is_not_copied_or_opened() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir()?;
+        let frame = Arc::new(Frame::from_bgra(2, 1, vec![12; 8], Filter::Pink).unwrap());
+        let photo = save_png(dir.path(), &frame)?;
+        let mut data = std::fs::read(&photo.path)?;
+        let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&photo.path)?;
+        assert_eq!(with_saved_photo(&photo, || panic!("locked")), FileAction::Failed);
+        drop(locked);
+        assert_eq!(with_saved_photo(&photo, || {
+            assert!(std::fs::write(&photo.path, b"overwrite").is_err());
+            std::fs::read(&photo.path).unwrap() == data
+        }), FileAction::Done);
+
+        data[32] ^= 1;
+        std::fs::write(&photo.path, &data)?;
+        assert_eq!(with_saved_photo(&photo, || panic!("opened replacement")), FileAction::Missing);
+        let mut booth = Booth::default();
+        booth.view.phase = Phase::Saved;
+        booth.view.saved = Some(photo.clone());
+        booth.view.frame = Some(frame.clone());
+        let (tx, rx) = bounded(1);
+        booth.copy(&tx, true);
+        let IslandCommand::CopyPhoto(PhotoCopy::File(request), reply) = rx.try_recv()? else { panic!() };
+        reply.try_send(with_saved_photo(&request, || panic!("copied replacement")))?;
+        assert!(booth.poll());
+        assert_eq!(booth.view.phase, Phase::Missing);
+        assert!(booth.view.saved.is_none());
+        assert!(Arc::ptr_eq(booth.view.frame.as_ref().unwrap(), &frame));
+        assert_eq!(std::fs::read(&photo.path)?, data);
+        Ok(())
+    }
+
+    #[test]
+    fn moved_photo_can_be_saved_again_only_while_preview_exists() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let frame = Arc::new(Frame::from_bgra(2, 1, vec![12; 8], Filter::Pink).unwrap());
+        let mut booth = Booth::default();
+        booth.view.phase = Phase::Saved;
+        booth.view.frame = Some(frame.clone());
+        let original = save_png(dir.path(), &frame)?;
+        assert_eq!(with_saved_photo(&original, || false), FileAction::Failed);
+        let moved = dir.path().join("Đã chuyển.png");
+        std::fs::rename(&original.path, &moved)?;
+        booth.view.saved = Some(original);
+        let (tx, rx) = bounded(1);
+        booth.copy(&tx, true);
+        let IslandCommand::CopyPhoto(PhotoCopy::File(path), reply) = rx.try_recv()? else { panic!() };
+        reply.try_send(with_saved_photo(&path, || panic!("copied a missing file")))?;
+        assert!(booth.poll());
+        assert_eq!(booth.view.phase, Phase::Missing);
+        assert!(booth.saved_path().is_none());
+        booth.copy(&tx, false);
+        let IslandCommand::CopyPhoto(PhotoCopy::Image(image), stale) = rx.try_recv()? else { panic!() };
+        assert!(Arc::ptr_eq(&image, &frame));
+        let folder = dir.path().to_owned();
+        booth.save_in(move || Some(folder));
+        let started = Instant::now();
+        while !booth.poll() {
+            ensure!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(stale.try_send(FileAction::Done).is_err());
+        let new = booth.saved_path().unwrap().to_owned();
+        assert_ne!(new, path.path);
+        for file in [&new, &moved] {
+            assert_eq!(image::open(file)?.to_rgba8().as_raw(), &frame.rgba);
+        }
+        booth.close();
+        booth.enter();
+        std::fs::remove_file(new)?;
+        booth.photo_missing();
+        booth.save_in(|| panic!("no preview to save"));
+        booth.copy(&tx, true);
+        booth.copy(&tx, false);
+        assert!(rx.is_empty() && booth.view.frame.is_none() && booth.camera.is_none());
+        assert_eq!(booth.view.phase, Phase::Missing);
+        booth.close();
+        assert!(!booth.restore());
+        Ok(())
+    }
+
+    #[test]
+    fn photo_copy_follows_the_preview_and_saved_file_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Ảnh mẫu");
+        let frame = Arc::new(Frame::from_bgra(2, 1, vec![1, 2, 3, 255, 4, 5, 6, 255], Filter::Warm).unwrap());
+        let mut booth = Booth::default();
+        booth.view.phase = Phase::Review;
+        booth.view.frame = Some(frame.clone());
+        let (tx, rx) = bounded(2);
+        booth.copy(&tx, true);
+        assert!(rx.is_empty());
+        booth.copy(&tx, false);
+        booth.copy(&tx, false);
+        let IslandCommand::CopyPhoto(PhotoCopy::Image(image), late) = rx.try_recv()? else { panic!() };
+        assert!(Arc::ptr_eq(&frame, &image) && rx.is_empty());
+        drop(image);
+        booth.save_in(move || Some(path));
+        assert_eq!(booth.view.phase, Phase::Saving);
+        assert!(late.try_send(FileAction::Done).is_err());
+        let start = Instant::now();
+        while !booth.poll() {
+            ensure!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let saved = booth.saved_path().unwrap().to_owned();
+        assert_eq!(image::open(&saved)?.to_rgba8().as_raw(), &frame.rgba);
+        assert_eq!(booth.copy_feedback(), None);
+        booth.copy(&tx, false);
+        assert!(rx.is_empty());
+        booth.copy(&tx, true);
+        let IslandCommand::CopyPhoto(PhotoCopy::File(file), reply) = rx.try_recv()? else { panic!() };
+        assert_eq!(file.path, saved);
+        reply.try_send(FileAction::Done)?;
+        let now = Instant::now();
+        assert!(booth.poll_copy(now));
+        assert_eq!(booth.copy_feedback(), Some(true));
+        assert!(booth.poll_copy(now + Duration::from_millis(1800)));
+        assert_eq!(booth.copy_feedback(), None);
+        booth.copy(&tx, true);
+        let IslandCommand::CopyPhoto(_, stale) = rx.try_recv()? else { panic!() };
+        booth.close();
+        booth.enter();
+        assert!(stale.try_send(FileAction::Done).is_err());
+        assert!(booth.camera.is_none() && booth.view.frame.is_none());
+        assert_eq!(booth.saved_path(), Some(saved.as_path()));
+        drop(rx);
+        booth.copy(&tx, true);
+        assert!(booth.poll());
+        assert_eq!(booth.copy_feedback(), Some(false));
         Ok(())
     }
 
@@ -517,7 +965,7 @@ mod tests {
         booth.save = Some(result);
         booth.view.phase = Phase::Saving;
         let path = PathBuf::from("sample.png");
-        saved.send(Ok(path.clone())).unwrap();
+        saved.send(Ok(SavedPhoto { path: path.clone(), bytes: 0, sha256: [0; 32] })).unwrap();
         assert!(booth.poll());
         assert_eq!(booth.saved_path(), Some(path.as_path()));
         booth.close();
@@ -526,6 +974,88 @@ mod tests {
         booth.enter();
         assert_eq!(booth.saved_path(), Some(path.as_path()));
         assert!(booth.camera.is_none() && booth.view.frame.is_none());
+    }
+
+    #[test]
+    fn failed_save_after_close_keeps_one_private_retry_without_restarting_capture() -> Result<()> {
+        fn finish(booth: &mut Booth) -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !booth.poll() {
+                ensure!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Ok(())
+        }
+        for reopen_first in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let blocked = dir.path().join("not-a-directory");
+            std::fs::write(&blocked, b"keep")?;
+            let frame = Arc::new(Frame::from_bgra(5, 3, (0..60).collect(), Filter::Warm).unwrap());
+            let mut booth = Booth::default();
+            booth.view.phase = Phase::Review;
+            booth.view.frame = Some(frame.clone());
+            booth.save_in(move || Some(blocked));
+            booth.close();
+            if reopen_first {
+                assert!(booth.restore());
+                assert_eq!(booth.view.phase, Phase::Saving);
+            }
+            finish(&mut booth)?;
+            assert_eq!(booth.hidden_failure(), !reopen_first);
+            assert!(booth.hidden_photo().is_none());
+            if !reopen_first { assert!(booth.restore()); }
+            assert_eq!(booth.view.phase, Phase::Recoverable);
+            assert!(booth.camera.is_none() && booth.view.frame.is_none());
+            booth.recover();
+            assert!(Arc::ptr_eq(booth.view.frame.as_ref().unwrap(), &frame));
+            assert!(booth.recovery.is_none());
+            let folder = dir.path().to_owned();
+            booth.save_in(move || Some(folder));
+            booth.close();
+            assert!(booth.saving_while_closed() && booth.hidden_photo().is_none());
+            finish(&mut booth)?;
+            assert!(!booth.hidden_failure() && booth.recovery.is_none());
+            assert!(!booth.saving_while_closed());
+            assert_eq!(with_saved_photo(booth.hidden_photo().unwrap(), || true), FileAction::Done);
+            booth.enter();
+            assert!(booth.hidden_photo().is_none());
+            assert_eq!(booth.view.phase, Phase::Saved);
+            assert!(booth.camera.is_none() && booth.view.frame.is_none());
+            assert_eq!(image::open(booth.saved_path().unwrap())?.to_rgba8().as_raw(), &frame.rgba);
+            assert_eq!(std::fs::read(dir.path().join("not-a-directory"))?, b"keep");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn camera_recovery_expires_and_session_lock_discards_it() {
+        let mut booth = Booth::default();
+        for phase in [Phase::Live, Phase::Review, Phase::Saved, Phase::SaveFailed] {
+            booth.view.phase = phase;
+            booth.view.frame = Some(Arc::new(Frame::from_bgra(1,1,vec![42;4], Filter::Original).unwrap()));
+            booth.close();
+            assert_eq!(booth.recovery.is_some(), phase == Phase::SaveFailed);
+        }
+        let deadline = booth.recovery.as_ref().unwrap().1;
+        assert!(booth.restore());
+        booth.close();
+        assert_eq!(booth.recovery.as_ref().unwrap().1, deadline);
+        assert!(booth.restore());
+        assert_eq!(booth.view.recovery_seconds, 120);
+        assert!(booth.update_recovery(deadline - Duration::from_millis(1001)));
+        assert_eq!(booth.view.recovery_seconds, 2);
+        assert!(booth.update_recovery(deadline - Duration::from_millis(1)));
+        assert_eq!(booth.view.recovery_seconds, 1);
+        assert!(booth.update_recovery(deadline));
+        booth.recover();
+        assert!(booth.view.frame.is_none() && booth.recovery.is_none());
+        assert_eq!(booth.view.phase, Phase::SaveFailed);
+        booth.view.frame = Some(Arc::new(Frame::from_bgra(1,1,vec![42;4], Filter::Original).unwrap()));
+        booth.close();
+        booth.enter();
+        assert!(booth.view.frame.is_some() && booth.camera.is_none());
+        booth.interrupt();
+        assert!(booth.view.frame.is_none() && booth.recovery.is_none());
     }
 
     #[test]
@@ -538,13 +1068,17 @@ mod tests {
                 assert!(booth.camera.is_none());
                 booth.save = Some(result);
                 booth.view.phase = Phase::Saving;
+                booth.view.frame = Some(Arc::new(Frame::from_bgra(1,1,vec![42;4], Filter::Original).unwrap()));
                 booth.close();
+                assert!(booth.saving_while_closed());
+                booth.interrupt();
+                assert!(!booth.saving_while_closed());
                 if reopen_first {
                     assert!(booth.restore());
                     assert_eq!(booth.view.phase, Phase::Saving);
                 }
                 let path = PathBuf::from("sample.png");
-                saved.send(if success { Ok(path.clone()) } else { Err(anyhow::anyhow!("full")) }).unwrap();
+                saved.send(if success { Ok(SavedPhoto { path: path.clone(), bytes: 0, sha256: [0; 32] }) } else { Err(anyhow::anyhow!("full")) }).unwrap();
                 assert!(booth.poll());
                 if !reopen_first {
                     assert_eq!(booth.view.phase, Phase::Off);

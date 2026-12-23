@@ -16,7 +16,7 @@ impl UiPass {
             color(1., 1., 1., if hover { 0.19 } else { 0.08 } * alpha));
         draw_text(ctx, &format!("↑ {}", duration_text(snap.stopwatch_secs)), &self.font_small_center,
             D2D_RECT_F { left, top, right: right - 3., bottom },
-            color(0.45, 0.9, 1., alpha));
+            neutral(alpha));
         zones.push(zone);
         left
     }
@@ -32,7 +32,7 @@ impl UiPass {
             D2D_RECT_F { left, top, right: right - 202., bottom }, white);
         draw_text(ctx, &duration_text(snap.stopwatch_secs), &self.font_small_right,
             D2D_RECT_F { left: right - 200., top, right: right - 136., bottom },
-            color(0.45, 0.9, 1., alpha));
+            neutral(alpha));
         for (id, label, left, right) in [
             (HitZoneId::WatchToggle, snap.locale.t(if snap.stopwatch_running { "pause" } else { "start" }), right - 124., right - 66.),
             (HitZoneId::WatchReset, snap.locale.t("reset"), right - 60., right),
@@ -41,8 +41,9 @@ impl UiPass {
             let hover = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
             fill_round_rect(ctx, left, top, right, bottom, 8.,
                 color(1., 1., 1., if hover { 0.23 } else { 0.11 } * alpha));
-            draw_text(ctx, label, &self.font_small_center,
-                D2D_RECT_F { left, top, right, bottom }, white);
+            let icon = if id == HitZoneId::WatchReset { Glyph::RotateCcw }
+                else if snap.stopwatch_running { Glyph::Pause } else { Glyph::Play };
+            self.action(ctx,snap,zone,icon,label,alpha);
             zones.push(zone);
         }
     }

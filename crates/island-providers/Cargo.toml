@@ -24,10 +24,13 @@ sha2.workspace = true
 tiny_http.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-windows = { workspace = true, features = ["Media_Capture_Frames", "Media_MediaProperties", "Win32_System_Wmi", "Win32_System_Ole"] }
+windows = { workspace = true, features = ["Media_Capture_Frames", "Media_MediaProperties", "Win32_System_Wmi", "Win32_System_Ole", "Win32_System_WinRT"] }
 windows-core.workspace = true
 windows-future = "0.3.2"
 winreg.workspace = true
 tempfile = "3"
 zip = { version = "4.6.1", default-features = false, features = ["deflate-flate2"] }
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_Performance", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Storage_FileSystem", "Win32_System_WindowsProgramming", "Win32_System_Ioctl", "Win32_System_IO", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_ProcessStatus"] }

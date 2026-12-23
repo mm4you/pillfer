@@ -218,9 +218,9 @@ pub fn spawn_agent_workers(
                         if matches!(prev, AgentStatus::Working | AgentStatus::Waiting)
                             && sess.status == AgentStatus::Done
                         {
-                            let _ = event_tx.send(IslandEvent::Toast {
-                                title: format!("{} Done", sess.kind.label()),
-                                body: sess.workspace.clone(),
+                            let _ = event_tx.send(IslandEvent::AgentCompleted {
+                                kind: sess.kind,
+                                workspace: sess.workspace.clone(),
                             });
                         }
                     }

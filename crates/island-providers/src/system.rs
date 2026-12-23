@@ -27,6 +27,11 @@ pub struct Caffeine {
 impl Caffeine {
     pub fn minutes(&self) -> Option<u16> { self.minutes }
 
+    pub fn remaining_seconds(&self, now: std::time::Instant) -> Option<u32> {
+        let remaining = self.deadline?.saturating_duration_since(now);
+        Some(remaining.as_secs() as u32 + u32::from(remaining.subsec_nanos() != 0))
+    }
+
     pub fn expired(&self, now: std::time::Instant) -> bool {
         self.deadline.is_some_and(|end| now >= end)
     }
@@ -64,12 +69,17 @@ fn caffeine_windows_timer_and_reset() {
         for minutes in [30, 60, 120] {
             assert!(guard.set(Some(minutes)));
             let end = guard.deadline.unwrap();
+            assert_eq!(guard.remaining_seconds(end - Duration::from_secs(u64::from(minutes) * 60)),
+                Some(u32::from(minutes) * 60));
+            assert_eq!(guard.remaining_seconds(end - Duration::from_millis(1)), Some(1));
+            assert_eq!(guard.remaining_seconds(end), Some(0));
             assert!(!guard.expired(end - Duration::from_secs(1)));
             assert!(guard.expired(end));
             assert!((end - std::time::Instant::now()).as_secs().abs_diff(u64::from(minutes) * 60) <= 1);
         }
         assert!(guard.set(Some(0)));
         assert!(guard.deadline.is_none());
+        assert_eq!(guard.remaining_seconds(std::time::Instant::now()), None);
         use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
         let flags = ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED;
         // Reapply the same state and inspect the previous flags returned by Windows.
@@ -326,6 +336,34 @@ unsafe fn read_dev_string_prop(
     if s.is_empty() { None } else { Some(s) }
 }
 
+pub(crate) fn app_name(process: String) -> String {
+    let lower = process.to_ascii_lowercase();
+    match lower.strip_suffix(".exe").unwrap_or(&lower) {
+        "msedge" => "Microsoft Edge",
+        "msedgewebview2" => "Edge WebView2",
+        "chrome" => "Google Chrome",
+        "firefox" => "Mozilla Firefox",
+        "brave" => "Brave",
+        "opera" => "Opera",
+        "coccoc" => "Cốc Cốc",
+        "spotify" => "Spotify",
+        "discord" => "Discord",
+        "vlc" => "VLC",
+        "ms-teams" | "msteams" | "microsoftteams" | "teams" => "Microsoft Teams",
+        "wmplayer" => "Media Player",
+        "applemusic" => "Apple Music",
+        _ => return process,
+    }.into()
+}
+
+#[test]
+fn privacy_and_mixer_use_exact_app_names() {
+    assert_eq!(app_name("msedge".into()), "Microsoft Edge");
+    assert_eq!(app_name("CHROME.EXE".into()), "Google Chrome");
+    assert_eq!(app_name("MSTeams".into()), "Microsoft Teams");
+    assert_eq!(app_name("MyEdgePlayer".into()), "MyEdgePlayer");
+}
+
 fn read_privacy_state() -> PrivacyState {
     let mic = find_active_consent_app("microphone");
     let cam = find_active_consent_app("webcam");
@@ -351,7 +389,7 @@ fn find_active_consent_app(kind: &str) -> Option<String> {
                     if let Ok(sub) = np.open_subkey(&app_key) {
                         if is_consent_active(&sub) {
                             let clean = app_key.rsplit('#').next().unwrap_or(&app_key);
-                            return Some(clean.strip_suffix(".exe").unwrap_or(clean).to_string());
+                            return Some(app_name(clean.strip_suffix(".exe").unwrap_or(clean).to_string()));
                         }
                     }
                 }
@@ -359,7 +397,7 @@ fn find_active_consent_app(kind: &str) -> Option<String> {
         } else if let Ok(sub) = root.open_subkey(&name) {
             if is_consent_active(&sub) {
                 let clean = name.split('_').next().unwrap_or(&name);
-                return Some(clean.to_string());
+                return Some(app_name(clean.to_string()));
             }
         }
     }

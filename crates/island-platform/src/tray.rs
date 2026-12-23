@@ -4,7 +4,8 @@ use island_core::{Config, MaterialMode, ShapeMode};
 use island_core::i18n::Locale;
 use tray_icon::menu::{CheckMenuItem, IconMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::menu::accelerator::{Accelerator, Code, Modifiers};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent, TrayIconId};
+use windows::Win32::Foundation::POINT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -63,8 +64,9 @@ impl TrayItems {
             ("tray_palette", OpenPalette, if cfg.alternate_palette { Modifiers::CONTROL | Modifiers::ALT } else { Modifiers::ALT }, Code::Space),
             ("tray_ocr", TriggerOcr, if cfg.alternate_ocr { Modifiers::CONTROL | Modifiers::ALT } else { Modifiers::CONTROL | Modifiers::SHIFT }, Code::KeyO),
         ] {
-            let shortcut = Accelerator::new(Some(mods), code);
-            let item = IconMenuItem::new(locale.t(key), true, action_icon(action), Some(shortcut));
+            let unavailable = if action == OpenPalette { cfg.palette_unavailable } else { cfg.ocr_unavailable };
+            let shortcut = (!unavailable).then(|| Accelerator::new(Some(mods), code));
+            let item = IconMenuItem::new(locale.t(key), true, action_icon(action), shortcut);
             items.actions.push((item.id().clone(), action));
             menu.append(&item)?;
         }
@@ -174,11 +176,46 @@ impl TrayItems {
     }
 }
 
+// The receiver is global. Consume a burst once and anchor at the last release
+// for our icon, so a double click cannot create two DirectComposition windows.
+fn popup_anchor(id: &TrayIconId, events: impl Iterator<Item = TrayIconEvent>) -> Option<POINT> {
+    events.filter_map(|event| match event {
+        TrayIconEvent::Click {
+            id: target, position, button: MouseButton::Left | MouseButton::Right,
+            button_state: MouseButtonState::Up, ..
+        } if &target == id => Some(POINT { x: position.x as i32, y: position.y as i32 }),
+        _ => None,
+    }).last()
+}
+
+#[test]
+fn both_tray_buttons_open_the_same_popup_on_release() {
+    use tray_icon::{Rect, dpi::PhysicalPosition};
+    let icon = TrayIconId::new("pillfer");
+    let click = |button, button_state, x| TrayIconEvent::Click {
+        id: icon.clone(), position: PhysicalPosition::new(x, 1030.),
+        rect: Rect::default(), button, button_state,
+    };
+    for button in [MouseButton::Left, MouseButton::Right] {
+        let down = click(button, MouseButtonState::Down, 12.);
+        let up = click(button, MouseButtonState::Up, -24.);
+        assert!(popup_anchor(&icon, [down].into_iter()).is_none());
+        assert!(popup_anchor(&TrayIconId::new("other"), [up.clone()].into_iter()).is_none());
+        let point = popup_anchor(&icon, [up].into_iter()).unwrap();
+        assert_eq!((point.x, point.y), (-24, 1030));
+    }
+    let release = |button, x| click(button, MouseButtonState::Up, x);
+    let batch = [release(MouseButton::Left, 40.), release(MouseButton::Right, 52.),
+        release(MouseButton::Middle, 64.)];
+    assert_eq!(popup_anchor(&icon, batch.into_iter()).unwrap().x, 52);
+}
+
 impl TrayController {
     pub fn new(cfg: &Config, locale: &Locale, displays: &[Display]) -> Result<Self> {
         let (menu, items) = TrayItems::build(cfg, locale, displays)?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_menu_on_right_click(false)
             .with_tooltip("Pillfer")
             .with_icon(build_pill_icon()?)
@@ -189,6 +226,8 @@ impl TrayController {
     }
 
     pub fn rebuild(&mut self, cfg: &Config, locale: &Locale, displays: &[Display]) -> Result<()> {
+        // A previously presented row may refer to a removed monitor or old DPI.
+        self.close_popup();
         let (menu, items) = TrayItems::build(cfg, locale, displays)?;
         self.tray.set_menu(Some(Box::new(menu)));
         self.items = items;
@@ -240,22 +279,16 @@ impl TrayController {
     pub fn popup_open(&self) -> bool { self.popup.is_some() }
 
     pub fn handle_popup(&mut self, cfg: &Config, locale: &Locale, update: bool, displays: &[Display]) -> Option<TrayAction> {
-        use tray_icon::{TrayIconEvent, MouseButton, MouseButtonState};
-        use windows::Win32::Foundation::POINT;
-        for event in TrayIconEvent::receiver().try_iter().take(64) {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Right, button_state: MouseButtonState::Up, position, ..
-            } = event {
-                let point = POINT { x: position.x as i32, y: position.y as i32 };
-                self.popup = crate::tray_flyout::Popup::new(point, cfg, update).ok();
-                if self.popup.is_none() { self.tray.show_menu(); }
-            }
+        if let Some(point) = popup_anchor(self.tray.id(), TrayIconEvent::receiver().try_iter().take(64)) {
+            self.close_popup();
+            self.popup = crate::tray_flyout::Popup::new(point, cfg, update).ok();
+            if self.popup.is_none() { self.tray.show_menu(); }
         }
         let popup = self.popup.as_mut()?;
-        let action = popup.action.take();
+        let action = popup.take_action();
         // Repaint after the caller applies the action to the configuration.
-        let fallback = action.is_none() && !popup.close && popup.tick(cfg, locale, displays, self.caffeine).is_err();
-        if fallback || popup.close {
+        let fallback = action.is_none() && !popup.closing() && popup.tick(cfg, locale, displays, self.caffeine).is_err();
+        if fallback || popup.closing() {
             self.popup = None;
             if fallback { self.tray.show_menu(); }
         }

@@ -86,12 +86,22 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>,
                             let _ = tx.send(IslandEvent::LookupResult(id, lookup::run(request).await));
                         });
                     }
+                    IslandCommand::SetActivity(ProviderActivity::Mixer) => {
+                        // Refresh on entry without replacing an outstanding drag target.
+                        levels.send_modify(|_| {});
+                    }
                     IslandCommand::SetBrightness(revision, lvl) => {
                         levels.send_replace((revision, lvl));
                     }
-                    IslandCommand::CopyPhoto(frame) => {
-                        let result = clipboard::write_camera_photo(&frame);
-                        let _ = event_tx.send(IslandEvent::ClipboardWritten(result.is_ok()));
+                    IslandCommand::CopyPhoto(photo, reply) => {
+                        use island_core::booth::{FileAction, PhotoCopy};
+                        let result = match photo {
+                            PhotoCopy::Image(frame) => FileAction::from(clipboard::write_camera_photo(&frame).is_ok()),
+                            PhotoCopy::File(photo) => booth::with_saved_photo(&photo, || {
+                                clipboard::write_clipboard_files(&[photo.path.to_string_lossy().into_owned()]).is_ok()
+                            }),
+                        };
+                        let _ = reply.try_send(result);
                     }
                     IslandCommand::CopyImage(image) => {
                         let result = clipboard::write_clipboard_image(&image);
@@ -150,6 +160,9 @@ fn route_commands(
     while let Ok(cmd) = rx.recv() {
         match &cmd {
             IslandCommand::SetActivity(activity) => {
+                if *activity == ProviderActivity::Mixer {
+                    let _ = misc_tx.send(cmd.clone());
+                }
                 let _ = fft_tx.send(*activity == ProviderActivity::Spectrum);
                 let _ = system_tx.send(*activity);
                 let _ = audio_tx.send(cmd);
@@ -161,10 +174,11 @@ fn route_commands(
                 let _ = media_tx.send(cmd);
             }
             IslandCommand::SetAudioOutput(_)
-            | IslandCommand::SetMasterVolume(_)
+            | IslandCommand::SetMasterVolume { .. }
             | IslandCommand::SetMicMuted(_)
             | IslandCommand::ToggleMic
-            | IslandCommand::ToggleMasterMute
+            | IslandCommand::ToggleMasterMute { .. }
+            | IslandCommand::SetAppMute { .. }
             | IslandCommand::SetAppVolume { .. } => {
                 let _ = audio_tx.send(cmd);
             }
@@ -173,7 +187,7 @@ fn route_commands(
             }
             IslandCommand::SetBrightness(..)
             | IslandCommand::CopyImage(_)
-            | IslandCommand::CopyPhoto(_)
+            | IslandCommand::CopyPhoto(..)
             | IslandCommand::Lookup(_, _)
             | IslandCommand::CopyText(_)
             | IslandCommand::CopyFiles(_)

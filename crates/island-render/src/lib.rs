@@ -6,7 +6,7 @@ pub mod ui_pass;
 mod quick_action_tests;
 
 use anyhow::Result;
-use backdrop::{BackdropCaptureThread, BackdropGpuPipeline, SharedBackdropRect, initial_background};
+use backdrop::{BackdropCaptureThread, BackdropGpuPipeline, SharedBackdropRect};
 use dcomp::DCompContext;
 use glass_pass::GlassPass;
 use island_core::{HitZone, OVERSCAN_PX, STAGE_H, STAGE_W};
@@ -200,6 +200,11 @@ impl Renderer {
         accent_strength: f32,
         zones: &mut Vec<HitZone>,
     ) -> Result<bool> {
+        // A retake, disconnect or denied permission can remove the frame
+        // without leaving the camera tab. Don't retain its GPU copy on retry.
+        if snap.booth.frame.is_none() {
+            self.clear_camera();
+        }
         self.prepare_device()?;
         if !self.dcomp.begin_frame()? {
             return Ok(false);
@@ -208,9 +213,7 @@ impl Renderer {
             // Obsidian draws the same shape without sampling the glass textures.
             self.backdrop_gpu = None;
         } else if snap.drop_opacity > 0.01 && self.backdrop_gpu.is_none() {
-            let fallback = initial_background();
-            let gpu = BackdropGpuPipeline::new(&self.dcomp.d3d_device, &fallback)?;
-            self.backdrop_capture.ensure_wallpaper_fallback(fallback);
+            let gpu = BackdropGpuPipeline::new(&self.dcomp.d3d_device, &self.backdrop_capture)?;
             if let Some(geometry) = self.wallpaper_geometry.take() {
                 self.backdrop_capture.load_wallpaper(geometry);
             }
@@ -250,7 +253,11 @@ impl Renderer {
         };
         self.ui_pass
             .render(&self.dcomp.d2d_factory, &self.dcomp.d2d_ctx, &snap_owned, zones)?;
-        self.dcomp.try_present()
+        let presented = self.dcomp.try_present()?;
+        if presented {
+            self.ui_pass.commit_note_line();
+        }
+        Ok(presented)
     }
 }
 

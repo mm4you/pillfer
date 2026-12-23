@@ -28,13 +28,17 @@ fn start_with(
     let (levels, mut pending) = tokio::sync::watch::channel((0, 0));
     rt.spawn(async move {
         use island_core::IslandEvent::BrightnessUpdated;
-        if let Ok(initial) = tokio::task::spawn_blocking(query).await {
-            let _ = events.send(BrightnessUpdated(0, initial));
-        }
+        // Revision zero starts with a read on the first visit to the mixer.
+        // A subsequent visit only reads if the last write was already consumed.
+        let mut handled = 0;
         while pending.changed().await.is_ok() {
             let (revision, target) = *pending.borrow_and_update();
             let next = tokio::time::Instant::now() + std::time::Duration::from_millis(80);
-            if let Ok(result) = tokio::task::spawn_blocking(move || write(target)).await {
+            let refresh = revision == handled;
+            handled = revision;
+            if let Ok(result) = tokio::task::spawn_blocking(move || {
+                if refresh { query() } else { write(target) }
+            }).await {
                 let _ = events.send(BrightnessUpdated(revision, result));
             }
             tokio::time::sleep_until(next).await;
@@ -53,13 +57,18 @@ fn slow_monitor_skips_intermediate_drag_values() {
         BrightnessState { supported: true, level }
     });
     let read = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    levels.send_modify(|_| {});
     assert!(matches!(read(), BrightnessUpdated(0, _)));
     levels.send_replace((1, 80));
     assert!(matches!(read(), BrightnessUpdated(1, _)));
     for id in 2..=1000 {
         levels.send_replace((id, (id % 101) as u8));
     }
+    levels.send_modify(|_| {});
     assert!(matches!(read(), BrightnessUpdated(1000, BrightnessState { level: 91, .. })));
+    levels.send_modify(|_| {});
+    assert!(matches!(read(), BrightnessUpdated(1000, BrightnessState { supported: false, .. })));
 }
 
 pub fn query_brightness() -> BrightnessState {

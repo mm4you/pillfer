@@ -19,7 +19,7 @@ impl UiPass {
             return;
         }
         let mut x = (bounds.left + bounds.right - width) * 0.5;
-        let top = bounds.top + 33.;
+        let top = bounds.top + island_core::quick::HEADER_HEIGHT + 1.;
         let bottom = bounds.bottom - 9.;
         let white = |o| color(1., 1., 1., o * a);
         for &tool in tools {
@@ -35,7 +35,7 @@ impl UiPass {
             };
             let over = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
             let bg = if over {
-                color(0.52, 0.79, 1., 0.21 * a)
+                neutral(0.21 * a)
             } else {
                 white(0.065)
             };
@@ -48,16 +48,16 @@ impl UiPass {
                     (total > 0).then(|| 100. * used as f64 / total as f64)
                 });
                 let rows = [
-                    ("CPU", stats.and_then(|s| s.cpu), color(0.44, 0.81, 1., a)),
-                    ("GPU", stats.and_then(|s| s.gpu), color(0.70, 0.64, 1., a)),
-                    ("RAM", ram, color(0.38, 0.91, 0.73, a)),
+                    (snap.locale.t("cpu_label"), stats.and_then(|s| s.cpu), color(0.44, 0.81, 1., a)),
+                    (snap.locale.t("gpu_label"), stats.and_then(|s| s.gpu), color(0.70, 0.64, 1., a)),
+                    (snap.locale.t("ram_label"), ram, color(0.38, 0.91, 0.73, a)),
                 ];
                 for (i, (name, percent, ink)) in rows.into_iter().enumerate() {
                     let y = (top + bottom) * 0.5 + (i as f32 - 1.) * 15.;
                     let value = percent
                         .filter(|v| v.is_finite())
                         .map(|v| v.clamp(0., 100.).round() as u32);
-                    let label = value.map_or_else(|| "—".to_owned(), |n| format!("{n}%"));
+                    let label = value.map_or("—", |n| snap.locale.percent(n as u8));
                     let rect = D2D_RECT_F {
                         left: left + 9.,
                         top: y - 7.5,
@@ -65,7 +65,7 @@ impl UiPass {
                         bottom: y + 7.5,
                     };
                     draw_text(ctx, name, &self.font_small, rect, white(0.85));
-                    draw_text(ctx, &label, &self.font_small_right, rect, white(1.));
+                    draw_text(ctx, label, &self.font_small_right, rect, white(1.));
                     let start = left + 39.;
                     let end = right - 44.;
                     fill_round_rect(ctx, start, y - 2., end, y + 2., 2., white(0.13));
@@ -95,6 +95,10 @@ impl UiPass {
                     Tool::Clipboard => (
                         &self.tool_icons[1],
                         include_bytes!("../../assets/tool-icons/clipboard.svg"),
+                    ),
+                    Tool::Focus => (
+                        &self.tool_icons[3],
+                        include_bytes!("../../assets/tool-icons/timer.svg"),
                     ),
                     Tool::Settings => (
                         &self.system_icon,
@@ -148,60 +152,38 @@ impl UiPass {
                 bottom: y + 24.,
             };
             let over = zone.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
-            let bg = if selected {
-                color(0.35, 0.71, 1., if over { 0.36 } else { 0.22 } * alpha)
-            } else {
-                white(if over { 0.19 } else { 0.09 })
-            };
-            fill_round_rect(ctx, x, y, x + w, y + 24., 8., bg);
-            draw_text(
-                ctx,
-                label,
-                &self.font_small_center,
-                D2D_RECT_F {
-                    left: x,
-                    top: y,
-                    right: x + w,
-                    bottom: y + 24.,
-                },
-                white(1.),
-            );
+            preferences::surface(ctx, zone, alpha, selected, over);
+            self.action(ctx, snap, zone, if selected { Glyph::Check } else { Glyph::Pin }, label, alpha);
             buttons.push(zone);
         };
-        draw_text(
-            ctx,
-            snap.locale.t("quick_edit"),
-            &self.font_compact_title,
-            D2D_RECT_F {
-                left,
-                top,
-                right: right - 96.,
-                bottom: top + 24.,
-            },
-            white(1.),
-        );
-        button(
-            HitZoneId::QuickEdit,
-            snap.locale.t("settings_back"),
-            right - 88.,
-            top,
-            88.,
-            false,
-        );
+        let back = HitZone {
+            id: HitZoneId::Settings(SettingsPage::Home),
+            left, top, right: left + 85., bottom: top + 25.,
+        };
+        if back.contains(snap.cursor_xy[0], snap.cursor_xy[1]) {
+            preferences::surface(ctx, back, alpha, false, true);
+        }
+        draw_text(ctx, &format!("‹  {}", snap.locale.t("settings_back")), &self.font_small,
+            D2D_RECT_F { left: left + 5., top, right: back.right, bottom: back.bottom },
+            neutral(alpha));
+        zones.push(back);
+        draw_text(ctx, snap.locale.t("quick_edit"), &self.font_tab,
+            D2D_RECT_F { left: back.right, top, right: right - 85., bottom: back.bottom },
+            white(1.));
         let order = pins
             .iter()
             .copied()
             .chain(Tool::ALL.into_iter().filter(|t| !pins.contains(t)));
         for (i, tool) in order.enumerate() {
-            let y = top + 36. + i as f32 * 39.;
+            let y = top + 34. + i as f32 * 33.;
             let pinned = i < pins.len();
             if pinned {
                 let z = HitZone {
                     id: HitZoneId::QuickDrag(tool),
                     left,
-                    top: y - 6.,
+                    top: y - 3.,
                     right: right - 95.,
-                    bottom: y + 30.,
+                    bottom: y + 27.,
                 };
                 let hovered = z.contains(snap.cursor_xy[0], snap.cursor_xy[1]);
                 if hovered || snap.active_drag_id == Some(z.id) {
@@ -227,7 +209,7 @@ impl UiPass {
                         right - 95.,
                         edge + 1.,
                         1.,
-                        color(0.4, 0.8, 1., alpha),
+                        neutral(alpha),
                     );
                 }
                 for dx in [8., 12.] {
@@ -252,7 +234,7 @@ impl UiPass {
             button(
                 HitZoneId::QuickPin(tool),
                 snap.locale
-                    .t(if pinned { "quick_pinned" } else { "quick_pin" }),
+                    .t(if pinned { "note_unpin" } else { "quick_pin" }),
                 right - 88.,
                 y,
                 88.,

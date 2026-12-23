@@ -38,7 +38,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SetCapture, ReleaseCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, GetCapture, SetCapture, ReleaseCapture, MOD_ALT, MOD_CONTROL, MOD_SHIFT, RegisterHotKey, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, UnregisterHotKey, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LBUTTON, VK_MENU, VK_RETURN,
     VK_SPACE, VK_UP,
 };
@@ -57,6 +57,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::w;
 use crate::launch::{Launches, Target};
+use island_core::geometry::SettingsPage;
+use island_core::notification::PHOTO_NOTICE_ID;
 use crate::imports::{Imports, Source};
 
 const HOTKEY_PALETTE_ID: i32 = 1;
@@ -79,7 +81,24 @@ enum KeyAction {
     Escape,
 }
 
+fn editor_key(queue: &mut Vec<KeyAction>, vk: u16, flags: isize, composing: bool) -> bool {
+    if composing { return false; }
+    let action = match vk {
+        k if k == VK_RETURN.0 => KeyAction::Enter,
+        k if k == VK_ESCAPE.0 => KeyAction::Escape,
+        k if k == VK_UP.0 => KeyAction::Up,
+        k if k == VK_DOWN.0 => KeyAction::Down,
+        _ => return false,
+    };
+    // Consume repeats too, so TranslateMessage cannot produce another return.
+    if flags & (1 << 30) == 0 || matches!(action, KeyAction::Up | KeyAction::Down) {
+        queue.push(action);
+    }
+    true
+}
+
 struct WindowBridgeState {
+    clock_changed: bool,
     layout: PillLayout,
     hit_visible: bool,
     dpi_scale: f32,
@@ -94,12 +113,13 @@ struct WindowBridgeState {
     pending_clicks: Vec<(f32, f32)>,
     pending_drag_pos: Option<(f32, f32)>,
     mouse_down: bool,
+    selecting_text: bool,
     over_interactive_widget: bool,
-    pending_wheel_steps: i32,
-    wheel_remainder: i32,
+    pending_wheel: Vec<([f32; 2], i16)>,
     pending_reposition: bool,
     session: crate::session::Session,
     keyboard_capture_active: bool,
+    return_focus: crate::navigation::ReturnFocus,
     text_targets: Vec<HitZone>,
     edit_changed: bool,
     high_surrogate: Option<u16>,
@@ -135,15 +155,17 @@ impl WindowBridgeState {
             last_cursor_sample: (STAGE_W * 0.5, 24.0, Instant::now()),
             cursor_speed_px_s: 0.0,
             drag_vel_x: 0.0,
+            clock_changed: false,
             pending_clicks: Vec::new(),
             pending_drag_pos: None,
             mouse_down: false,
+            selecting_text: false,
             over_interactive_widget: false,
-            pending_wheel_steps: 0,
-            wheel_remainder: 0,
+            pending_wheel: Vec::new(),
             pending_reposition: false,
             session: Default::default(),
             keyboard_capture_active: false,
+            return_focus: Default::default(),
             text_targets: Vec::new(),
             edit_changed: false,
             high_surrogate: None,
@@ -234,8 +256,8 @@ pub fn run_island_loop(
             tracing::warn!("OLE unavailable, using WM_DROPFILES");
             DragAcceptFiles(hwnd, true);
         }
-        register_action(hwnd, true, config.alternate_palette);
-        register_action(hwnd, false, config.alternate_ocr);
+        config.palette_unavailable = !register_action(hwnd, true, config.alternate_palette);
+        config.ocr_unavailable = !register_action(hwnd, false, config.alternate_ocr);
         if config.notes_hotkey && !set_shortcut(hwnd, HOTKEY_NOTES_ID, b'N', true) {
             config.notes_hotkey = false;
             tracing::warn!("Ctrl+Shift+N unavailable");
@@ -278,7 +300,8 @@ pub fn run_island_loop(
     }
     let mut tray = TrayController::new(&config, &locale, &displays)?;
     let mut slider_motion = island_core::spring::SliderMotion::default();
-    let mut active_drag_zone: Option<HitZone> = None;
+    let mut wheel = Wheel::default();
+    let mut active_drag_zone: Option<SliderDrag> = None;
 
     // Application state (env overrides let preview captures inspect Expanded/Notch/Tools without mutating config)
     let start_tools = std::env::var("PILLFER_START_TOOLS").ok().as_deref() == Some("1");
@@ -313,14 +336,15 @@ pub fn run_island_loop(
     let mut clips_page = ToolPage::default();
     let mut media = MediaState::default();
     let mut audio = AudioState::default();
+    let mut audio_route = 0;
+    let mut presented_route = 0;
     let mut outputs = island_core::audio_output::OutputPanel::default();
     let mut mic_muted = None;
     let mut caffeine = island_providers::system::Caffeine::default();
+    let mut displayed_awake_seconds = None;
     let mut privacy = PrivacyState::default();
     let mut battery = BatteryState::default();
-    let mut idle_time = String::new();
-    let mut idle_date = String::new();
-    let mut last_clock_read = None;
+    let mut clock = IdleClock::default();
     let mut brightness = BrightnessState::default();
     let mut brightness_revision = 0u64;
     let mut agents = AgentState::default();
@@ -351,9 +375,23 @@ pub fn run_island_loop(
         selected: 0,
     };
     let mut launches = Launches::default();
-    let mut toast: Option<ToastState> = None;
+    let mut messages = island_core::feedback::Feedback::default();
+    if config.palette_unavailable || config.ocr_unavailable {
+        let keys = match (config.palette_unavailable, config.ocr_unavailable) {
+            (true, true) => format!("{} · {}", config.palette_keys(), config.ocr_keys()),
+            (true, false) => config.palette_keys().into(),
+            _ => config.ocr_keys().into(),
+        };
+        messages.push(ToastState {
+            error: true, title: locale.t("key_unavailable").into(),
+            body: keys, remaining_sec: 4.,
+        });
+    }
+    let mut toast_elapsed = 0.;
     let mut copy_feedback = None;
     let mut pressed_zone = None;
+    let mut transition_click = None;
+    let mut suppress_release = false;
     let mut hit_zones: Vec<HitZone> = Vec::with_capacity(32);
     let (ocr_tx, ocr_rx) = crossbeam_channel::unbounded::<(i32, i32, i32, i32)>();
     let (file_pick_tx, file_pick_rx) = crossbeam_channel::unbounded::<Vec<String>>();
@@ -400,8 +438,7 @@ pub fn run_island_loop(
     let mut shelf_zip_busy = false;
     let mut image_busy = false;
     let mut export_feedback = None;
-    let mut settings = false;
-    let mut quick_edit = false;
+    let mut settings = SettingsPage::Home;
     let mut quick_hover = island_core::quick::Hover::default();
     let mut quick_monitor: Option<island_providers::hardware::Monitor> = None;
     let mut shortcut_error = false;
@@ -422,6 +459,7 @@ pub fn run_island_loop(
     let mut last_timer_tick = last_frame;
     let mut last_pointer = None;
     let mut last_feedback = (false, false, false);
+    let mut presented_notice = None;
     let mut frame_zones = Vec::with_capacity(32);
     let mut latest = Vec::with_capacity(5);
     let mut fullscreen = FullscreenProbe::start(hwnd);
@@ -439,6 +477,7 @@ pub fn run_island_loop(
     let mut max_render_us = 0u64;
     let mut presentations = 0u32;
     let mut trace_state = None;
+    let mut trace_view = None;
     let mut capture_start = 0u32;
     let mut dropped = 0u32;
     let mut failed = 0u32;
@@ -453,6 +492,7 @@ pub fn run_island_loop(
     let mut last_fg_check = None::<Instant>;
     let mut window_under_top = false;
     let animation_timer = AnimationTimer::new();
+    let mut navigation = island_core::navigation::Navigation::default();
 
     tracing::info!("Pillfer overlay loop running (DPI scale: {dpi_scale:.2})");
 
@@ -461,6 +501,15 @@ pub fn run_island_loop(
         progress.mark(Step::Messages);
         // 1. Pump Win32 messages
         let mut note_activity = false;
+        let old_focus = navigation.0;
+        let mut keyboard_button = None;
+        let mut key_adjustments = Vec::new();
+        let mut dismiss = false;
+        if navigation.0.is_some() && (navigation.selected(&hit_zones).is_none()
+            || unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } != hwnd)
+        {
+            navigation.0 = None;
+        }
         let mut msg = MSG::default();
         // Service input and background updates fairly even when either queue floods.
         for _ in 0..128 {
@@ -481,23 +530,56 @@ pub fn run_island_loop(
                 break 'main_loop;
             }
             if tray.input(&msg, &config) { continue; }
+            if matches!(msg.message, WM_LBUTTONDOWN | WM_HOTKEY | WM_MOUSEWHEEL) {
+                navigation.0 = None;
+                keyboard_button = None;
+            }
+            if msg.message == WM_KEYDOWN && (msg.hwnd == hwnd || msg.hwnd == note_input.hwnd)
+                && mode == IslandMode::Expanded && !note_input.ime.composing.get()
+                && !bridge.mouse_down && !is_parked
+            {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT, VK_TAB};
+                let key = msg.wParam.0 as u16;
+                let repeated = msg.lParam.0 & (1 << 30) != 0;
+                if key == VK_TAB.0 {
+                    let reverse = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    navigation.advance(&hit_zones, reverse, note_input.active);
+                    if navigation.0 == Some(HitZoneId::NoteInput) && note_input.active {
+                        navigation.0 = None;
+                        note_input.focus();
+                    }
+                    continue;
+                }
+                if key == VK_ESCAPE.0 && !note_input.active {
+                    if !repeated { dismiss = true; }
+                    continue;
+                }
+                if tab == ExpandedTab::AudioMixer
+                    && let Some((target, steps)) = mixer_key(navigation.0, key)
+                {
+                    key_adjustments.push((target, steps));
+                    continue;
+                }
+                if navigation.0.is_some() && (key == VK_RETURN.0 || key == VK_SPACE.0) {
+                    if !repeated {
+                        keyboard_button = navigation.selected(&hit_zones);
+                    }
+                    continue;
+                }
+                if key != VK_SHIFT.0 {
+                    navigation.0 = None;
+                }
+            }
             if note_input.active && msg.hwnd == note_input.hwnd {
                 if matches!(msg.message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
                     note_input.ime.finish(note_input.hwnd);
                 }
                 note_input.route_pointer(&mut msg);
                 note_activity |= msg.hwnd == note_input.hwnd;
-                if msg.message == WM_KEYDOWN && !note_input.ime.composing.get() {
-                    let key = msg.wParam.0 as u16;
-                    let action = if key == VK_RETURN.0 { Some(KeyAction::Enter) }
-                        else if key == VK_ESCAPE.0 { Some(KeyAction::Escape) }
-                        else if key == VK_UP.0 { Some(KeyAction::Up) }
-                        else if key == VK_DOWN.0 { Some(KeyAction::Down) }
-                        else { None };
-                    if let Some(action) = action {
-                        bridge.pending_keys.push(action);
-                        continue;
-                    }
+                if msg.message == WM_KEYDOWN && editor_key(&mut bridge.pending_keys,
+                    msg.wParam.0 as u16, msg.lParam.0, note_input.ime.composing.get())
+                {
+                    continue;
                 }
             }
             unsafe {
@@ -506,22 +588,31 @@ pub fn run_island_loop(
             }
         }
 
-        if bridge.session.take_interruption() {
+        let interrupted = bridge.session.take_interruption();
+        if interrupted {
+            bridge.return_focus = Default::default();
+            navigation.0 = None;
+            keyboard_button = None;
+            dismiss = false;
             // Do not resume a camera or file server automatically on unlock.
             sharing = None;
             share_pending = None;
             launches.forget(|_| true);
-            booth.close();
+            booth.interrupt();
             renderer.clear_camera();
             renderer.update_capture(false, false);
             tray.close_popup();
             banner = Banner::default();
-            toast = None;
-            last_vol_hud_at = None;
+            messages = Default::default();
+            transition_click = None;
+            suppress_release = false;
             shelf_drag = None;
             active_drag_zone = None;
             pressed_zone = None;
+            bridge.pending_wheel.clear();
+            wheel = Wheel::default();
             bridge.pending_clicks.clear();
+            bridge.pending_keys.clear();
             bridge.pending_hotkeys.clear();
             bridge.pending_drag_pos = None;
             bridge.press_origin = None;
@@ -545,32 +636,49 @@ pub fn run_island_loop(
             note_input.preview = note_input.ime.preview.take();
         }
         let changed = std::mem::take(&mut bridge.edit_changed);
-        let request_note_focus = !bridge.pending_clicks.is_empty()
+        let mut request_note_focus = !bridge.pending_clicks.is_empty()
             || bridge.pending_hotkeys.contains(&HOTKEY_NOTES_ID);
         let input_changed = (changed || note_activity || ime_changed) && if editing_palette {
             let before = palette.query.clone();
             let changed = note_input.pull(&mut palette.query);
             if before != palette.query {
-                palette.results = palette_index.search(&palette.query, &locale);
-                palette.selected = 0;
+                palette.refresh(&palette_index, &locale);
             }
             changed
         } else {
             note_input.pull(&mut notes)
         };
-        let mut dirty = input_changed
+        let mut dirty = input_changed || old_focus != navigation.0 || keyboard_button.is_some() || dismiss
+            || !key_adjustments.is_empty()
             || ime_changed
             || bridge.pending_reposition
             || !bridge.pending_clicks.is_empty()
             || !bridge.pending_keys.is_empty()
             || !bridge.pending_hotkeys.is_empty()
-            || bridge.pending_wheel_steps != 0
+            || !bridge.pending_wheel.is_empty()
             || bridge.pending_drag_pos.is_some()
             || active_drag_zone.is_some();
-        launches.poll(|target, ok| {
+        launches.poll(|target, outcome| {
+            use island_core::booth::FileAction;
+            let ok = outcome == FileAction::Done;
             match target {
-                Target::Photo(path) if booth.saved_path() == Some(path.as_path()) => {
-                    booth.view.open_failed = !ok;
+                Target::Photo(path) if booth.saved_photo() == Some(path) => {
+                    if outcome == FileAction::Missing {
+                        booth.photo_missing();
+                    } else {
+                        booth.view.open_failed = !ok;
+                    }
+                    dirty = true;
+                }
+                Target::Photo(path) if !ok && booth.hidden_photo() == Some(path) => {
+                    let key = if outcome == FileAction::Missing {
+                        booth.view.saved = None;
+                        "photo_missing"
+                    } else { "photo_open_failed" };
+                    messages.push(ToastState {
+                        error: true, title: locale.t("camera").into(),
+                        body: locale.t(key).into(), remaining_sec: 3.,
+                    });
                     dirty = true;
                 }
                 Target::Photo(_) => {}
@@ -580,9 +688,10 @@ pub fn run_island_loop(
                         Target::Notification { app, .. } => (app.clone(), "notice_launch_failed"),
                         _ => ("Pillfer".into(), "shell_open_failed"),
                     };
-                    toast = Some(ToastState {
+                    messages.push(ToastState {
+                        error: true,
                         title, body: locale.t(key).into(),
-                        until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
+                        remaining_sec: 4.0,
                     });
                     dirty = true;
                 }
@@ -590,14 +699,16 @@ pub fn run_island_loop(
             }
         });
         let mut refreshed_outputs = None;
+        let mut refreshed_sessions = None;
         // Use wall time for the timer, not the animation step (capped at 50 ms).
         let tick = Instant::now();
         let previous_secs = pomodoro.remaining_secs;
         if pomodoro.tick(tick.duration_since(last_timer_tick).as_secs_f32()) {
-            toast = Some(ToastState {
+            messages.push(ToastState {
+                error: false,
                 title: locale.t("focus_done").into(),
                 body: locale.format("completed", &[("mins", &config.pomodoro_minutes.to_string())]),
-                until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
+                remaining_sec: 4.0,
             });
         }
 
@@ -620,10 +731,11 @@ pub fn run_island_loop(
         snapshots.take_into(&mut latest);
         for ev in latest.drain(..).chain(event_rx.try_iter().take(128)) {
             dirty |= match &ev {
-                IslandEvent::SpectrumUpdated(_) => media_motion(mode, tab, media.playing),
-                IslandEvent::AudioSessionsUpdated(_) => {
-                    mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer
-                }
+                // The visible player already schedules continuous frames below.
+                // A late spectrum sample must not wake a static notification.
+                IslandEvent::SpectrumUpdated(_) => false,
+                // Compare rows after resolving the route and drag below.
+                IslandEvent::AudioSessionsUpdated(..) => false,
                 IslandEvent::ClipboardUpdated(_) | IslandEvent::BrightnessUpdated(..) => {
                     mode == IslandMode::Expanded
                 }
@@ -663,17 +775,28 @@ pub fn run_island_loop(
                 IslandEvent::SpectrumUpdated(spec) => {
                     audio.spectrum = spec;
                 }
-                IslandEvent::MasterAudioUpdated { volume, muted, feedback } => {
-                    if feedback {
+                IslandEvent::MasterAudioUpdated { route, volume, muted, feedback } => {
+                    let switched = route != audio_route;
+                    if switched {
+                        audio_route = route;
+                        audio.sessions.clear();
+                        outputs.refresh_apps(0);
+                        last_vol_hud_at = None;
+                        if matches!(wheel.target, WheelTarget::Master | WheelTarget::App(_)) {
+                            wheel = Wheel::default();
+                        }
+                        if matches!(pressed_zone, Some(HitZoneId::MasterMute | HitZoneId::AppMute(_))) {
+                            pressed_zone = None;
+                        }
+                    } else if feedback {
                         last_vol_hud_at = Some(Instant::now());
                     }
-                    audio.master_volume = volume;
+                    if switched || !active_drag_zone.is_some_and(|drag| drag.zone.id == HitZoneId::MasterVolumeBar) {
+                        audio.master_volume = volume;
+                    }
                     audio.master_muted = muted;
                 }
-                IslandEvent::AudioSessionsUpdated(a) => {
-                    // Session snapshots can predate the latest endpoint callback.
-                    audio.sessions = a.sessions;
-                }
+                IslandEvent::AudioSessionsUpdated(route, snapshot) => refreshed_sessions = Some((route, snapshot)),
                 IslandEvent::OutputsUpdated(devices) => refreshed_outputs = Some(devices),
                 IslandEvent::OutputSwitched(result) => {
                     outputs.switching = false;
@@ -682,7 +805,10 @@ pub fn run_island_loop(
                     let title = locale.t(if ok { "audio_changed" } else { "audio_failed" });
                     let until_sec = start_instant.elapsed().as_secs_f32() + 2.6;
                     outputs.feedback = Some((ok, format!("{title} · {body}"), until_sec));
-                    toast = Some(ToastState { title: title.into(), body, until_sec });
+                    if !(mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer) {
+                        messages.push(ToastState {
+                            error: !ok, title: title.into(), body, remaining_sec: 2.6 });
+                    }
                 }
                 IslandEvent::MicUpdated { muted, feedback } => {
                     mic_muted = muted;
@@ -692,10 +818,11 @@ pub fn run_island_loop(
                             Some(false) => "mic_on",
                             None => "mic_error",
                         };
-                        toast = Some(ToastState {
+                        messages.push(ToastState {
+                            error: muted.is_none(),
                             title: locale.t(key).into(),
                             body: locale.t("default_mic").into(),
-                            until_sec: start_instant.elapsed().as_secs_f32() + 2.0,
+                            remaining_sec: 2.0,
                         });
                     }
                 }
@@ -727,10 +854,11 @@ pub fn run_island_loop(
                         Err(()) => Some("startup_error"),
                     };
                     if let Some(key) = failure {
-                        toast = Some(ToastState {
+                        messages.push(ToastState {
+                            error: true,
                             title: locale.t("tray_start").into(),
                             body: locale.t(key).into(),
-                            until_sec: start_instant.elapsed().as_secs_f32() + 3.0,
+                            remaining_sec: 3.0,
                         });
                     }
                     tray.sync_labels(&config, &displays);
@@ -738,16 +866,20 @@ pub fn run_island_loop(
                 IslandEvent::ClipboardWritten(ok) => {
                     let now = start_instant.elapsed().as_secs_f32();
                     copy_feedback = Some((ok, now + 1.8));
-                    toast = Some(ToastState {
-                        title: locale.t(if ok { "copied" } else { "copy_error" }).into(),
-                        body: locale.t(if ok { "paste_hint" } else { "retry" }).into(),
-                        until_sec: now + 1.8,
-                    });
+                    if !(mode == IslandMode::Expanded && tab == ExpandedTab::Tools && matches!(tools_sub, ToolsSubTab::Shelf | ToolsSubTab::Clips | ToolsSubTab::Notes)) {
+                        messages.push(ToastState {
+                            error: !ok,
+                            title: locale.t(if ok { "copied" } else { "copy_error" }).into(),
+                            body: locale.t(if ok { "paste_hint" } else { "retry" }).into(),
+                            remaining_sec: 1.8,
+                        });
+                    }
                 }
                 IslandEvent::ImageExported(result) => {
                     image_busy = false;
                     export_feedback = Some((if result.is_ok() { "image_saved" } else { "image_failed" },
                         start_instant.elapsed().as_secs_f32() + 3.));
+                    let failed = result.is_err();
                     let (title, body) = match result {
                         Ok(path) => {
                             imports.submit(&mut shelf, Source::Export, vec![path.to_string_lossy().into_owned()]);
@@ -755,16 +887,20 @@ pub fn run_island_loop(
                         }
                         Err(()) => (locale.t("image_failed"), locale.t("retry").into()),
                     };
-                    toast = Some(ToastState {
-                        title: title.into(),
-                        body,
-                        until_sec: start_instant.elapsed().as_secs_f32() + 3.,
-                    });
+                    if !(mode == IslandMode::Expanded && tab == ExpandedTab::Tools && tools_sub == ToolsSubTab::Shelf) {
+                        messages.push(ToastState {
+                            error: failed,
+                            title: title.into(),
+                            body,
+                            remaining_sec: 3.,
+                        });
+                    }
                 }
                 IslandEvent::ShelfArchiveFinished(result) => {
                     shelf_zip_busy = false;
                     export_feedback = Some((if result.is_ok() { "shelf_zip_done" } else { "shelf_zip_failed" },
                         start_instant.elapsed().as_secs_f32() + 4.));
+                    let failed = result.is_err();
                     let (title, body) = match result {
                         Ok(path) => {
                             imports.submit(&mut shelf, Source::Export, vec![path.to_string_lossy().into_owned()]);
@@ -772,18 +908,34 @@ pub fn run_island_loop(
                         }
                         Err(()) => (locale.t("shelf_zip_failed"), locale.t("retry").into()),
                     };
-                    toast = Some(ToastState {
-                        title: title.into(),
-                        body,
-                        until_sec: start_instant.elapsed().as_secs_f32() + 4.0,
+                    if !(mode == IslandMode::Expanded && tab == ExpandedTab::Tools && tools_sub == ToolsSubTab::Shelf) {
+                        messages.push(ToastState {
+                            error: failed,
+                            title: title.into(),
+                            body,
+                            remaining_sec: 4.0,
+                        });
+                    }
+                }
+                IslandEvent::OcrCompleted(outcome) => {
+                    use island_core::bus::OcrOutcome::*;
+                    let (body, error) = match outcome {
+                        Empty => (locale.t("ocr_empty").into(), false),
+                        Copied(lines) => (locale.format("ocr_copied", &[("count", &lines.to_string())]), false),
+                        CopyFailed => (locale.t("ocr_copy_failed").into(), true),
+                        ScanFailed => (locale.t("ocr_failed").into(), true),
+                    };
+                    messages.push(ToastState {
+                        title: locale.t("ocr").into(), body, error, remaining_sec: 4.,
                     });
                 }
-                IslandEvent::OcrCompleted(_txt) => {}
-                IslandEvent::Toast { title, body } => {
-                    toast = Some(ToastState {
-                        title,
-                        body,
-                        until_sec: start_instant.elapsed().as_secs_f32() + 3.0,
+                IslandEvent::AgentCompleted { kind, workspace } => {
+                    if !config.agent_enabled { continue; }
+                    messages.push(ToastState {
+                        error: false,
+                        title: locale.format("agent_completed", &[("name", kind.label())]),
+                        body: workspace,
+                        remaining_sec: 3.0,
                     });
                 }
                 IslandEvent::AgentsUpdated(s) => {
@@ -846,10 +998,11 @@ pub fn run_island_loop(
                 mode = IslandMode::Expanded;
                 tab = ExpandedTab::Tools;
                 tools_sub = ToolsSubTab::Shelf;
-                toast = Some(ToastState {
+                messages.push(ToastState {
+                    error: false,
                     title: locale.t("shelf").into(),
                     body: locale.format("stashed", &[("count", &added.to_string())]),
-                    until_sec: start_instant.elapsed().as_secs_f32() + 2.8,
+                    remaining_sec: 2.8,
                 });
             }
         });
@@ -858,27 +1011,30 @@ pub fn run_island_loop(
             shelf.selected.clear();
         }
         if !all_new_files.is_empty() && !imports.submit(&mut shelf, Source::Drop(origin), all_new_files) {
-            toast = Some(ToastState {
+            messages.push(ToastState {
+                error: false,
                 title: locale.t("shelf").into(),
                 body: locale.t("shelf_busy").into(),
-                until_sec: start_instant.elapsed().as_secs_f32() + 3.,
+                remaining_sec: 3.,
             });
             dirty = true;
         }
         for hk in bridge.pending_hotkeys.drain(..) {
             match hk {
                 HOTKEY_PALETTE_ID | ALT_PALETTE_ID => {
+                    bridge.return_focus.remember(hwnd);
                     mode = IslandMode::Expanded;
                     tab = ExpandedTab::Tools;
                     tools_sub = ToolsSubTab::Palette;
-                    palette.query.clear();
-                    palette.results = palette_index.search("", &locale);
-                    palette.selected = 0;
+                    palette.reopen(&palette_index, &locale);
+                    bridge.pending_keys.clear();
+                    request_note_focus = true;
                     unsafe {
                         let _ = SetForegroundWindow(hwnd);
                     }
                 }
                 HOTKEY_NOTES_ID => {
+                    bridge.return_focus.remember(hwnd);
                     mode = IslandMode::Expanded;
                     tab = ExpandedTab::Tools;
                     tools_sub = ToolsSubTab::Notes;
@@ -893,9 +1049,10 @@ pub fn run_island_loop(
                         Some((false, name)) => ("window_unpinned", name),
                         None => ("window_pin_failed", locale.t("retry").into()),
                     };
-                    toast = Some(ToastState {
+                    messages.push(ToastState {
+                        error: title == "window_pin_failed",
                         title: locale.t(title).into(), body,
-                        until_sec: start_instant.elapsed().as_secs_f32() + 2.5,
+                        remaining_sec: 2.5,
                     });
                 }
                 HOTKEY_OCR_ID | ALT_OCR_ID => {
@@ -929,7 +1086,11 @@ pub fn run_island_loop(
                     Err(error) => {
                         tracing::warn!("Install update failed: {error:#}");
                         if !is_parked {
-                            update_banner.push(update_notice(locale.t("update_install_failed").into(), locale.t("update_open_releases")));
+                            update_banner.dismiss(UPDATE_NOTICE_ID);
+                            messages.push(ToastState {
+                                error: true, title: locale.t("update_install_failed").into(),
+                                body: locale.t("update_open_releases").into(), remaining_sec: 7.,
+                            });
                             dirty = true;
                         }
                     }
@@ -983,7 +1144,12 @@ pub fn run_island_loop(
                 Err(error) => {
                     tracing::warn!("Update check failed: {error}");
                     if !manual { continue; }
-                    (locale.t("update_check_failed").into(), String::new())
+                    update_banner.dismiss(UPDATE_NOTICE_ID);
+                    messages.push(ToastState {
+                        error: true, title: "Pillfer".into(),
+                        body: locale.t("update_check_failed").into(), remaining_sec: 4.,
+                    });
+                    continue;
                 }
             };
             update_banner.push(update_notice(title, &body));
@@ -995,12 +1161,13 @@ pub fn run_island_loop(
             dirty = true;
             match action {
                 TrayAction::OpenPalette => {
+                    bridge.return_focus.remember(hwnd);
                     mode = IslandMode::Expanded;
                     tab = ExpandedTab::Tools;
                     tools_sub = ToolsSubTab::Palette;
-                    palette.query.clear();
-                    palette.results = palette_index.search("", &locale);
-                    palette.selected = 0;
+                    palette.reopen(&palette_index, &locale);
+                    bridge.pending_keys.clear();
+                    request_note_focus = true;
                     unsafe {
                         let _ = SetForegroundWindow(hwnd);
                     }
@@ -1084,10 +1251,11 @@ pub fn run_island_loop(
                         *option = !*option;
                         let _ = config.save();
                     } else {
-                        toast = Some(ToastState {
+                        messages.push(ToastState {
+                            error: true,
                             title: locale.t("key_unavailable").into(),
                             body: format!("Ctrl+Shift+{}", key as char),
-                            until_sec: start_instant.elapsed().as_secs_f32() + 3.0,
+                            remaining_sec: 3.0,
                         });
                     }
                     let _ = tray.rebuild(&config, &locale, &displays);
@@ -1170,9 +1338,9 @@ pub fn run_island_loop(
                     }
                     Update::Denied => access_error = Some("notice_permission"),
                     Update::Unavailable => access_error = Some("notice_package"),
-                    Update::Show(notice) if !is_parked => banner.push(notice),
+                    Update::Show(notice) if !is_parked && notice.id != PHOTO_NOTICE_ID => banner.push(notice),
                     Update::Show(_) => {}
-                    Update::Removed(id) => { banner.dismiss(id); }
+                    Update::Removed(id) => { if id != PHOTO_NOTICE_ID { banner.dismiss(id); } }
                 }
             }
         }
@@ -1182,10 +1350,11 @@ pub fn run_island_loop(
             config.live_notifications = false;
             let _ = config.save();
             tray.sync_labels(&config, &displays);
-            toast = Some(ToastState {
+            messages.push(ToastState {
+                error: true,
                 title: locale.t("notices").into(),
                 body: locale.t(key).into(),
-                until_sec: start_instant.elapsed().as_secs_f32() + 7.0,
+                remaining_sec: 7.0,
             });
         }
 
@@ -1201,7 +1370,7 @@ pub fn run_island_loop(
             }
         } else if select_display.is_none() && config.follow_mouse_monitor && displays.len() > 1 {
             // Keep the current hit target stable while dragging inside the island.
-            let target = if bridge.mouse_down { None } else { monitors::cursor(&displays) };
+            let target = if bridge.mouse_down || active_drag_zone.is_some() { None } else { monitors::cursor(&displays) };
             select_display = follow.poll(current_display, target, Instant::now());
         }
         if let Some(index) = select_display {
@@ -1209,6 +1378,15 @@ pub fn run_island_loop(
             let moved = mon_rect != display.rect;
             current_display = index;
             if moved || refresh {
+                // Pending coordinates and the captured track belong to the old DPI.
+                active_drag_zone = None;
+                pressed_zone = None;
+                bridge.press_origin = None;
+                bridge.pending_clicks.clear();
+                bridge.pending_drag_pos = None;
+                bridge.pending_wheel.clear();
+                bridge.mouse_down = false;
+                wheel = Wheel::default();
                 mon_rect = display.rect;
                 let predicted = display.scale();
                 position_stage(hwnd, display, predicted)?;
@@ -1232,32 +1410,96 @@ pub fn run_island_loop(
             }
         }
 
-        // Scrolling a tool should never change the system volume.
-        if bridge.pending_wheel_steps != 0 {
-            let steps = std::mem::take(&mut bridge.pending_wheel_steps);
-            if mode == IslandMode::Expanded && tab == ExpandedTab::Tools {
-                match tools_sub {
+        if mode != IslandMode::Expanded || tab != ExpandedTab::AudioMixer || dismiss
+            || is_parked || interrupted || drop_ready || refresh
+        {
+            key_adjustments.clear();
+        }
+        // The snapshot mailbox can reorder the newest session and master
+        // readings. Only reconcile rows once both have been consumed.
+        if let Some((route, snapshot)) = refreshed_sessions
+            && reconcile_sessions(&mut audio, audio_route, route, snapshot,
+                active_drag_zone.filter(|_| presented_route == audio_route))
+        {
+            outputs.refresh_apps(audio.sessions.len());
+            dirty |= mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer;
+        }
+        let can_adjust = audio_control_ready(audio_route, presented_route, outputs.switching);
+        let scrolls = bridge.pending_wheel.drain(..).map(|(point, delta)| {
+            (wheel_target(mode, tab, tools_sub, &hit_zones, point), delta, false)
+        });
+        for (target, delta, keyboard) in scrolls.chain(key_adjustments.into_iter().map(|(t, d)| (t, d, true))) {
+            if active_drag_zone.is_some() || bridge.mouse_down
+                || (!can_adjust && matches!(target, WheelTarget::Master | WheelTarget::App(_))) {
+                wheel = Wheel::default();
+                continue;
+            }
+            let steps = if keyboard {
+                wheel = Wheel::default();
+                i32::from(delta)
+            } else {
+                wheel.steps(target, delta)
+            };
+            if steps == 0 { continue; }
+            match target {
+                WheelTarget::Tool(tool) => match tool {
                     ToolsSubTab::Notes => notes.page.advance(-steps, notes.rows.len()),
                     ToolsSubTab::Shelf => shelf_page.advance(-steps, shelf.items.len()),
                     ToolsSubTab::Clips => clips_page.advance(-steps, clips.len()),
-                    ToolsSubTab::Palette => {
-                        palette.selected = palette.selected.saturating_add_signed(-steps as isize)
-                            .min(palette.results.len().saturating_sub(1));
-                    }
+                    ToolsSubTab::Palette => palette.move_selection(-(steps as isize)),
                     ToolsSubTab::Focus | ToolsSubTab::Camera => {}
+                },
+                WheelTarget::Master => {
+                    audio.master_volume = (audio.master_volume + steps as f32 * 0.05).clamp(0., 1.);
+                    let _ = cmd_tx.send(IslandCommand::SetMasterVolume { route: audio_route, volume: audio.master_volume });
+                    last_vol_hud_at = Some(Instant::now());
                 }
-            } else {
-                let next_vol = (audio.master_volume + steps as f32 * 0.05).clamp(0.0, 1.0);
-                audio.master_volume = next_vol;
-                let _ = cmd_tx.send(IslandCommand::SetMasterVolume(next_vol));
-                last_vol_hud_at = Some(Instant::now());
+                WheelTarget::App(pid) => {
+                    if let Some(app) = audio.sessions.iter_mut().find(|app| app.pid == pid) {
+                        app.volume = (app.volume + steps as f32 * 0.05).clamp(0., 1.);
+                        let _ = cmd_tx.send(IslandCommand::SetAppVolume { route: audio_route, pid, volume: app.volume });
+                    }
+                }
+                WheelTarget::Brightness if brightness.supported => {
+                    let level = (i32::from(brightness.level) + steps * 5).clamp(0, 100) as u8;
+                    if let Some(cmd) = request_brightness(&mut brightness, &mut brightness_revision, level) {
+                        let _ = cmd_tx.send(cmd);
+                    }
+                }
+                _ => {}
             }
         }
 
         progress.mark(Step::Controls);
+        if note_anchor.is_some() && !bridge.selecting_text && bridge.pending_clicks.is_empty() {
+            note_anchor = None;
+            pressed_zone = None;
+        }
         // 6. Handle live slider drag-scrubbing and Clicks on HitZones
         if let Some((x, y)) = bridge.press_origin.take() {
-            pressed_zone = hit_zones.iter().rev().find(|z| z.contains(x, y)).map(|z| z.id);
+            let origin = hit_zones.iter().rev().find(|z| z.contains(x, y)).copied();
+            pressed_zone = origin.map(|z| z.id);
+            // A shortcut can turn into an unrelated button or slider while
+            // the second press of a double-click is already on its way.
+            suppress_release = false;
+            if let Some((when, point, previous)) = transition_click.take()
+                && pressed_zone.is_some_and(|next| changed_click_action(previous, next))
+            {
+                use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+                };
+                let (delay, bounds) = unsafe {
+                    (GetDoubleClickTime(), [GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)])
+                };
+                if repeated_click(Instant::now().saturating_duration_since(when),
+                    point, [x, y], bridge.dpi_scale, delay, bounds)
+                {
+                    suppress_release = true;
+                    pressed_zone = None;
+                }
+            }
+            active_drag_zone = origin.filter(|_| !suppress_release).and_then(SliderDrag::begin);
             note_anchor = None;
             if pressed_zone == Some(HitZoneId::NoteInput) && note_input.active {
                 note_input.focus();
@@ -1301,49 +1543,39 @@ pub fn run_island_loop(
         } else if !bridge.mouse_down {
             shelf_drag = None;
         }
-        if !bridge.mouse_down {
-            if active_drag_zone.is_some_and(|zone| matches!(zone.id, HitZoneId::WidthBar | HitZoneId::RefractionBar)) {
-                let _ = config.save();
-            }
-            active_drag_zone = None;
-        }
         if let Some(anchor) = note_anchor {
             if let Some((x, _)) = bridge.pending_drag_pos.take() {
                 note_input.select(anchor, renderer.note_position(x), if editing_palette { &mut palette.query } else { &mut notes });
             }
         }
-        if let Some((dx, _)) = bridge.pending_drag_pos.take() {
-            if active_drag_zone.is_none() {
-                active_drag_zone = hit_zones
-                    .iter()
-                    .rev()
-                    .find(|z| {
-                        matches!(
-                            z.id,
-                            HitZoneId::MediaSeekBar
-                                | HitZoneId::MasterVolumeBar
-                                | HitZoneId::WidthBar | HitZoneId::RefractionBar
-                                | HitZoneId::BrightnessBar
-                                | HitZoneId::AppVolumeBar(_)
-                        ) && Some(z.id) == pressed_zone
-                    })
-                    .copied();
-            }
-            if let Some(dz) = active_drag_zone {
-                let frac = ((dx - dz.left) / (dz.right - dz.left).max(1.0)).clamp(0.0, 1.0);
-                match dz.id {
+        let motion = bridge.pending_drag_pos.take();
+        if let Some(drag) = active_drag_zone.as_mut() {
+            // This overlay is not activated by the press, so Win32 capture
+            // alone cannot guarantee moves or button-up outside its boundary.
+            let release = bridge.pending_clicks.first().copied();
+            let held = release.is_none() && unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } as u16 & 0x8000 != 0;
+            let mut pt = POINT::default();
+            let cursor = if release.is_none() && unsafe { GetCursorPos(&mut pt) }.is_ok() {
+                Some(bridge.screen_to_stage([pt.x, pt.y])[0])
+            } else { None };
+            let id = drag.zone.id;
+            let valid = !bridge.session.inactive() && !is_parked && !drop_ready
+                && mode == IslandMode::Expanded && drag.available(tab, settings == SettingsPage::Appearance, &audio)
+                && (id != HitZoneId::BrightnessBar || brightness.supported)
+                && (can_adjust || !matches!(id, HitZoneId::MasterVolumeBar | HitZoneId::AppVolumeBar(_)));
+            if valid && let Some(frac) = drag.sample(release, cursor, motion) {
+                match id {
                     HitZoneId::WidthBar => config.compact_extra_width = (frac * 80.).round() as u8,
                     HitZoneId::RefractionBar => config.glass_refraction_strength = frac * 2.5,
                     HitZoneId::MediaSeekBar => {
-                        let target_ms = (media.duration_ms as f32 * frac) as i64;
-                        let _ = cmd_tx.send(IslandCommand::MediaSeekMs(target_ms));
+                        let _ = cmd_tx.send(IslandCommand::MediaSeekMs((media.duration_ms as f32 * frac) as i64));
                     }
                     HitZoneId::MasterVolumeBar => {
                         audio.master_volume = frac;
-                        let _ = cmd_tx.send(IslandCommand::SetMasterVolume(frac));
+                        let _ = cmd_tx.send(IslandCommand::SetMasterVolume { route: audio_route, volume: frac });
                     }
                     HitZoneId::BrightnessBar => {
-                        let lvl = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+                        let lvl = (frac * 100.0).round() as u8;
                         if let Some(cmd) = request_brightness(&mut brightness, &mut brightness_revision, lvl) {
                             let _ = cmd_tx.send(cmd);
                         }
@@ -1351,29 +1583,70 @@ pub fn run_island_loop(
                     HitZoneId::AppVolumeBar(pid) => {
                         if let Some(s) = audio.sessions.iter_mut().find(|s| s.pid == pid) {
                             s.volume = frac;
+                            let _ = cmd_tx.send(IslandCommand::SetAppVolume { route: audio_route, pid, volume: frac });
                         }
-                        let _ = cmd_tx.send(IslandCommand::SetAppVolume { pid, volume: frac });
                     }
                     _ => {}
                 }
             }
+            if release.is_some() {
+                bridge.pending_clicks.remove(0);
+            }
+            bridge.mouse_down = held && valid;
+            if !bridge.mouse_down {
+                if matches!(id, HitZoneId::WidthBar | HitZoneId::RefractionBar) {
+                    let _ = config.save();
+                }
+                pressed_zone = None;
+                active_drag_zone = None;
+            }
         }
 
-        let clicks: Vec<(f32, f32)> = bridge.pending_clicks.drain(..).collect();
-        for (cx, cy) in clicks {
-            let pressed = pressed_zone.take();
+        let mut requested_tool = None;
+        if dismiss {
+            keyboard_button = None;
+            if tab == ExpandedTab::System && (settings != SettingsPage::Home || hardware.is_some()) {
+                navigation.0 = Some(if hardware.take().is_some() { HitZoneId::Hardware }
+                    else { HitZoneId::Settings(settings) });
+                settings = SettingsPage::Home;
+                shortcut_error = false;
+            } else {
+                mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+            }
+        }
+        let mut clicks: Vec<_> = bridge.pending_clicks.drain(..).map(|(x,y)| (x,y,None)).collect();
+        if let Some(zone) = keyboard_button.filter(|_| clicks.is_empty() && !drop_ready
+            && !bridge.session.inactive() && mode == IslandMode::Expanded)
+        {
+            clicks.push(((zone.left + zone.right) * 0.5, (zone.top + zone.bottom) * 0.5, Some(zone)));
+            if matches!(zone.id, HitZoneId::NoteInput | HitZoneId::ToolsSubNotes) {
+                navigation.0 = None;
+            }
+            request_note_focus = true;
+        }
+        for (cx, cy, key_zone) in clicks {
+            if key_zone.is_none() && std::mem::take(&mut suppress_release) {
+                continue;
+            }
+            let pressed = key_zone.map(|z| z.id).or_else(|| pressed_zone.take());
             if let Some(anchor) = note_anchor.take() {
                 note_input.select(anchor, renderer.note_position(cx), if editing_palette { &mut palette.query } else { &mut notes });
                 continue;
             }
-            let hit = hit_zones
+            let hit = key_zone.or_else(|| hit_zones
                 .iter()
                 .rev()
                 .find(|z| z.contains(cx, cy))
-                .copied();
+                .copied());
             if let Some(zone) = hit {
                 if !accept_release(pressed, zone.id) {
                     continue;
+                }
+                if key_zone.is_none() && matches!(zone.id,
+                    HitZoneId::Quick(_) | HitZoneId::CameraRecover | HitZoneId::CameraStart | HitZoneId::CameraShutter
+                    | HitZoneId::CameraSave | HitZoneId::CameraOpen | HitZoneId::CameraCopy)
+                {
+                    transition_click = Some((Instant::now(), [cx, cy], zone.id));
                 }
                 match zone.id {
                     HitZoneId::DismissNotification(id) => {
@@ -1386,6 +1659,12 @@ pub fn run_island_loop(
                             if notice.is_pillfer_update() {
                                 mode = IslandMode::Expanded;
                                 tab = ExpandedTab::System;
+                                settings = SettingsPage::Home;
+                                hardware = None;
+                            } else if notice.is_saved_photo() {
+                                if let Some(photo) = booth.hidden_photo() {
+                                    launches.start(Target::Photo(photo.clone()));
+                                }
                             } else if let Some(url) = notice.meeting_url {
                                 launches.open(url);
                             } else if !notice.app_id.is_empty() {
@@ -1408,7 +1687,11 @@ pub fn run_island_loop(
                     HitZoneId::TabTools => tab = ExpandedTab::Tools,
                     HitZoneId::TabMixer => tab = ExpandedTab::AudioMixer,
                     HitZoneId::TabAgents => { if config.agent_enabled { tab = ExpandedTab::Agents; } }
-                    HitZoneId::TabSystem => tab = ExpandedTab::System,
+                    HitZoneId::TabSystem => {
+                        tab = ExpandedTab::System;
+                        settings = SettingsPage::Home;
+                        hardware = None;
+                    }
                     HitZoneId::ToolsPage(delta) => match tools_sub {
                         ToolsSubTab::Notes => notes.page.advance(delta, notes.rows.len()),
                         ToolsSubTab::Shelf => shelf_page.advance(delta, shelf.items.len()),
@@ -1450,26 +1733,17 @@ pub fn run_island_loop(
                     }
                     HitZoneId::CameraPermissions => launches.open("ms-settings:privacy-webcam"),
                     HitZoneId::CameraStart => { copy_feedback = None; booth.open(); }
+                    HitZoneId::CameraRecover => booth.recover(),
                     HitZoneId::CameraShutter => booth.shoot(),
                     HitZoneId::CameraFilter(i) => booth.choose(i),
                     HitZoneId::CameraSave => {
                         copy_feedback = None;
                         booth.save();
                     }
-                    HitZoneId::CameraCopyImage => {
-                        if matches!(booth.view.phase, island_core::booth::Phase::Review | island_core::booth::Phase::SaveFailed)
-                            && let Some(frame) = booth.view.frame.clone()
-                        {
-                            let _ = cmd_tx.send(IslandCommand::CopyPhoto(frame));
-                        }
-                    }
-                    HitZoneId::CameraCopy => {
-                        if let Some(path) = booth.saved_path() {
-                            let _ = cmd_tx.send(IslandCommand::CopyFiles(vec![path.to_string_lossy().into_owned()]));
-                        }
-                    }
+                    HitZoneId::CameraCopyImage => booth.copy(&cmd_tx, false),
+                    HitZoneId::CameraCopy => booth.copy(&cmd_tx, true),
                     HitZoneId::CameraOpen => {
-                        if let Some(path) = booth.saved_path() {
+                        if let Some(path) = booth.saved_photo() {
                             launches.start(Target::Photo(path.to_owned()));
                         }
                     }
@@ -1578,6 +1852,7 @@ pub fn run_island_loop(
                     }
                     HitZoneId::PaletteItem(idx) => {
                         if let Some(entry) = palette.results.get(idx).cloned() {
+                            bridge.pending_keys.clear();
                             execute_palette_action(
                                 entry.action,
                                 &mut launches,
@@ -1587,20 +1862,16 @@ pub fn run_island_loop(
                                 &mut mode,
                                 &mut tab,
                                 &mut tools_sub,
-                                &mut palette, &locale,
+                                &mut palette, &locale, &mut requested_tool,
                                 &mut pomodoro,
                                 &media,
                                 &ocr_tx,
                             );
                         }
                     }
-                    HitZoneId::BrightnessBar => {
-                        let frac = ((cx - zone.left) / (zone.right - zone.left).max(1.0)).clamp(0.0, 1.0);
-                        let lvl = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
-                        if let Some(cmd) = request_brightness(&mut brightness, &mut brightness_revision, lvl) {
-                            let _ = cmd_tx.send(cmd);
-                        }
-                    }
+                    // Slider actions are resolved once, against the original press.
+                    HitZoneId::BrightnessBar | HitZoneId::MasterVolumeBar | HitZoneId::AppVolumeBar(_)
+                    | HitZoneId::MediaSeekBar | HitZoneId::WidthBar | HitZoneId::RefractionBar => {}
                     HitZoneId::MediaPrev => {
                         let _ = cmd_tx.send(IslandCommand::MediaPrev);
                     }
@@ -1610,12 +1881,8 @@ pub fn run_island_loop(
                     HitZoneId::MediaNext => {
                         let _ = cmd_tx.send(IslandCommand::MediaNext);
                     }
-                    HitZoneId::MediaSeekBar => {
-                        let frac = ((cx - zone.left) / (zone.right - zone.left).max(1.0)).clamp(0.0, 1.0);
-                        let target_ms = (media.duration_ms as f32 * frac) as i64;
-                        let _ = cmd_tx.send(IslandCommand::MediaSeekMs(target_ms));
-                    }
                     HitZoneId::NextOutputs => outputs.next_page(),
+                    HitZoneId::NextAudioApps => outputs.next_apps(audio.sessions.len()),
                     HitZoneId::ChooseOutput(index, revision) => {
                         if let Some(id) = outputs.resolve(index, revision).map(|device| device.id.clone()) {
                             outputs.feedback = None;
@@ -1627,10 +1894,11 @@ pub fn run_island_loop(
                         if let Some(muted) = state {
                             let _ = cmd_tx.send(IslandCommand::SetMicMuted(!muted));
                         } else {
-                            toast = Some(ToastState {
+                            messages.push(ToastState {
+                                error: true,
                                 title: locale.t("mic_error").into(),
                                 body: locale.t("default_mic").into(),
-                                until_sec: start_instant.elapsed().as_secs_f32() + 2.0,
+                                remaining_sec: 2.0,
                             });
                         }
                     }
@@ -1642,20 +1910,19 @@ pub fn run_island_loop(
                         if pressed != Some(zone.id) { continue; }
                         change_caffeine = Some(Some(min));
                     }
-                    HitZoneId::MasterMute => {
-                        let _ = cmd_tx.send(IslandCommand::ToggleMasterMute);
-                    }
-                    HitZoneId::MasterVolumeBar => {
-                        let frac = ((cx - zone.left) / (zone.right - zone.left).max(1.0)).clamp(0.0, 1.0);
-                        audio.master_volume = frac;
-                        let _ = cmd_tx.send(IslandCommand::SetMasterVolume(frac));
-                    }
-                    HitZoneId::AppVolumeBar(pid) => {
-                        let frac = ((cx - zone.left) / (zone.right - zone.left).max(1.0)).clamp(0.0, 1.0);
-                        if let Some(s) = audio.sessions.iter_mut().find(|s| s.pid == pid) {
-                            s.volume = frac;
+                    HitZoneId::AppMute(pid) => {
+                        if can_adjust && !outputs.switching {
+                            if let Some(app) = audio.sessions.iter().find(|app| app.pid == pid) {
+                                let _ = cmd_tx.send(IslandCommand::SetAppMute {
+                                    route: audio_route, pid, muted: !app.muted,
+                                });
+                            }
                         }
-                        let _ = cmd_tx.send(IslandCommand::SetAppVolume { pid, volume: frac });
+                    }
+                    HitZoneId::MasterMute => {
+                        if can_adjust && !outputs.switching {
+                            let _ = cmd_tx.send(IslandCommand::ToggleMasterMute { route: audio_route });
+                        }
                     }
                     HitZoneId::PermissionAllow => {
                         if let Some(perm) = agents.pending_permission.take() {
@@ -1707,36 +1974,12 @@ pub fn run_island_loop(
                         tray.sync_labels(&config, &displays);
                     }
                     HitZoneId::Quick(tool) => {
-                        use island_core::quick::Tool;
-                        if !config.quick_tools.contains(&tool) || drop_ready || is_parked || bridge.session.inactive() { continue; }
-                        mode = IslandMode::Expanded;
-                        settings = tool == Tool::Settings;
-                        quick_edit = false;
-                        shortcut_error = false;
-                        match tool {
-                            Tool::Hardware => {
-                                tab = ExpandedTab::System;
-                                drive_page = 0;
-                                hardware = Some(island_providers::hardware::Monitor::open());
-                            }
-                            Tool::Audio => tab = ExpandedTab::AudioMixer,
-                            Tool::Camera => {
-                                tab = ExpandedTab::Tools;
-                                tools_sub = ToolsSubTab::Camera;
-                                copy_feedback = None;
-                                booth.enter();
-                            }
-                            Tool::Clipboard => {
-                                tab = ExpandedTab::Tools;
-                                tools_sub = ToolsSubTab::Clips;
-                                clips_page = ToolPage::default();
-                            }
-                            Tool::Settings => tab = ExpandedTab::System,
+                        if config.quick_tools.contains(&tool) {
+                            requested_tool = Some(tool);
                         }
                     }
-                    HitZoneId::QuickEdit => quick_edit = !quick_edit,
                     HitZoneId::QuickPin(_) | HitZoneId::QuickDrag(_) => {
-                        if !quick_edit { continue; }
+                        if settings != SettingsPage::Pins { continue; }
                         let (tool, delta) = match (pressed, zone.id) {
                             (Some(HitZoneId::QuickDrag(tool)), HitZoneId::QuickDrag(target)) => {
                                 let index = |item| config.quick_tools.iter().position(|&t| t == item);
@@ -1751,12 +1994,18 @@ pub fn run_island_loop(
                         config.edit_quick_tool(tool, delta);
                         if config.save().is_err() {
                             config.quick_tools = previous;
-                            toast = Some(ToastState { title: locale.t("quick_bar").into(), body: locale.t("quick_save_error").into(),
-                                until_sec: start_instant.elapsed().as_secs_f32() + 3. });
+                            messages.push(ToastState {
+                                error: true, title: locale.t("quick_bar").into(), body: locale.t("quick_save_error").into(),
+                                remaining_sec: 3. });
                         }
                     }
-                    HitZoneId::Settings => {
-                        settings = !settings;
+                    HitZoneId::Settings(page) => {
+                        if key_zone.is_some() {
+                            navigation.0 = Some(HitZoneId::Settings(if page == SettingsPage::Home {
+                                settings
+                            } else { SettingsPage::Home }));
+                        }
+                        settings = page;
                         shortcut_error = false;
                     }
                     HitZoneId::Theme(theme) => {
@@ -1769,22 +2018,12 @@ pub fn run_island_loop(
                         let _ = config.save();
                         tray.sync_labels(&config, &displays);
                     }
-                    HitZoneId::WidthBar | HitZoneId::RefractionBar => {
-                        let frac = ((cx - zone.left) / (zone.right - zone.left).max(1.)).clamp(0., 1.);
-                        if zone.id == HitZoneId::WidthBar {
-                            config.compact_extra_width = (frac * 80.).round() as u8;
-                        } else {
-                            config.glass_refraction_strength = frac * 2.5;
-                        }
-                        let _ = config.save();
-                    }
                     HitZoneId::PaletteShortcut | HitZoneId::OcrShortcut => {
                         let palette_key = zone.id == HitZoneId::PaletteShortcut;
-                        let alt = if palette_key { &mut config.alternate_palette } else { &mut config.alternate_ocr };
-                        shortcut_error = !register_action(hwnd, palette_key, !*alt);
+                        shortcut_error = !switch_shortcut(&mut config, palette_key,
+                            |alt| register_action(hwnd, palette_key, alt),
+                            |alt| unsafe { UnregisterHotKey(Some(hwnd), action_id(palette_key, alt)).is_ok() });
                         if !shortcut_error {
-                            unsafe { let _ = UnregisterHotKey(Some(hwnd), action_id(palette_key, *alt)); }
-                            *alt = !*alt;
                             let _ = config.save();
                             let _ = tray.rebuild(&config, &locale, &displays);
                         }
@@ -1855,18 +2094,18 @@ pub fn run_island_loop(
                 }
             };
             tray.set_caffeine(caffeine.minutes());
-            toast = Some(ToastState {
+            messages.push(ToastState {
+                error: key == "awake_error",
                 title: locale.t("awake").into(),
                 body: locale.t(key).into(),
-                until_sec: start_instant.elapsed().as_secs_f32() + 2.0,
+                remaining_sec: 2.0,
             });
         }
         if let Some(code) = next_language {
             config.language = code.to_owned();
             locale = island_core::i18n::Locale::load(code, ui_language);
             palette_index.relocalize(&locale);
-            palette.results = palette_index.search(&palette.query, &locale);
-            palette.selected = 0;
+            palette.refresh(&palette_index, &locale);
             renderer.clear_text_cache();
             if let Err(err) = tray.rebuild(&config, &locale, &displays) {
                 tracing::warn!("Tray language update failed: {err}");
@@ -1880,8 +2119,8 @@ pub fn run_island_loop(
             mode == IslandMode::Expanded && tab == ExpandedTab::Tools && matches!(tools_sub, ToolsSubTab::Palette | ToolsSubTab::Notes);
         let keys: Vec<KeyAction> = bridge.pending_keys.drain(..).collect();
         for ka in keys {
-            if !bridge.keyboard_capture_active {
-                continue;
+            if !bridge.keyboard_capture_active || requested_tool.is_some() {
+                break;
             }
             if tools_sub == ToolsSubTab::Notes {
                 match ka {
@@ -1909,29 +2148,23 @@ pub fn run_island_loop(
             match ka {
                 KeyAction::Left | KeyAction::Right | KeyAction::Delete => {}
                 KeyAction::Paste => {
-                    if let Some(text) = island_providers::clipboard::paste_text() {
-                        palette.query.extend(text.chars().filter(|c| !c.is_control()).take(512));
-                        palette.results = palette_index.search(&palette.query, &locale);
-                        palette.selected = 0;
+                    if let Some(text) = island_providers::clipboard::paste_text()
+                        && crate::note_input::append_query(&mut palette.query, &text)
+                    {
+                        palette.refresh(&palette_index, &locale);
                     }
                 }
                 KeyAction::Char(ch) => {
-                    palette.query.push(ch);
-                    palette.results = palette_index.search(&palette.query, &locale);
-                    palette.selected = 0;
+                    if crate::note_input::append_query(&mut palette.query, ch.encode_utf8(&mut [0; 4])) {
+                        palette.refresh(&palette_index, &locale);
+                    }
                 }
                 KeyAction::Backspace => {
                     palette.query.pop();
-                    palette.results = palette_index.search(&palette.query, &locale);
-                    palette.selected = 0;
+                    palette.refresh(&palette_index, &locale);
                 }
-                KeyAction::Up => {
-                    palette.selected = palette.selected.saturating_sub(1);
-                }
-                KeyAction::Down => {
-                    let max_i = palette.results.len().saturating_sub(1);
-                    palette.selected = (palette.selected + 1).min(max_i);
-                }
+                KeyAction::Up => palette.move_selection(-1),
+                KeyAction::Down => palette.move_selection(1),
                 KeyAction::Enter => {
                     if let Some(entry) = palette.results.get(palette.selected).cloned() {
                         execute_palette_action(
@@ -1943,16 +2176,41 @@ pub fn run_island_loop(
                             &mut mode,
                             &mut tab,
                             &mut tools_sub,
-                            &mut palette, &locale,
+                            &mut palette, &locale, &mut requested_tool,
                             &mut pomodoro,
                             &media,
                             &ocr_tx,
                         );
+                        break;
                     }
                 }
                 KeyAction::Escape => {
                     mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
+                    break;
                 }
+            }
+        }
+
+        // Alt+Space and pinned buttons share the same transition. Pinning only
+        // controls visibility on the hover bar, never access from search.
+        if let Some(tool) = requested_tool.filter(|_| !drop_ready && !is_parked && !bridge.session.inactive()) {
+            use island_core::quick::Tool;
+            bridge.keyboard_capture_active = false;
+            hardware = None;
+            mode = IslandMode::Expanded;
+            (tab, tools_sub, settings) = tool.destination(tools_sub);
+            shortcut_error = false;
+            match tool {
+                Tool::Hardware => {
+                    drive_page = 0;
+                    hardware = Some(island_providers::hardware::Monitor::open());
+                }
+                Tool::Camera => {
+                    copy_feedback = None;
+                    booth.enter();
+                }
+                Tool::Clipboard => clips_page = ToolPage::default(),
+                Tool::Audio | Tool::Focus | Tool::Settings => {}
             }
         }
 
@@ -2008,14 +2266,24 @@ pub fn run_island_loop(
             && tools_sub == ToolsSubTab::Notes;
         let palette_open = !bridge.session.inactive() && mode == IslandMode::Expanded
             && tab == ExpandedTab::Tools && tools_sub == ToolsSubTab::Palette;
+        if !notes_open && !palette_open || editing_palette != palette_open {
+            note_anchor = None;
+            if bridge.selecting_text && unsafe { GetCapture() } == hwnd {
+                unsafe { let _ = ReleaseCapture(); }
+            }
+        }
         if editing_palette != palette_open {
             note_input.sync(false, false, &notes);
             note_input.preview = None;
-            note_anchor = None;
             editing_palette = palette_open;
         }
         let editor_open = notes_open || palette_open;
+        bridge.keyboard_capture_active = editor_open;
         note_input.sync(editor_open, request_note_focus, if palette_open { &palette.query } else { &notes });
+        if mode != IslandMode::Expanded {
+            navigation.0 = None;
+            bridge.return_focus.finish(hwnd);
+        }
         let focused = editor_open && note_input.focused();
         dirty |= focused != note_focused;
         note_focused = focused;
@@ -2023,8 +2291,12 @@ pub fn run_island_loop(
 
         progress.mark(Step::Fullscreen);
         // 8. Fullscreen detector & Topmost upkeep
-        let vol_hud_on = last_vol_hud_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1400));
-        let fullscreen_hidden = fullscreen.poll(config.hide_in_fullscreen, Instant::now());
+        let now = Instant::now();
+        let fullscreen_hidden = fullscreen.poll(config.hide_in_fullscreen, now);
+        let vol_hud_on = update_volume_hud(
+            now, &mut last_vol_hud_at, &mut sp_vol_hud, fullscreen_hidden,
+            interrupted || bridge.session.inactive(),
+        );
         let volume_only = fullscreen_hidden && vol_hud_on;
         dirty |= volume_only != was_volume_only;
         was_volume_only = volume_only;
@@ -2064,10 +2336,11 @@ pub fn run_island_loop(
                         sharing = Some(share);
                     } else {
                         mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
-                        toast = Some(ToastState {
+                        messages.push(ToastState {
+                            error: true,
                             title: locale.t("qr_failed").into(),
                             body: locale.t(if tools_sub == ToolsSubTab::Shelf { "qr_network" } else { "qr_limit" }).into(),
-                            until_sec: start_instant.elapsed().as_secs_f32() + 4.,
+                            remaining_sec: 4.,
                         });
                     }
                 }
@@ -2088,16 +2361,39 @@ pub fn run_island_loop(
             renderer.clear_camera();
             dirty = true;
         }
-        dirty |= booth.poll();
+        if camera_visible && banner.active.is_some() {
+            banner.dismiss(PHOTO_NOTICE_ID);
+        }
+        let saving_in_background = booth.saving_while_closed();
+        if booth.poll() {
+            dirty = true;
+            if saving_in_background && booth.hidden_photo().is_some()
+                && !camera_visible && !is_parked && !fullscreen_hidden && !bridge.session.inactive()
+            {
+                banner.push(island_core::notification::Notice::photo_saved(&locale));
+            }
+            if !camera_visible && !bridge.session.inactive() && booth.hidden_failure() {
+                messages.push(ToastState {
+                    error: true, title: locale.t("camera").into(),
+                    body: locale.t("photo_failed").into(), remaining_sec: 3.,
+                });
+            }
+        }
         if camera_visible && booth.restore() {
             copy_feedback = None;
             dirty = true;
         }
-        if is_parked || mode != IslandMode::Expanded || tab != ExpandedTab::System || drop_ready {
-            hardware = None;
-            settings = false;
+        // Parked frames return before hover polling. Drop both counter
+        // subscriptions here, including during a fullscreen volume-only HUD.
+        if is_parked || fullscreen_hidden || interrupted {
+            quick_monitor = None;
+            quick_hover = Default::default();
+            bridge.hovered = false;
         }
-        if !settings { quick_edit = false; }
+        if is_parked || fullscreen_hidden || interrupted || mode != IslandMode::Expanded || tab != ExpandedTab::System || drop_ready {
+            hardware = None;
+            settings = SettingsPage::Home;
+        }
         if let Some(monitor) = &mut hardware { dirty |= monitor.poll(); }
 
         if !is_parked && last_topmost.elapsed() >= Duration::from_millis(1000) {
@@ -2118,7 +2414,6 @@ pub fn run_island_loop(
         let mode = if volume_only { IslandMode::Compact } else { mode };
         if volume_only {
             sp_expand.snap(0.0);
-            sp_vol_hud.snap(1.0);
         }
 
         // 9. Top-edge hover wake, Smart Tab-Strip Auto-Dodge & 1:1 SDF click-through logic
@@ -2164,6 +2459,11 @@ pub fn run_island_loop(
             && !bridge.mouse_down && has_cur
             && ((lx_cur - STAGE_W * 0.5).abs() < 116.0 && (0.0..=42.0).contains(&ly_cur)
                 || inside_island_now);
+        let moving_to_tool = !alt_down_now && (!lbutton_down_now || bridge.mouse_down)
+            && quick_hover.approaching_row(
+                inside_island_now, lx_cur - bridge.layout.center_x,
+                ly_cur - bridge.layout.top_y, sp_width.target,
+            );
         let tab_dodge_active = has_cur
             && tab_guard.step(
                 now_sec,
@@ -2172,7 +2472,7 @@ pub fn run_island_loop(
                 bridge.layout.center_x,
                 bridge.layout.width * 0.5,
                 inside_island_now,
-                mode == IslandMode::Expanded,
+                mode == IslandMode::Expanded || moving_to_tool,
                 tab_guard_enabled,
                 window_under_top,
                 lbutton_down_now,
@@ -2196,7 +2496,6 @@ pub fn run_island_loop(
             dirty |= next != stopwatch_secs && (mode != IslandMode::Expanded || showing_clocks);
             stopwatch_secs = next;
         }
-        let now_toast_active = toast.as_ref().is_some_and(|t| now_sec < t.until_sec);
         let notice_dt = last_frame.elapsed().as_secs_f32().min(0.1);
         let dt = last_frame.elapsed().as_secs_f32().clamp(0.001, 0.05);
         last_frame = Instant::now();
@@ -2216,11 +2515,37 @@ pub fn run_island_loop(
         update_banner.tick(notice_dt, !update_visible || notice_paused);
         let update_notice = update_banner.active.as_ref().filter(|_| update_visible);
         banner.tick(notice_dt, !show_notice || notice_paused || update_notice.is_some());
-        let expanded_update = update_notice.filter(|_| mode == IslandMode::Expanded);
+        let expanded_update = update_notice.filter(|_| mode == IslandMode::Expanded
+            && !(tab == ExpandedTab::System && hardware.is_none() && settings == SettingsPage::Home
+                && available_update.is_some()));
         let notice = if show_notice { update_notice.or(banner.active.as_ref()) } else { None };
+        let notice_key = if expanded_update.is_some() || (show_notice && update_notice.is_some()) {
+            update_banner.display_key()
+        } else if show_notice {
+            banner.display_key()
+        } else {
+            None
+        };
+        dirty |= notice_key != presented_notice;
         let notice_elapsed = if update_notice.is_some() { update_banner.elapsed } else { banner.elapsed };
         let allow_volume_footer = mode == IslandMode::Expanded && tab != ExpandedTab::AudioMixer
             && expanded_update.is_none() && !drop_ready && suction.is_none();
+        // Hovering another control must not pin a footer indefinitely.
+        let expanded = mode == IslandMode::Expanded;
+        let covered = drop_ready || suction.is_some() || notice.is_some() || expanded_update.is_some()
+            || vol_hud_on || sp_vol_hud.value > 0.05 || fullscreen_hidden || is_parked;
+        let over_feedback = bridge.hovered && (!expanded ||
+            ly_cur >= sp_top_y.value + sp_height.value - island_render::ui_pass::VOLUME_FOOTER_HEIGHT);
+        let paused = covered || over_feedback || tab_dodge_active || sp_drop.value < 0.9
+            || (expanded && sp_expand.value < 0.95);
+        if messages.tick(notice_dt, paused) {
+            toast_elapsed = 0.;
+            dirty = true;
+        } else if !covered && !tab_dodge_active && sp_drop.value > 0.9 && messages.is_presented() {
+            // Keep long text moving while the pointer holds the timeout.
+            toast_elapsed += notice_dt;
+        }
+        let now_toast_active = messages.current().is_some() && !covered;
         let base_should_show = notice.is_some() || drop_ready || suction.is_some() || !config.auto_hide_when_idle
             || mode == IslandMode::Expanded
             || media.active
@@ -2235,19 +2560,15 @@ pub fn run_island_loop(
             || vol_hud_on
             || hover_awake
             || Instant::now() < welcome_until;
-        if mode == IslandMode::Idle && base_should_show && !tab_dodge_active && !vol_hud_on {
-            if last_clock_read.is_none_or(|last| clock_now.duration_since(last) >= Duration::from_secs(1)) {
-                let mut local = windows_sys::Win32::Foundation::SYSTEMTIME::default();
-                unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut local) };
-                let stamp = format!("{:02}:{:02}", local.wHour, local.wMinute);
-                let date = format!("{:02}/{:02}", local.wDay, local.wMonth);
-                dirty |= idle_time != stamp || idle_date != date;
-                idle_time = stamp;
-                idle_date = date;
-                last_clock_read = Some(clock_now);
-            }
-        } else {
-            last_clock_read = None;
+        let clock_visible = mode == IslandMode::Idle && base_should_show && !tab_dodge_active
+            && !vol_hud_on && notice.is_none() && !now_toast_active && !drop_ready;
+        if !clock_visible || std::mem::take(&mut bridge.clock_changed) {
+            clock.next = None;
+        }
+        if clock_visible && clock.next.is_none_or(|next| clock_now >= next) {
+            let mut local = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+            unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut local) };
+            dirty |= clock.refresh(clock_now, local);
         }
         let should_show = base_should_show && (!tab_dodge_active || vol_hud_on);
 
@@ -2258,7 +2579,7 @@ pub fn run_island_loop(
             && mode != IslandMode::Expanded && sp_expand.value < 0.05 && !config.quick_tools.is_empty()
             && !drop_ready && suction.is_none() && notice.is_none() && !vol_hud_on
             && sp_vol_hud.value < 0.05 && !tray.popup_open() && !now_toast_active,
-            bridge.hovered, lbutton_down_now);
+            bridge.hovered.then_some([lx_cur, ly_cur]), lbutton_down_now);
         if quick_open && config.quick_tools.contains(&island_core::quick::Tool::Hardware) {
             let lightweight = quick_monitor.get_or_insert_with(island_providers::hardware::Monitor::quick);
             dirty |= lightweight.poll();
@@ -2268,17 +2589,24 @@ pub fn run_island_loop(
 
         // 10. Update Spring Targets
         let is_notch = config.shape_mode == ShapeMode::MacBookNotch;
-        let has_split = !quick_open && !vol_hud_on && notice.is_none() && !drop_ready && !is_notch && mode != IslandMode::Expanded && agents.has_live_activity();
+        let has_split = !now_toast_active && !quick_open && !vol_hud_on && notice.is_none() && !drop_ready && !is_notch && mode != IslandMode::Expanded && agents.has_live_activity();
 
         let (t_w, t_h, t_r, t_top) = match mode {
             IslandMode::Expanded => (
                 if is_notch { 404.0 } else { 392.0 },
                 (if is_notch { 178.0 } else { 174.0 })
                     + if expanded_update.is_some() { island_render::ui_pass::UPDATE_FOOTER_HEIGHT }
-                      else if allow_volume_footer && vol_hud_on { island_render::ui_pass::VOLUME_FOOTER_HEIGHT } else { 0.0 }
+                      else if now_toast_active || (allow_volume_footer && vol_hud_on) { island_render::ui_pass::VOLUME_FOOTER_HEIGHT } else { 0.0 }
                     + match tab {
-                        ExpandedTab::AudioMixer => 50.0,
-                        ExpandedTab::System if settings => 107.,
+                        ExpandedTab::AudioMixer => {
+                            use island_core::audio_output::OutputPanel;
+                            6.0 + 22. * (audio.sessions.len().clamp(1, OutputPanel::APP_ROWS) - 1) as f32 + if audio.sessions.len() > OutputPanel::APP_ROWS {
+                                OutputPanel::APP_FOOTER
+                            } else { 0.0 }
+                        },
+                        ExpandedTab::System if settings == SettingsPage::Pins => 107.,
+                        ExpandedTab::System if settings == SettingsPage::Appearance => if config.material_mode == MaterialMode::LiquidGlass {76.} else {22.},
+                        ExpandedTab::System if settings == SettingsPage::General => 104.,
                         ExpandedTab::System if hardware.is_some() => 65.0,
                         ExpandedTab::System => {
                             let base = if available_update.is_some() && installing.is_none() { 96. } else { 65. };
@@ -2291,7 +2619,12 @@ pub fn run_island_loop(
                         }
                         ExpandedTab::Tools if tools_sub == ToolsSubTab::Notes => 42.0,
                         ExpandedTab::Tools if tools_sub == ToolsSubTab::Focus => 18.0,
-                        ExpandedTab::Tools if tools_sub == ToolsSubTab::Camera => 90.0,
+                        ExpandedTab::Tools if tools_sub == ToolsSubTab::Camera => {
+                            use island_core::booth::Phase;
+                            if booth.view.frame.is_none() && matches!(booth.view.phase, Phase::Saved | Phase::Missing | Phase::SaveFailed | Phase::Recoverable | Phase::Saving) {
+                                0.
+                            } else { 104. }
+                        },
                         _ => 0.0,
                     },
                 if is_notch { 18.0 } else { 28.0 },
@@ -2316,9 +2649,7 @@ pub fn run_island_loop(
                 if is_notch { 0.0 } else { 4.0 },
             ),
             IslandMode::Idle | IslandMode::Parked => (
-                if now_toast_active {
-                    if bridge.hovered { 210.0 } else { 200.0 }
-                } else if is_notch {
+                if is_notch {
                     (if bridge.hovered { 148.0 } else { 138.0 })
                         + if agents.has_live_activity() || pomodoro.running { 28.0 } else { 0.0 }
                 } else if bridge.hovered {
@@ -2340,10 +2671,14 @@ pub fn run_island_loop(
 
         let (t_w, t_h, t_r) = if drop_ready || receiving {
             (244.0, 46.0, if is_notch { 13.0 } else { 23.0 })
+        } else if notice.is_some_and(|n| n.is_saved_photo()) {
+            (222., 36., if is_notch { 12. } else { 18. })
         } else if notice.is_some() {
             (356.0, 75.0, if is_notch { 15.0 } else { 23.0 })
         } else if (vol_hud_on || sp_vol_hud.value > 0.05) && mode != IslandMode::Expanded {
             (if is_notch { 222.0 } else { 210.0 }, t_h, t_r)
+        } else if now_toast_active && mode != IslandMode::Expanded {
+            (302., t_h, t_r)
         } else if mode != IslandMode::Expanded {
             let shelf_width = if shelf.items.is_empty() { 0.0 } else { 38.0 };
             let mic_width = if privacy.mic_active || mic_muted == Some(true) { 46.0 } else { 0.0 };
@@ -2354,21 +2689,21 @@ pub fn run_island_loop(
         } else {
             (t_w, t_h, t_r)
         };
-        let (t_w, t_h, t_r) = if quick_open {
-            let row = config.quick_tools.iter().map(|t| t.width()).sum::<f32>() + 20.;
-            (t_w.max(row), 94., if is_notch { 15. } else { 23. })
-        } else { (t_w, t_h, t_r) };
-        if (sp_width.target - t_w).abs() > 0.5 {
-            if t_w > sp_width.value {
-                sp_width.set_preset(340.0, 27.0);
-                sp_height.set_preset(340.0, 27.0);
-            } else {
-                sp_width.set_preset(420.0, 34.0);
-                sp_height.set_preset(420.0, 34.0);
+        let (t_w, t_r) = if quick_open {
+            use island_core::quick::{open_row, row_width};
+            let width = t_w.max(row_width(&config.quick_tools));
+            open_row(&mut sp_width, &mut sp_height, width);
+            (width, if is_notch { 15. } else { 23. })
+        } else {
+            if (sp_width.target - t_w).abs() > 0.5 || sp_height.target == island_core::quick::ROW_HEIGHT {
+                let (stiffness, damping) = if t_w > sp_width.value { (340., 27.) } else { (420., 34.) };
+                sp_width.set_preset(stiffness, damping);
+                sp_height.set_preset(stiffness, damping);
             }
-        }
-        sp_width.set_target(t_w);
-        sp_height.set_target(t_h);
+            sp_width.set_target(t_w);
+            sp_height.set_target(t_h);
+            (t_w, t_r)
+        };
         sp_radius.set_target(t_r);
         sp_top_y.set_target(t_top);
         sp_notch.set_target(if is_notch { 1.0 } else { 0.0 });
@@ -2396,7 +2731,6 @@ pub fn run_island_loop(
         } else {
             0.0
         });
-        sp_vol_hud.set_target(if vol_hud_on { 1.0 } else { 0.0 });
 
         // Subtle Magnetic Reach toward cursor when nearby outside Floating Pill
         let (reach_tx, reach_ty) = if drop_ready {
@@ -2446,7 +2780,7 @@ pub fn run_island_loop(
         let velocity = if bridge.last_cursor_sample.2.elapsed() < Duration::from_millis(60) {
             bridge.drag_vel_x
         } else { 0. };
-        animating |= slider_motion.step(active_drag_zone.map(|z| z.id), velocity, dt);
+        animating |= slider_motion.step(active_drag_zone.map(|z| z.zone.id), velocity, dt);
         animating |= sp_reach_x.step(dt);
         animating |= sp_reach_y.step(dt);
         animating |= sp_drop.step(dt);
@@ -2506,6 +2840,15 @@ pub fn run_island_loop(
         };
 
         let time_sec = start_instant.elapsed().as_secs_f32();
+        // The countdown is only visible on the main settings page. Do not
+        // redraw the idle clock, other tabs or the tray on each timer tick.
+        let awake_seconds = if mode == IslandMode::Expanded && tab == ExpandedTab::System
+            && settings == SettingsPage::Home && hardware.is_none()
+        {
+            caffeine.remaining_seconds(clock_now)
+        } else { None };
+        dirty |= awake_seconds != displayed_awake_seconds;
+        displayed_awake_seconds = awake_seconds;
         let snap = UiSnapshot {
             mode,
             tab,
@@ -2538,14 +2881,15 @@ pub fn run_island_loop(
             privacy: &privacy,
             mic_muted,
             caffeine: caffeine.minutes(),
+            awake_seconds,
             update_version: available_update.as_ref().map(|update| update.tag()),
             download_percent,
             settings, shortcut_error, weather,
-            quick_edit, quick_open,
+            quick_open,
             quick_stats: quick_monitor.as_ref().map(|m| &m.stats),
             battery: &battery,
-            idle_time: &idle_time,
-            idle_date: &idle_date,
+            idle_time: &clock.time,
+            idle_date: &clock.date,
             brightness: &brightness,
             agents: &agents,
             shelf: &shelf.items,
@@ -2561,29 +2905,52 @@ pub fn run_island_loop(
             stopwatch_secs,
             pomodoro: &pomodoro,
             palette: &palette,
-            toast: toast.as_ref(),
+            toast: messages.current().filter(|_| now_toast_active),
+            toast_elapsed,
             notice,
             expanded_update,
             notice_elapsed,
-            copy_feedback: copy_feedback.and_then(|(ok, until)| (time_sec < until).then_some(ok)),
-            active_drag_id: active_drag_zone.map(|z| z.id).or_else(|| pressed_zone.filter(|z|
-                bridge.mouse_down && matches!(z,HitZoneId::QuickDrag(_)))) ,
+            copy_feedback: if camera_visible {
+                booth.copy_feedback()
+            } else {
+                copy_feedback.and_then(|(ok, until)| (time_sec < until).then_some(ok))
+            },
+            keyboard_focus: navigation.0,
+            active_drag_id: active_drag_zone.map(|z| z.zone.id).or_else(|| pressed_zone.filter(|z|
+                bridge.mouse_down && matches!(z, HitZoneId::QuickDrag(_) | HitZoneId::CameraShutter))) ,
             slider_motion,
             live_capture_active: false,
             volume_hud_alpha: if mode != IslandMode::Expanded || allow_volume_footer { sp_vol_hud.value.clamp(0.0, 1.0) } else { 0.0 },
         };
 
         let visible = drop_opacity > 0.01;
+        if trace_frames {
+            let material = config.material_mode;
+            let live = config.live_backdrop_capture;
+            let panel = (mode == IslandMode::Expanded).then_some(tab);
+            let tool = (panel == Some(ExpandedTab::Tools)).then_some(tools_sub);
+            let view = (mode, material, visible, live, quick_open, panel, tool);
+            if trace_view != Some(view) {
+                let initial = trace_view.is_none();
+                trace_view = Some(view);
+                tracing::info!(
+                    process_id = std::process::id(), initial, ?mode, ?material, visible, live,
+                    quick_open, ?tab, ?tools_sub, "frame view"
+                );
+            }
+        }
         // An open panel keeps its providers responsive, but a settled backdrop
         // only needs the idle capture cadence.
+        let player_visible = media_motion(mode, tab, media.playing, notice.is_some()
+            || now_toast_active || vol_hud_on || sp_vol_hud.value > 0.05);
         let capture_interactive = drop_ready || animating || bridge.hovered
-            || active_drag_zone.is_some() || cursor_in_top_zone || media_motion(mode, tab, media.playing);
+            || active_drag_zone.is_some() || cursor_in_top_zone || player_visible;
         let interactive = capture_interactive || mode == IslandMode::Expanded;
         update_activity(if !visible {
             ProviderActivity::Idle
         } else if mode == IslandMode::Expanded && tab == ExpandedTab::AudioMixer {
             ProviderActivity::Mixer
-        } else if media_motion(mode, tab, media.playing) {
+        } else if player_visible {
             ProviderActivity::Spectrum
         } else if interactive {
             ProviderActivity::Active
@@ -2606,9 +2973,7 @@ pub fn run_island_loop(
         // regular frame cadence while limiting updates for a settled orb.
         let orb_pulse = has_split && agents.pending_permission.is_none();
         dirty |= orb_pulse && frames.orb_pulse_due(frame_now);
-        let active_motion = notice.is_some() || drop_ready || animating
-            || media_motion(mode, tab, media.playing)
-            || renderer.has_scrolling_text();
+        let active_motion = drop_ready || animating || player_visible || renderer.has_scrolling_text();
         if frames.needs_render(visible, dirty, active_motion)
             && frames.ready(frame_now)
         {
@@ -2626,6 +2991,9 @@ pub fn run_island_loop(
                 max_render_us = max_render_us.max(frame_now.elapsed().as_micros() as u64);
             }
             if matches!(result, Ok(true)) {
+                messages.presented(visible && now_toast_active);
+                presented_notice = notice_key;
+                presented_route = audio_route;
                 bridge.layout = next_layout;
                 bridge.hit_visible = visible && !volume_only && drop_opacity * sp_yield.value > 0.15;
                 std::mem::swap(&mut hit_zones, &mut frame_zones);
@@ -2774,6 +3142,7 @@ fn execute_palette_action(
     tools_sub: &mut ToolsSubTab,
     palette: &mut PaletteState,
     locale: &island_core::i18n::Locale,
+    requested_tool: &mut Option<island_core::quick::Tool>,
     pomodoro: &mut PomodoroState,
     media: &MediaState,
     ocr_tx: &Sender<(i32, i32, i32, i32)>,
@@ -2832,6 +3201,7 @@ fn execute_palette_action(
                 *mode = if media.active { IslandMode::Compact } else { IslandMode::Idle };
                 spawn_region_picker(ocr_tx.clone());
             }
+            BuiltinCmd::OpenTool(tool) => *requested_tool = Some(tool),
             BuiltinCmd::OpenQuickActions => {
                 *mode = IslandMode::Expanded;
                 *tab = ExpandedTab::System;
@@ -2847,14 +3217,10 @@ fn execute_palette_action(
                 *tools_sub = ToolsSubTab::Shelf;
             }
             BuiltinCmd::OpenClips => {
-                *mode = IslandMode::Expanded;
-                *tab = ExpandedTab::Tools;
-                *tools_sub = ToolsSubTab::Clips;
+                *requested_tool = Some(island_core::quick::Tool::Clipboard);
             }
             BuiltinCmd::OpenClocks => {
-                *mode = IslandMode::Expanded;
-                *tab = ExpandedTab::Tools;
-                *tools_sub = ToolsSubTab::Focus;
+                *requested_tool = Some(island_core::quick::Tool::Focus);
             }
             BuiltinCmd::TogglePomodoro => {
                 pomodoro.toggle();
@@ -2942,6 +3308,25 @@ fn action_id(palette: bool, alternate: bool) -> i32 {
     }
 }
 
+fn switch_shortcut(
+    cfg: &mut Config, palette: bool,
+    register: impl FnOnce(bool) -> bool, unregister: impl Fn(bool) -> bool,
+) -> bool {
+    let (alt, unavailable) = if palette {
+        (&mut cfg.alternate_palette, &mut cfg.palette_unavailable)
+    } else {
+        (&mut cfg.alternate_ocr, &mut cfg.ocr_unavailable)
+    };
+    if !register(!*alt) { return false; }
+    if !*unavailable && !unregister(*alt) {
+        unregister(!*alt);
+        return false;
+    }
+    *alt = !*alt;
+    *unavailable = false;
+    true
+}
+
 fn register_action(hwnd: HWND, palette: bool, alternate: bool) -> bool {
     let (mods, key) = match (palette, alternate) {
         (true, false) => (MOD_ALT, VK_SPACE.0 as u32),
@@ -2949,7 +3334,8 @@ fn register_action(hwnd: HWND, palette: bool, alternate: bool) -> bool {
         (false, false) => (MOD_CONTROL | MOD_SHIFT, b'O' as u32),
         (false, true) => (MOD_CONTROL | MOD_ALT, b'O' as u32),
     };
-    unsafe { RegisterHotKey(Some(hwnd), action_id(palette, alternate), mods, key).is_ok() }
+    use windows::Win32::UI::Input::KeyboardAndMouse::MOD_NOREPEAT;
+    unsafe { RegisterHotKey(Some(hwnd), action_id(palette, alternate), mods | MOD_NOREPEAT, key).is_ok() }
 }
 
 fn set_shortcut(hwnd: HWND, id: i32, key: u8, enable: bool) -> bool {
@@ -3006,6 +3392,7 @@ unsafe extern "system" fn wnd_proc(
                     (pt.y - st.stage_top) as f32 / st.dpi_scale,
                 ));
             if st.keyboard_capture_active || text_target {
+                st.return_focus.remember(hwnd);
                 LRESULT(MA_ACTIVATE as isize)
             } else {
                 LRESULT(MA_NOACTIVATE as isize)
@@ -3057,14 +3444,8 @@ unsafe extern "system" fn wnd_proc(
                     st.pending_keys.push(KeyAction::Delete);
                 } else if vk == VK_BACK.0 {
                     st.pending_keys.push(KeyAction::Backspace);
-                } else if vk == VK_UP.0 {
-                    st.pending_keys.push(KeyAction::Up);
-                } else if vk == VK_DOWN.0 {
-                    st.pending_keys.push(KeyAction::Down);
-                } else if vk == VK_RETURN.0 {
-                    st.pending_keys.push(KeyAction::Enter);
-                } else if vk == VK_ESCAPE.0 {
-                    st.pending_keys.push(KeyAction::Escape);
+                } else {
+                    editor_key(&mut st.pending_keys, vk, lparam.0, false);
                 }
                 LRESULT(0)
             } else {
@@ -3113,7 +3494,7 @@ unsafe extern "system" fn wnd_proc(
             st.drag_vel_x = st.drag_vel_x * 0.45 + (dx / dt) * 0.55;
             st.last_cursor_sample = (lx, ly, now);
             st.cursor_xy = [lx, ly];
-            st.hovered = true;
+            st.hovered = !st.selecting_text || st.contains_pixel(lx, ly);
             if st.mouse_down {
                 st.pending_drag_pos = Some((lx, ly));
             }
@@ -3134,10 +3515,9 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSELEAVE => {
             st.hovered = false;
             st.tracking_leave = false;
-            if unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetCapture() } == hwnd {
-                unsafe { let _ = ReleaseCapture(); }
+            if !st.selecting_text {
+                st.mouse_down = false;
             }
-            st.mouse_down = false;
             st.cursor_speed_px_s = 0.0;
             st.drag_vel_x = 0.0;
             LRESULT(0)
@@ -3145,33 +3525,56 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let lx = ((lparam.0 as i32 & 0xFFFF) as i16 as f32) / st.dpi_scale;
             let ly = (((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as f32) / st.dpi_scale;
-            if st.text_targets.iter().any(|z| z.id == HitZoneId::NoteInput && z.contains(lx, ly)) {
-                unsafe { let _ = SetCapture(hwnd); }
-            }
+            st.selecting_text = st.text_targets.iter()
+                .any(|z| z.id == HitZoneId::NoteInput && z.contains(lx, ly));
             st.mouse_down = true;
             st.press_origin = Some((lx, ly));
             st.pending_drag_pos = Some((lx, ly));
+            if st.selecting_text {
+                unsafe { let _ = SetCapture(hwnd); }
+            }
             LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED
+        | windows::Win32::UI::WindowsAndMessaging::WM_CANCELMODE => {
+            if st.selecting_text {
+                st.selecting_text = false;
+                st.mouse_down = false;
+                st.press_origin = None;
+                st.pending_drag_pos = None;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_LBUTTONUP => {
             let lx = ((lparam.0 as i32 & 0xFFFF) as i16 as f32) / st.dpi_scale;
             let ly = (((lparam.0 as i32 >> 16) & 0xFFFF) as i16 as f32) / st.dpi_scale;
             st.mouse_down = false;
             st.pending_clicks.push((lx, ly));
+            // ReleaseCapture synchronously sends WM_CAPTURECHANGED.
+            if std::mem::take(&mut st.selecting_text) && unsafe { GetCapture() } == hwnd {
+                unsafe { let _ = ReleaseCapture(); }
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16;
-            st.wheel_remainder += i32::from(delta);
-            st.pending_wheel_steps += st.wheel_remainder / 120;
-            st.wheel_remainder %= 120;
+            let point = st.screen_to_stage([lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32]);
+            if st.contains_pixel(point[0], point[1]) {
+                st.pending_wheel.push((point, delta));
+            }
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_TIMECHANGE => {
+            st.clock_changed = true;
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_WTSSESSION_CHANGE => {
+            st.clock_changed = true;
             st.session.notify(msg, wparam.0 as u32);
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_POWERBROADCAST => {
+            st.clock_changed = true;
             st.session.notify(msg, wparam.0 as u32);
             LRESULT(1)
         }
@@ -3204,8 +3607,33 @@ impl SampleState {
     }
 }
 
-fn media_motion(mode: IslandMode, tab: ExpandedTab, playing: bool) -> bool {
-    playing && (mode == IslandMode::Compact || (mode == IslandMode::Expanded && tab == ExpandedTab::Media))
+#[derive(Default)]
+struct IdleClock {
+    next: Option<Instant>,
+    shown: Option<[u16; 4]>,
+    time: String,
+    date: String,
+}
+
+impl IdleClock {
+    fn refresh(&mut self, now: Instant, local: windows_sys::Win32::Foundation::SYSTEMTIME) -> bool {
+        use std::fmt::Write;
+        let elapsed = u64::from(local.wSecond) * 1000 + u64::from(local.wMilliseconds);
+        self.next = Some(now + Duration::from_millis(60_000u64.saturating_sub(elapsed).max(1)));
+        let shown = [local.wHour, local.wMinute, local.wDay, local.wMonth];
+        if self.shown == Some(shown) { return false; }
+        self.shown = Some(shown);
+        self.time.clear();
+        self.date.clear();
+        let _ = write!(self.time, "{:02}:{:02}", local.wHour, local.wMinute);
+        let _ = write!(self.date, "{:02}/{:02}", local.wDay, local.wMonth);
+        true
+    }
+}
+
+fn media_motion(mode: IslandMode, tab: ExpandedTab, playing: bool, compact_covered: bool) -> bool {
+    playing && ((mode == IslandMode::Compact && !compact_covered)
+        || (mode == IslandMode::Expanded && tab == ExpandedTab::Media))
 }
 
 struct AnimationTimer(windows_core::Owned<HANDLE>);
@@ -3325,32 +3753,537 @@ fn start_shelf_export(origin: [f32; 2], cursor_while_held: Option<[f32; 2]>, rel
     !released && cursor_while_held.is_some_and(|[x, y]| (x - origin[0]).hypot(y - origin[1]) >= 5.0)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum WheelTarget {
+    #[default]
+    None,
+    Master,
+    App(u32),
+    Brightness,
+    Tool(ToolsSubTab),
+}
+
+#[derive(Default)]
+struct Wheel {
+    target: WheelTarget,
+    remainder: i32,
+}
+
+impl Wheel {
+    fn steps(&mut self, target: WheelTarget, delta: i16) -> i32 {
+        // A partial touchpad gesture must not carry across controls or processes.
+        if target != self.target {
+            self.remainder = 0;
+            self.target = target;
+        }
+        self.remainder += i32::from(delta);
+        let steps = self.remainder / 120;
+        self.remainder %= 120;
+        steps
+    }
+}
+
+fn mixer_key(id: Option<HitZoneId>, key: u16) -> Option<(WheelTarget, i16)> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+    let direction = if key == VK_LEFT.0 || key == VK_DOWN.0 { -1 }
+        else if key == VK_RIGHT.0 || key == VK_UP.0 { 1 }
+        else { return None };
+    let target = match id? {
+        HitZoneId::MasterVolumeBar => WheelTarget::Master,
+        HitZoneId::BrightnessBar => WheelTarget::Brightness,
+        HitZoneId::AppVolumeBar(pid) => WheelTarget::App(pid),
+        _ => return None,
+    };
+    Some((target, direction))
+}
+
+fn reconcile_sessions(
+    audio: &mut AudioState,
+    current_route: u64,
+    incoming_route: u64,
+    mut snapshot: AudioState,
+    drag: Option<SliderDrag>,
+) -> bool {
+    if current_route == 0 || incoming_route != current_route {
+        return false;
+    }
+    if let Some(drag) = drag {
+        drag.preserve_app_level(audio, &mut snapshot);
+    }
+    if audio.sessions == snapshot.sessions {
+        return false;
+    }
+    // Master and spectrum events arrive independently and can be newer.
+    audio.sessions = snapshot.sessions;
+    true
+}
+
+fn audio_control_ready(current: u64, presented: u64, switching: bool) -> bool {
+    current != 0 && current == presented && !switching
+}
+
+fn wheel_target(mode: IslandMode, tab: ExpandedTab, tool: ToolsSubTab, zones: &[HitZone], [x,y]: [f32;2]) -> WheelTarget {
+    if mode != IslandMode::Expanded { return WheelTarget::Master; }
+    match tab {
+        ExpandedTab::Tools => WheelTarget::Tool(tool),
+        ExpandedTab::Media => WheelTarget::Master,
+        ExpandedTab::AudioMixer => match zones.iter().rev().find(|z| z.contains(x,y)).map(|z| z.id) {
+            Some(HitZoneId::BrightnessBar) => WheelTarget::Brightness,
+            Some(HitZoneId::AppVolumeBar(pid) | HitZoneId::AppMute(pid)) => WheelTarget::App(pid),
+            Some(HitZoneId::MasterVolumeBar | HitZoneId::MasterMute) => WheelTarget::Master,
+            _ => WheelTarget::None,
+        },
+        _ => WheelTarget::None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SliderDrag {
+    zone: HitZone,
+    last: Option<f32>,
+}
+
+impl SliderDrag {
+    fn begin(zone: HitZone) -> Option<Self> {
+        use HitZoneId::*;
+        matches!(zone.id, MediaSeekBar | MasterVolumeBar | AppVolumeBar(_)
+            | BrightnessBar | WidthBar | RefractionBar).then_some(Self { zone, last: None })
+    }
+
+    fn available(self, tab: ExpandedTab, settings: bool, audio: &AudioState) -> bool {
+        use HitZoneId::*;
+        match self.zone.id {
+            MediaSeekBar => tab == ExpandedTab::Media,
+            MasterVolumeBar | BrightnessBar => tab == ExpandedTab::AudioMixer,
+            AppVolumeBar(pid) => tab == ExpandedTab::AudioMixer && audio.sessions.iter().any(|s| s.pid == pid),
+            WidthBar | RefractionBar => tab == ExpandedTab::System && settings,
+            _ => false,
+        }
+    }
+
+    fn sample(&mut self, release: Option<(f32, f32)>, cursor: Option<f32>, motion: Option<(f32, f32)>) -> Option<f32> {
+        let x = release.map(|p| p.0).or(cursor).or(motion.map(|p| p.0))?;
+        let fraction = ((x - self.zone.left) / (self.zone.right - self.zone.left).max(1.)).clamp(0., 1.);
+        if self.last == Some(fraction) { return None; }
+        self.last = Some(fraction);
+        Some(fraction)
+    }
+
+    fn preserve_app_level(self, current: &AudioState, snapshot: &mut AudioState) {
+        if let (HitZoneId::AppVolumeBar(pid), Some(level)) = (self.zone.id, self.last)
+            && let Some(index) = snapshot.sessions.iter().position(|s| s.pid == pid)
+        {
+            snapshot.sessions[index].volume = level;
+            if let Some(row) = current.sessions.iter().position(|s| s.pid == pid) {
+                let target = row.min(snapshot.sessions.len() - 1);
+                if target != index {
+                    let session = snapshot.sessions.remove(index);
+                    snapshot.sessions.insert(target, session);
+                }
+            }
+        }
+    }
+}
+
 fn request_brightness(state: &mut BrightnessState, revision: &mut u64, level: u8) -> Option<IslandCommand> {
-    if state.level == level && state.supported { return None; }
+    if !state.supported || state.level == level { return None; }
     state.level = level;
     *revision += 1;
     Some(IslandCommand::SetBrightness(*revision, level))
+}
+
+fn update_volume_hud(
+    now: Instant,
+    last_change: &mut Option<Instant>,
+    opacity: &mut Spring,
+    fullscreen_hidden: bool,
+    interrupted: bool,
+) -> bool {
+    let active = !interrupted && last_change.is_some_and(|last| {
+        now.saturating_duration_since(last) < Duration::from_millis(1400)
+    });
+    if !active {
+        *last_change = None;
+    }
+    let target = if active { 1. } else { 0. };
+    // Parked windows skip animation. Never carry a frozen HUD across an
+    // unlock or fullscreen exit, including events drained while locked.
+    if interrupted || fullscreen_hidden {
+        opacity.snap(target);
+    } else {
+        opacity.set_target(target);
+    }
+    active
+}
+
+fn changed_click_action(previous: HitZoneId, next: HitZoneId) -> bool {
+    use HitZoneId::*;
+    matches!((previous, next),
+        (Quick(_), _)
+        | (CameraRecover, _)
+        | (CameraStart, CameraShutter | CameraPermissions)
+        | (CameraShutter | CameraCopy, CameraCopyImage)
+        | (CameraSave, CameraOpen)
+        | (CameraOpen, CameraSave))
+}
+
+fn repeated_click(
+    elapsed: Duration,
+    saved: [f32; 2],
+    pressed: [f32; 2],
+    scale: f32,
+    delay_ms: u32,
+    bounds: [i32; 2],
+) -> bool {
+    elapsed <= Duration::from_millis(delay_ms.into())
+        && (0..2).all(|axis| {
+            (saved[axis] - pressed[axis]).abs() * scale * 2. <= bounds[axis] as f32
+        })
 }
 
 fn accept_release(pressed: Option<HitZoneId>, released: HitZoneId) -> bool {
     use HitZoneId::*;
     // A drag ending on another row, an action button, or a replacement
     // notification must never perform the action under the release point.
-    let paired = |id| matches!(id, Quick(_) | QuickEdit | QuickDrag(_) | QuickPin(_) | ChooseOutput(..) | NextOutputs | ShelfRow(_) | ShelfRemove(_) | ShelfOpen(_) | ShelfCopyFile(_)
-        | ShelfClear | ShelfAddFile | ShelfRemember | ShelfCopyPaths | ShelfOpenFolder | ShelfZip | ShelfImage(_) | ClipQr(_) | ShelfQr | CloseQr
+    let paired = |id| matches!(id, TabMedia | TabTools | TabMixer | TabAgents | TabSystem | CollapseButton
+        | ToolsSubShelf | ToolsSubClips | ToolsSubNotes | ToolsSubFocus | TriggerOcr
+        | PomodoroPreset(_) | PomodoroAdjust(_) | PomodoroToggle | PomodoroReset
+        | BrightnessBar | MasterVolumeBar | MasterMute | AppMute(_) | AppVolumeBar(_)
+        | Settings(_) | ToggleShape | ToggleMaterial | ToggleLiveCapture | ToggleVinyl | ToggleAutoHide
+        | ToggleStartup | Hardware | HardwareNext | Theme(_) | FollowCursor | CycleLanguage
+        | PaletteShortcut | OcrShortcut | CheckUpdates | SkipUpdate | DeferUpdate
+        | Quick(_) | QuickDrag(_) | QuickPin(_) | ChooseOutput(..) | NextOutputs | NextAudioApps | ShelfRow(_) | ShelfRemove(_) | ShelfOpen(_) | ShelfCopyFile(_)
+        | ShelfClear | ShelfAddFile | ShelfRemember | ShelfCopyPaths | ShelfOpenFolder | ShelfZip | ShelfImage(_) | ClipCopy(_) | ClipQr(_) | ShelfQr | CloseQr
         | OpenNotification(_) | DismissNotification(_) | ToolsCamera | CameraStart | CameraPermissions
-        | CameraFilter(_) | CameraShutter | CameraSave | CameraCopyImage | CameraCopy | CameraOpen);
+        | CameraFilter(_) | CameraRecover | CameraShutter | CameraSave | CameraCopyImage | CameraCopy | CameraOpen);
     matches!((pressed,released),(Some(QuickDrag(_)),QuickDrag(_)))
         || pressed == Some(released) || !(pressed.is_some_and(paired) || paired(released))
 }
 
 #[cfg(test)]
+mod edge_tests;
+
+#[cfg(test)]
 mod frame_tests {
+    #[test]
+    fn editor_keys_preserve_composition_and_repeat_only_navigation() {
+        use super::{editor_key, KeyAction, VK_DOWN, VK_UP, VK_ESCAPE, VK_RETURN};
+        let mut keys = Vec::new();
+        for vk in [VK_RETURN, VK_ESCAPE, VK_UP, VK_DOWN] {
+            assert!(!editor_key(&mut keys, vk.0, 0, true));
+            assert!(editor_key(&mut keys, vk.0, 0, false));
+            assert!(editor_key(&mut keys, vk.0, 1 << 30, false));
+        }
+        use KeyAction::*;
+        assert!(matches!(keys.as_slice(), [Enter, Escape, Up, Up, Down, Down]));
+    }
+
+    #[test]
+    fn double_click_on_shortcut_does_not_activate_destination_controls() {
+        use super::{accept_release, changed_click_action, repeated_click, Duration, HitZoneId::*};
+        use island_core::quick::Tool;
+        for (tool, next) in [
+            (Tool::Clipboard, ToolsCamera),
+            (Tool::Camera, ToolsSubFocus),
+            (Tool::Audio, ChooseOutput(0, 0)),
+            (Tool::Audio, MasterVolumeBar),
+            (Tool::Settings, Hardware),
+        ] {
+            let previous = Quick(tool);
+            assert!(changed_click_action(previous, next));
+            assert!(!accept_release(Some(previous), next));
+            for scale in [1., 1.25, 1.5, 2.] {
+                let blocked = |ms, dx| repeated_click(Duration::from_millis(ms),
+                    [380., 59.], [380. + dx / scale, 59.], scale, 500, [4, 4]);
+                assert!(blocked(180, 1.));
+                assert!(!blocked(180, 4.));
+                assert!(!blocked(501, 0.));
+            }
+        }
+        assert!(!accept_release(Some(ClipCopy(42)), ClipCopy(43)));
+        assert!(!accept_release(None, ClipCopy(42)));
+        assert!(accept_release(Some(ClipCopy(42)), ClipCopy(42)));
+    }
+
+    #[test]
+    fn diagonal_quick_access_does_not_enlarge_the_presented_hit_mask() {
+        use super::{Duration, Instant, Spring, TabGuard, WindowBridgeState};
+        use island_core::quick::{Hover, Tool};
+        let target = island_core::quick::row_width(&Tool::DEFAULTS);
+        for dpi in [1.0_f32, 1.25, 1.5, 2.] {
+            for notch in [false, true] {
+                for playing in [false, true] {
+                    for (side, travel_ms) in [(-1., 25), (1., 25), (-1., 55), (1., 55)] {
+                        let mut bridge = WindowBridgeState::new(dpi, 0, 0);
+                        bridge.hit_visible = true;
+                        bridge.layout.notch_blend = if notch { 1. } else { 0. };
+                        bridge.layout.top_y = if notch { 0. } else { 4. };
+                        let cx = bridge.layout.center_x;
+                        let top = bridge.layout.top_y;
+                        let mut width = Spring::new(match (playing, notch) {
+                            (true, true) => 222., (true, false) => 204.,
+                            (false, true) => 148., (false, false) => 136.,
+                        }, 340., 27.);
+                        let mut height = Spring::apple_open(if notch { 30. } else { 28. } + if playing { 2. } else { 0. });
+                        let mut bar = Hover::default();
+                        let now = Instant::now();
+                        let mut guard = TabGuard::new();
+                        let anchor = [cx + side * 50., top + 16.];
+                        assert!(!bar.update(now, true, Some(anchor), false));
+                        assert!(bar.update(now + Duration::from_millis(280), true, Some(anchor), false));
+                        island_core::quick::open_row(&mut width, &mut height, target);
+                        let mut outside = false;
+                        for frame in 0..=30 {
+                            let dt = 1. / 120.;
+                            let t = frame as f32 * dt;
+                            let p = (t * 1000. / travel_ms as f32).min(1.);
+                            let end = if side > 0. { 164. } else { 128. };
+                            let x = ((cx + side * (50. + (end - 50.) * p)) * dpi).round() / dpi;
+                            let y = ((top + 16. + 43. * p) * dpi).round() / dpi;
+                            bridge.layout.width = width.value;
+                            bridge.layout.height = height.value;
+                            let inside = bridge.contains_pixel(x, y);
+                            outside |= !inside;
+                            let protect = bar.approaching_row(inside, x - cx, y - top, target);
+                            let dodge = guard.step(t, x, y, cx, width.value / 2., inside,
+                                protect, true, true, false, false);
+                            assert!(!dodge, "{dpi} {notch} {playing} {side} {frame}");
+                            assert!(bar.update(now + Duration::from_millis(280) + Duration::from_secs_f32(t),
+                                true, inside.then_some([x, y]), false));
+                            if frame == 30 { assert!(inside); }
+                            width.step(dt);
+                            height.step(dt);
+                        }
+                        // A 55 ms path can now stay inside as the bar grows.
+                        // The faster path must exercise the outside grace period.
+                        if travel_ms == 25 { assert!(outside); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn volume_hold_restarts_timeout_and_leaves_no_frozen_fullscreen_hud() {
+        use super::{Duration, Instant, Spring, update_volume_hud};
+        let start = Instant::now();
+        let mut opacity = Spring::morph(0.);
+        let mut last = None;
+        for i in 0..128 {
+            let now = start + Duration::from_millis(i * 40);
+            last = Some(now);
+            assert!(update_volume_hud(now, &mut last, &mut opacity, true, false));
+            assert_eq!(opacity.value, 1.);
+        }
+        let end = last.unwrap() + Duration::from_millis(1400);
+        assert!(update_volume_hud(end - Duration::from_millis(1), &mut last, &mut opacity, true, false));
+        assert!(!update_volume_hud(end, &mut last, &mut opacity, true, false));
+        assert!(!update_volume_hud(end, &mut last, &mut opacity, false, false));
+        assert_eq!((opacity.value, opacity.target, opacity.velocity), (0., 0., 0.));
+    }
+
+    #[test]
+    fn interrupted_volume_feedback_is_discarded_but_normal_fades_are_preserved() {
+        use super::{Duration, Instant, Spring, update_volume_hud};
+        let now = Instant::now();
+        let mut last = Some(now);
+        let mut opacity = Spring::morph(1.);
+        assert!(!update_volume_hud(now, &mut last, &mut opacity, false, true));
+        assert_eq!(last, None);
+        assert_eq!(opacity.value, 0.);
+        assert!(!update_volume_hud(now, &mut last, &mut opacity, false, false));
+        last = Some(now);
+        assert!(update_volume_hud(now, &mut last, &mut opacity, false, false));
+        opacity.step(0.04);
+        assert!(opacity.value > 0.);
+        assert!(!update_volume_hud(now + Duration::from_secs(2), &mut last, &mut opacity, false, false));
+        assert!(opacity.value > 0.);
+        assert_eq!(opacity.target, 0.);
+    }
+
+    #[test]
+    fn double_click_does_not_trigger_replacement_photo_action() {
+        use super::{accept_release, repeated_click, Duration, HitZoneId::*};
+        for scale in [1., 1.25, 1.5, 2.] {
+            let repeated = |ms, dx, dy| repeated_click(Duration::from_millis(ms),
+                [100., 80.], [100. + dx / scale, 80. + dy / scale], scale, 500, [4, 6]);
+            assert!(repeated(150, 1., 2.));
+            assert!(!repeated(501, 0., 0.));
+            assert!(!repeated(100, 3., 0.));
+            assert!(!repeated(100, 0., 4.));
+        }
+        for (first, second) in [(CameraStart, CameraShutter), (CameraStart, CameraPermissions),
+            (CameraShutter, CameraCopyImage), (CameraSave, CameraOpen),
+            (CameraOpen, CameraSave), (CameraCopy, CameraCopyImage)] {
+            assert!(super::changed_click_action(first, second));
+            assert!(!super::changed_click_action(first, first));
+            assert!(!accept_release(None, second));
+            assert!(!accept_release(Some(first), second));
+            assert!(accept_release(Some(second), second));
+        }
+        assert!(!super::changed_click_action(CameraShutter, CameraSave));
+        assert!(!accept_release(Some(CameraSave), CameraOpen));
+        assert!(accept_release(Some(CameraOpen), CameraOpen));
+    }
+
+    #[test]
+    fn arrow_keys_only_adjust_focused_mixer_sliders() {
+        use super::*;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LEFT, VK_RIGHT};
+        for (id, target) in [(HitZoneId::MasterVolumeBar, WheelTarget::Master),
+            (HitZoneId::BrightnessBar, WheelTarget::Brightness),
+            (HitZoneId::AppVolumeBar(42), WheelTarget::App(42))]
+        {
+            for key in [VK_LEFT, VK_DOWN] { assert_eq!(mixer_key(Some(id), key.0), Some((target, -1))); }
+            for key in [VK_RIGHT, VK_UP] { assert_eq!(mixer_key(Some(id), key.0), Some((target, 1))); }
+            assert_eq!(mixer_key(Some(id), VK_RETURN.0), None);
+        }
+        assert_eq!(mixer_key(None, VK_RIGHT.0), None);
+        assert_eq!(mixer_key(Some(HitZoneId::MasterMute), VK_UP.0), None);
+    }
+
+    #[test]
+    fn wheel_targets_the_slider_under_the_pointer() {
+        use super::*;
+        let zones = [HitZoneId::MasterVolumeBar, HitZoneId::BrightnessBar, HitZoneId::AppVolumeBar(42)]
+            .into_iter().enumerate().map(|(i,id)| HitZone {
+                id, left: 100., right: 300., top: i as f32 * 24., bottom: i as f32 * 24. + 18.,
+            }).collect::<Vec<_>>();
+        let target = |tab, y| wheel_target(IslandMode::Expanded, tab, ToolsSubTab::Notes, &zones, [120., y]);
+        assert_eq!(target(ExpandedTab::AudioMixer, 9.), WheelTarget::Master);
+        assert_eq!(target(ExpandedTab::AudioMixer, 33.), WheelTarget::Brightness);
+        assert_eq!(target(ExpandedTab::AudioMixer, 57.), WheelTarget::App(42));
+        assert_eq!(target(ExpandedTab::AudioMixer, 44.), WheelTarget::None);
+        assert_eq!(target(ExpandedTab::System, 9.), WheelTarget::None);
+        assert_eq!(target(ExpandedTab::Tools, 9.), WheelTarget::Tool(ToolsSubTab::Notes));
+        assert_eq!(wheel_target(IslandMode::Compact, ExpandedTab::System, ToolsSubTab::Notes,
+            &zones, [120.,33.]), WheelTarget::Master);
+        let mut wheel = Wheel::default();
+        assert_eq!(wheel.steps(WheelTarget::Master, 90), 0);
+        assert_eq!(wheel.steps(WheelTarget::Brightness, 30), 0);
+        assert_eq!(wheel.steps(WheelTarget::Brightness, 90), 1);
+        assert_eq!(wheel.steps(WheelTarget::App(1), -90), 0);
+        assert_eq!(wheel.steps(WheelTarget::App(2), -30), 0);
+        assert_eq!(wheel.steps(WheelTarget::App(2), -210), -2);
+    }
+
+    #[test]
+    fn dragging_off_a_slider_or_tab_does_not_trigger_another_control() {
+        use super::{accept_release, HitZoneId::*};
+        let targets = [MasterVolumeBar, BrightnessBar, AppVolumeBar(1), AppVolumeBar(2),
+            MasterMute, TabMedia, TabTools, TabSystem, TabMixer, TabAgents, CollapseButton,
+            ToolsSubNotes, ToolsSubShelf, ToolsSubClips, ToolsSubFocus, ToolsCamera, TriggerOcr];
+        for down in targets {
+            for up in targets {
+                assert_eq!(accept_release(Some(down), up), down == up);
+            }
+        }
+    }
+
+    #[test]
+    fn unchanged_mixer_polls_do_not_request_frames_or_restore_stale_rows() {
+        use super::*;
+        let mut audio = AudioState { master_volume: 0.63, ..Default::default() };
+        let mut snapshot = AudioState::default();
+        snapshot.sessions.push(island_core::AppAudioSession {
+            pid: 4, name: "Player".into(), volume: 0.5, muted: false,
+        });
+        let mut frames = FrameState::default();
+        assert!(reconcile_sessions(&mut audio, 2, 2, snapshot.clone(), None));
+        frames.presented_at(Instant::now(), true, false);
+        let original = audio.sessions.as_ptr();
+        for _ in 0..150 {
+            let changed = reconcile_sessions(&mut audio, 2, 2, snapshot.clone(), None);
+            assert!(!frames.needs_render(true, changed, false));
+        }
+        assert_eq!(audio.sessions.as_ptr(), original);
+        assert!(!reconcile_sessions(&mut audio, 2, 1, AudioState::default(), None));
+        assert_eq!(audio.sessions.len(), 1);
+        for change in 0..5 {
+            match change {
+                0 => snapshot.sessions[0].volume = 0.73,
+                1 => snapshot.sessions[0].muted = true,
+                2 => snapshot.sessions[0].name = "Browser".into(),
+                3 => snapshot.sessions[0].pid = 5,
+                _ => snapshot.sessions.clear(),
+            }
+            let changed = reconcile_sessions(&mut audio, 2, 2, snapshot.clone(), None);
+            assert!(frames.needs_render(true, changed, false));
+        }
+        assert_eq!(audio.master_volume, 0.63);
+        assert!(audio.sessions.is_empty());
+    }
+
+    #[test]
+    fn audio_controls_wait_for_the_new_output_frame() {
+        use super::audio_control_ready;
+        assert!(!audio_control_ready(0, 0, false));
+        assert!(audio_control_ready(1, 1, false));
+        assert!(!audio_control_ready(1, 1, true));
+        assert!(!audio_control_ready(0, 1, false));
+        assert!(!audio_control_ready(2, 1, false));
+        assert!(audio_control_ready(2, 2, false));
+    }
+
+    #[test]
+    fn slider_stays_on_pressed_pid_and_uses_actual_release_even_across_rows() {
+        use super::*;
+        use island_core::AppAudioSession;
+        let zone = HitZone { id: HitZoneId::AppVolumeBar(42), left: 100., right: 300., top: 80., bottom: 98. };
+        let mut drag = SliderDrag::begin(zone).unwrap();
+        assert!(SliderDrag::begin(HitZone { id: HitZoneId::MasterMute, ..zone }).is_none());
+        let mut audio = AudioState::default();
+        audio.sessions = [11, 42].into_iter().map(|pid| AppAudioSession {
+            pid, name: "Microsoft Edge".into(), volume: 0.1, muted: false,
+        }).collect();
+        assert!(drag.available(ExpandedTab::AudioMixer, false, &audio));
+        assert_eq!(drag.sample(None, None, Some((240., 90.))), Some(0.7));
+        assert_eq!(drag.sample(None, Some(500.), None), Some(1.));
+        assert_eq!(drag.sample(None, Some(501.), None), None);
+        assert_eq!(drag.sample(None, Some(-1.), None), Some(0.));
+        assert_eq!(drag.sample(Some((180., 40.)), Some(210.), Some((120., 90.))), Some(0.4));
+        let mut incoming = audio.clone();
+        incoming.sessions.reverse();
+        drag.preserve_app_level(&audio, &mut incoming);
+        audio = incoming;
+        assert_eq!(audio.sessions[1].pid, 42);
+        assert_eq!(audio.sessions[0].volume, 0.1);
+        assert_eq!(audio.sessions[1].volume, 0.4);
+        assert!(!drag.available(ExpandedTab::System, true, &audio));
+        audio.sessions.pop();
+        assert!(!drag.available(ExpandedTab::AudioMixer, false, &audio));
+    }
+
+    #[test]
+    fn brightness_drag_outside_stage_keeps_final_level_at_each_dpi() {
+        use super::*;
+        for dpi in [1., 1.25, 1.5, 2.] {
+            let bridge = WindowBridgeState::new(dpi, -1920, -100);
+            let mut drag = SliderDrag::begin(HitZone {
+                id: HitZoneId::BrightnessBar, left: 200., right: 400., top: 60., bottom: 78.,
+            }).unwrap();
+            let mut state = BrightnessState { supported: true, level: 50 };
+            let mut revision = 0;
+            for (x, level) in [(380., 90), (20., 0), (900., 100), (304., 52)] {
+                let stage = bridge.screen_to_stage([-1920 + (x * dpi) as i32, -200]);
+                let value = drag.sample(None, Some(stage[0]), None).unwrap();
+                assert_eq!((value * 100.).round() as u8, level);
+                assert!(request_brightness(&mut state, &mut revision, level).is_some());
+                assert!(drag.sample(None, Some(stage[0]), None).is_none());
+            }
+            assert!(drag.sample(Some((304., -100.)), None, None).is_none());
+            assert_eq!((state.level, revision), (52, 4));
+        }
+    }
+
     #[test]
     fn brightness_drag_deduplicates_and_versions_reversals() {
         use super::*;
-        let mut state = BrightnessState { supported: true, level: 40 };
+        let mut state = BrightnessState { supported: false, level: 40 };
         let mut revision = 0;
+        assert!(request_brightness(&mut state, &mut revision, 95).is_none());
+        assert_eq!((state.level, revision), (40, 0));
+        state.supported = true;
         for (target, expected) in [(90, 1), (5, 2), (90, 3), (100, 4)] {
             assert!(matches!(request_brightness(&mut state, &mut revision, target),
                 Some(IslandCommand::SetBrightness(id, level)) if id == expected && level == target));
@@ -3411,6 +4344,13 @@ mod frame_tests {
                 let packed = (rect.left + x) as u16 as u32 | (((rect.top + y) as u16 as u32) << 16);
                 SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(packed as isize))).0
             };
+            bridge.stage_left = rect.left;
+            bridge.stage_top = rect.top;
+            let scroll = |x: i32, y: i32| {
+                let packed = (rect.left + x) as u16 as u32 | (((rect.top + y) as u16 as u32) << 16);
+                let delta = windows::Win32::Foundation::WPARAM(((-120i16) as u16 as usize) << 16);
+                SendMessageW(hwnd, WM_MOUSEWHEEL, Some(delta), Some(LPARAM(packed as isize)));
+            };
             let mut mismatches = 0;
             for dpi in [1., 1.25, 1.5, 2.] {
                 bridge.dpi_scale = dpi;
@@ -3423,7 +4363,45 @@ mod frame_tests {
                 mismatches += usize::from(hit(x - (120. * dpi) as i32, y) != HTTRANSPARENT as isize);
                 mismatches += usize::from(hit(x, (44. * dpi) as i32) != HTTRANSPARENT as isize);
                 bridge.probe_drop = false;
+                scroll(x, y);
                 bridge.hit_visible = true;
+                scroll(0, 0);
+                scroll(x, y);
+                assert_eq!(bridge.pending_wheel, [([380., 20.], -120)]);
+                bridge.pending_wheel.clear();
+                // Deliver a complete drag in a single pump batch. The up
+                // coordinate must win even when the last move was elsewhere.
+                let send = |message, x: f32, y: f32| {
+                    let packed = (x * dpi) as i16 as u16 as u32
+                        | (((y * dpi) as i16 as u16 as u32) << 16);
+                    SendMessageW(hwnd, message, None, Some(LPARAM(packed as isize)));
+                };
+                let zone = super::HitZone {
+                    id: super::HitZoneId::BrightnessBar, left: 200., right: 400., top: 60., bottom: 78.,
+                };
+                send(WM_LBUTTONDOWN, 220., 68.);
+                send(WM_MOUSEMOVE, 396., 68.);
+                send(super::WM_MOUSELEAVE, 0., 0.);
+                send(WM_LBUTTONUP, 304., -20.);
+                let origin = bridge.press_origin.take().unwrap();
+                assert!(zone.contains(origin.0, origin.1));
+                assert_eq!(bridge.pending_clicks, [(304., -20.)]);
+                let mut drag = super::SliderDrag::begin(zone).unwrap();
+                assert_eq!(drag.sample(bridge.pending_clicks.pop(), None,
+                    bridge.pending_drag_pos.take()), Some(0.52));
+                assert!(!bridge.mouse_down);
+                bridge.text_targets.push(super::HitZone { id: super::HitZoneId::NoteInput, ..zone });
+                send(WM_LBUTTONDOWN, 220., 68.);
+                send(super::WM_MOUSELEAVE, 0., 0.);
+                assert!(bridge.mouse_down && super::GetCapture() == hwnd);
+                send(WM_LBUTTONUP, 304., -20.);
+                assert_ne!(super::GetCapture(), hwnd);
+                assert_eq!(bridge.pending_clicks.pop(), Some((304., -20.)));
+                send(WM_LBUTTONDOWN, 220., 68.);
+                super::ReleaseCapture()?;
+                assert!(!bridge.mouse_down && !bridge.selecting_text);
+                assert!(bridge.press_origin.is_none() && bridge.pending_drag_pos.is_none());
+                bridge.text_targets.clear();
                 bridge.layout.reach_x = 2.;
                 for notch in [0., 0.35, 1.] {
                     bridge.layout.notch_blend = notch;
@@ -3460,7 +4438,7 @@ mod frame_tests {
     #[test]
     fn shelf_and_banner_clicks_require_matching_press_and_release() {
         use super::{accept_release, HitZoneId::*};
-        for action in [ChooseOutput(0, 1), NextOutputs, ShelfRow(1), ShelfOpen(1), ShelfRemove(1), ShelfClear, ShelfZip,
+        for action in [ChooseOutput(0, 1), NextOutputs, NextAudioApps, ShelfRow(1), ShelfOpen(1), ShelfRemove(1), ShelfClear, ShelfZip,
                        OpenNotification(1), DismissNotification(1)] {
             assert!(accept_release(Some(action), action));
             assert!(!accept_release(None, action));
@@ -3530,14 +4508,97 @@ mod frame_tests {
 
     #[test]
     fn playback_only_animates_the_visible_player() {
-        assert!(media_motion(IslandMode::Compact, ExpandedTab::Tools, true));
-        assert!(media_motion(IslandMode::Expanded, ExpandedTab::Media, true));
-        assert!(!media_motion(IslandMode::Expanded, ExpandedTab::Tools, true));
-        assert!(!media_motion(IslandMode::Expanded, ExpandedTab::Media, false));
-        assert!(!media_motion(IslandMode::Idle, ExpandedTab::Media, true));
+        assert!(media_motion(IslandMode::Compact, ExpandedTab::Tools, true, false));
+        assert!(!media_motion(IslandMode::Compact, ExpandedTab::Tools, true, true));
+        assert!(media_motion(IslandMode::Expanded, ExpandedTab::Media, true, true));
+        assert!(!media_motion(IslandMode::Expanded, ExpandedTab::Tools, true, false));
+        assert!(!media_motion(IslandMode::Expanded, ExpandedTab::Media, false, false));
+        assert!(!media_motion(IslandMode::Idle, ExpandedTab::Media, true, false));
     }
 
     use std::time::{Instant, Duration};
+
+    #[test]
+    fn shortcut_conflicts_preserve_the_working_key_and_recover_after_startup() {
+        let mut cfg = island_core::Config::default();
+        for palette in [true, false] {
+            assert!(!super::switch_shortcut(&mut cfg, palette, |_| false, |_| panic!()));
+            assert!(!cfg.alternate_palette && !cfg.alternate_ocr);
+            let calls = std::cell::RefCell::new(Vec::new());
+            assert!(!super::switch_shortcut(&mut cfg, palette, |alt| alt, |alt| {
+                calls.borrow_mut().push(alt);
+                alt
+            }));
+            assert_eq!(calls.into_inner(), [false, true]);
+            assert!(!cfg.alternate_palette && !cfg.alternate_ocr);
+            cfg.palette_unavailable = palette;
+            cfg.ocr_unavailable = !palette;
+            assert!(super::switch_shortcut(&mut cfg, palette, |alt| alt, |_| panic!()));
+            assert_eq!((cfg.alternate_palette, cfg.alternate_ocr), (palette, !palette));
+            assert!(!cfg.palette_unavailable && !cfg.ocr_unavailable);
+            assert!(super::switch_shortcut(&mut cfg, palette, |alt| !alt, |alt| alt));
+        }
+    }
+
+    #[test]
+    fn idle_clock_rolls_over_at_the_minute_and_handles_manual_changes() {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        let mut clock = super::IdleClock::default();
+        let now = Instant::now();
+        let mut local = SYSTEMTIME {
+            wHour: 23, wMinute: 59, wSecond: 59, wMilliseconds: 981,
+            wDay: 31, wMonth: 12, ..Default::default()
+        };
+        assert!(clock.refresh(now, local));
+        assert_eq!((&*clock.time, &*clock.date), ("23:59", "31/12"));
+        let next = now + Duration::from_millis(19);
+        assert_eq!(clock.next, Some(next));
+        let buffers = (clock.time.as_ptr(), clock.date.as_ptr());
+        local = SYSTEMTIME { wMonth: 1, wDay: 1, ..Default::default() };
+        assert!(clock.refresh(next, local));
+        assert_eq!((&*clock.time, &*clock.date), ("00:00", "01/01"));
+        assert_eq!(clock.next, Some(next + Duration::from_secs(60)));
+        local.wSecond = 23;
+        assert!(!clock.refresh(next, local));
+        assert_eq!(clock.next, Some(next + Duration::from_secs(37)));
+        local.wHour = 8;
+        assert!(clock.refresh(next, local));
+        assert_eq!(clock.time, "08:00");
+        assert_eq!((clock.time.as_ptr(), clock.date.as_ptr()), buffers);
+    }
+
+    #[test]
+    fn static_notice_over_music_redraws_only_on_visible_changes() {
+        use island_core::notification::Banner;
+        let mut banner = Banner::default();
+        let mut frames = FrameState::default();
+        let now = Instant::now();
+        let mut first = super::update_notice("A".into(), "");
+        first.id = 42;
+        let mut second = first.clone();
+        second.id = 43;
+        banner.push(first.clone());
+        let original = banner.display_key();
+        frames.presented_at(now, true, false);
+        banner.push(second);
+        for _ in 0..360 {
+            banner.tick(1. / 120., false);
+            let moving = media_motion(IslandMode::Compact, ExpandedTab::Media, true, banner.active.is_some());
+            assert!(!frames.needs_render(true, banner.display_key() != original, moving));
+        }
+        first.title = "Edited".into();
+        banner.push(first);
+        let edited = banner.display_key();
+        assert!(frames.needs_render(true, original != edited, false));
+        banner.tick(5., true);
+        assert_eq!(banner.display_key(), edited);
+        banner.tick(4.1, false);
+        assert_eq!(banner.active.as_ref().unwrap().id, 43);
+        assert!(frames.needs_render(true, banner.display_key() != edited, false));
+        banner.tick(4.1, false);
+        assert!(banner.display_key().is_none());
+        assert!(media_motion(IslandMode::Compact, ExpandedTab::Media, true, banner.active.is_some()));
+    }
 
     #[test]
     fn retry_a_dropped_static_frame_without_spinning_or_losing_last_presentation() {

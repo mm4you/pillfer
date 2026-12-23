@@ -3,7 +3,7 @@ use std::cell::Cell;
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
-        Controls::{EM_GETSEL, EM_REPLACESEL},
+        Controls::EM_REPLACESEL,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -39,11 +39,11 @@ impl InlineIme {
     }
 
     fn show(&self, hwnd: HWND, text: &[u16], offset: usize) {
-        let mut buf = [0u16; 481];
-        let len = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
-        let sel = unsafe { SendMessageW(hwnd, EM_GETSEL, None, None) }.0 as usize;
-        let start = (sel & 0xffff).min(len);
-        let end = (sel >> 16).clamp(start, len);
+        let buf = crate::note_input::edit_units(hwnd);
+        let len = buf.len();
+        let (anchor, endpoint) = crate::note_input::edit_selection(hwnd);
+        let start = (anchor as usize).min(len);
+        let end = (endpoint as usize).clamp(start, len);
         let mut line = Vec::from(&buf[..start]);
         line.extend_from_slice(text);
         line.extend_from_slice(&buf[end..len]);

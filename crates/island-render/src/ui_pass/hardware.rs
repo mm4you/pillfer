@@ -89,10 +89,10 @@ impl UiPass {
         };
         let mid = (left + right) * 0.5;
         for (name, x, r, p, c) in [
-            ("CPU", left, mid - 9., stats.cpu, stats.cpu_temp),
-            ("GPU", mid + 9., right, stats.gpu, stats.gpu_temp),
+            (snap.locale.t("cpu_label"), left, mid - 9., stats.cpu, stats.cpu_temp),
+            (snap.locale.t("gpu_label"), mid + 9., right, stats.gpu, stats.gpu_temp),
         ] {
-            let pct = p.map(|v| format!("{v:.0}%")).unwrap_or_else(|| "—".into());
+            let pct = p.filter(|v| v.is_finite()).map_or("—", |v| snap.locale.percent(v.round() as u8));
             label(
                 &format!("{name}   {pct}"),
                 x,
@@ -120,12 +120,13 @@ impl UiPass {
             .memory
             .map(|(u, n)| usage(u, n))
             .unwrap_or_else(|| ("—".into(), None));
-        label("RAM", left, 57., right, &self.font_small, 0.98);
+        label(snap.locale.t("ram_label"), left, 57., right, &self.font_small, 0.98);
         label(&ram, left, 57., right, &self.font_small_right, 0.9);
         bar(left, 78., right, p);
         let pages = stats.drives.len().div_ceil(3).max(1);
         let page = snap.drive_page % pages;
-        label(t("hw_disk"), left, 90., mid, &self.font_small, 0.65);
+        let inset = if self.glyph(ctx,Glyph::HardDrive,left+7.,top+100.,0.7*alpha) {20.} else {0.};
+        label(t("hw_disk"), left+inset, 90., mid, &self.font_small, 0.65);
         if pages > 1 {
             button(
                 HitZoneId::HardwareNext,

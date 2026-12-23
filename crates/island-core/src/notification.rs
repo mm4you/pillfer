@@ -10,8 +10,26 @@ pub struct Notice {
 }
 
 pub const PILLFER_UPDATE_APP_ID: &str = "pillfer-update";
+pub const PHOTO_NOTICE_ID: u32 = u32::MAX - 1;
 
 impl Notice {
+    pub fn is_saved_photo(&self) -> bool {
+        self.id == PHOTO_NOTICE_ID && self.app_id.is_empty()
+            && self.meeting_url.is_none() && self.created_ticks == 0
+    }
+
+    pub fn photo_saved(locale: &crate::i18n::Locale) -> Self {
+        Self {
+            id: PHOTO_NOTICE_ID,
+            app_id: String::new(),
+            app: locale.t("camera").into(),
+            title: locale.t("photo_saved_short").into(),
+            body: locale.t("photo_open").into(),
+            meeting_url: None,
+            created_ticks: 0,
+        }
+    }
+
     pub fn is_pillfer_update(&self) -> bool {
         self.app_id == PILLFER_UPDATE_APP_ID
     }
@@ -32,15 +50,27 @@ pub struct Banner {
     pub active: Option<Notice>,
     pub remaining: f32,
     pub elapsed: f32,
+    revision: u64,
     queue: std::collections::VecDeque<Notice>,
 }
 
 impl Banner {
+    /// The timer changes every tick. Only a new visible item or an edit
+    /// to the current one requires a fresh frame for a static banner.
+    pub fn display_key(&self) -> Option<(u32, u64)> {
+        self.active.as_ref().map(|notice| (notice.id, self.revision))
+    }
+
+    fn replace_active(&mut self, notice: Option<Notice>) {
+        self.active = notice;
+        self.revision = self.revision.wrapping_add(1);
+        self.remaining = 4.0;
+        self.elapsed = 0.0;
+    }
+
     pub fn push(&mut self, notice: Notice) {
         if self.active.as_ref().is_some_and(|n| n.id == notice.id) {
-            self.active = Some(notice);
-            self.remaining = 4.0;
-            self.elapsed = 0.0;
+            self.replace_active(Some(notice));
             return;
         }
         self.queue.retain(|n| n.id != notice.id);
@@ -53,9 +83,8 @@ impl Banner {
 
     fn show_next(&mut self) {
         if self.active.is_none() {
-            self.active = self.queue.pop_front();
-            self.remaining = 4.0;
-            self.elapsed = 0.0;
+            let next = self.queue.pop_front();
+            self.replace_active(next);
         }
     }
 
