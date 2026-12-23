@@ -78,11 +78,13 @@ pub struct UiSnapshot<'a> {
     pub idle_date: &'a str,
     pub settings: SettingsPage,
     pub quick_open: bool,
+    pub edge: Option<island_core::quick::Edge>,
     pub quick_stats: Option<&'a island_core::hardware::Stats>,
     pub shortcut_error: bool,
     pub weather: Option<(i16, u8)>,
     pub battery: &'a BatteryState,
     pub brightness: &'a BrightnessState,
+    pub brightness_pending: bool,
     pub agents: &'a AgentState,
     pub shelf: &'a [ShelfItem],
     pub selected_files: &'a [u64],
@@ -746,7 +748,9 @@ impl UiPass {
             }
         }
 
-        if l.sub_radius > 9.0 && master_alpha > 0.05 {
+        if let Some(side) = snap.edge {
+            self.draw_edge_drop(ctx, snap, side, master_alpha);
+        } else if l.sub_radius > 9.0 && master_alpha > 0.05 {
             self.draw_metaball_orb(ctx, snap, master_alpha);
         }
 
@@ -754,6 +758,53 @@ impl UiPass {
             ctx.EndDraw(None, None)?;
         }
         Ok(())
+    }
+
+    fn draw_edge_drop(&self, ctx: &DrawContext<'_>, snap: &UiSnapshot<'_>, side: island_core::quick::Edge, alpha: f32) {
+        use island_core::quick::Edge;
+        let l = snap.layout;
+        let half = l.sub_half_span + l.sub_radius;
+        let (left, right) = (l.sub_center_x - half, l.sub_center_x + half);
+        let cy = l.sub_center_y;
+        let (top, bottom) = (cy - l.sub_radius, cy + l.sub_radius);
+        if side == Edge::Hardware {
+            let stats = snap.quick_stats;
+            let ram = stats.and_then(|s| s.memory).and_then(|(used, total)| {
+                (total > 0).then(|| 100. * used as f64 / total as f64)
+            });
+            let opacity = alpha * smoothstep(218., 241., right - left);
+            let width = (right - left - 18.) / 3.;
+            for (index, (key, value)) in [
+                ("cpu_label", stats.and_then(|s| s.cpu)),
+                ("gpu_label", stats.and_then(|s| s.gpu)),
+                ("ram_label", ram),
+            ].into_iter().enumerate() {
+                let x = left + 9. + width * index as f32;
+                let label = value.filter(|n| n.is_finite())
+                    .map_or("—", |n| snap.locale.percent(n.clamp(0., 100.).round() as u8));
+                draw_text(ctx, snap.locale.t(key), &self.font_small,
+                    D2D_RECT_F { left: x + 6., top, right: x + width * 0.5, bottom }, neutral(0.68 * opacity));
+                draw_text(ctx, label, &self.font_small_right,
+                    D2D_RECT_F { left: x + width * 0.5, top, right: x + width - 6., bottom }, neutral(opacity));
+            }
+            return;
+        }
+        let a = alpha * smoothstep(60., 71., right - left);
+        if a < 0.01 { return; }
+        let text = if side == Edge::Brightness {
+            self.glyph(ctx, Glyph::Sun, left + 16., cy, a);
+            if snap.brightness_pending { "…" }
+            else if !snap.brightness.supported { "—" }
+            else { snap.locale.percent(snap.brightness.level.min(100)) }
+        } else {
+            let muted = snap.audio.master_muted;
+            let level = if muted { 0. } else { snap.audio.master_volume.clamp(0., 1.) };
+            draw_text(ctx, speaker_glyph(muted, level), &self.font_speaker,
+                D2D_RECT_F { left: left + 6., top, right: left + 26., bottom }, neutral(a));
+            snap.locale.volume_label(level)
+        };
+        draw_text(ctx, text, &self.font_small_right,
+            D2D_RECT_F { left: left + 26., top, right: right - 10., bottom }, neutral(a));
     }
 
     fn draw_volume_hud(&self, ctx: &DrawContext<'_>, snap: &UiSnapshot<'_>, rect: D2D_RECT_F, alpha: f32) {
@@ -764,8 +815,7 @@ impl UiPass {
         let muted = snap.audio.master_muted;
         let level = if muted { 0.0 } else { snap.audio.master_volume.clamp(0.0, 1.0) };
         let ink = neutral(a);
-        let speaker = speaker_glyph(muted, level);
-        draw_text(ctx, speaker, &self.font_speaker,
+        draw_text(ctx, speaker_glyph(muted, level), &self.font_speaker,
             D2D_RECT_F { left: left + 9.0, top, right: left + 29.0, bottom }, ink);
         let x = left + 36.0;
         let end = right - 50.0;

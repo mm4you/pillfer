@@ -58,6 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::w;
 use crate::launch::{Launches, Target};
 use island_core::geometry::SettingsPage;
+use island_core::quick::{Edge, EdgeHover};
 use island_core::notification::PHOTO_NOTICE_ID;
 use crate::imports::{Imports, Source};
 
@@ -440,6 +441,11 @@ pub fn run_island_loop(
     let mut export_feedback = None;
     let mut settings = SettingsPage::Home;
     let mut quick_hover = island_core::quick::Hover::default();
+    let mut edge_hover = EdgeHover::default();
+    let mut edge_motion = island_core::quick::EdgeMotion::default();
+    let mut presented_edge = None;
+    let mut edges_enabled = false;
+    let mut edge_brightness = EdgeBrightness::default();
     let mut quick_monitor: Option<island_providers::hardware::Monitor> = None;
     let mut shortcut_error = false;
     use island_providers::share::{self, Share};
@@ -700,6 +706,7 @@ pub fn run_island_loop(
         });
         let mut refreshed_outputs = None;
         let mut refreshed_sessions = None;
+        let mut brightness_reply = None;
         // Use wall time for the timer, not the animation step (capped at 50 ms).
         let tick = Instant::now();
         let previous_secs = pomodoro.remaining_secs;
@@ -736,6 +743,7 @@ pub fn run_island_loop(
                 IslandEvent::SpectrumUpdated(_) => false,
                 // Compare rows after resolving the route and drag below.
                 IslandEvent::AudioSessionsUpdated(..) => false,
+                IslandEvent::BrightnessUpdated(..) if presented_edge == Some(Edge::Brightness) => true,
                 IslandEvent::ClipboardUpdated(_) | IslandEvent::BrightnessUpdated(..) => {
                     mode == IslandMode::Expanded
                 }
@@ -788,7 +796,7 @@ pub fn run_island_loop(
                         if matches!(pressed_zone, Some(HitZoneId::MasterMute | HitZoneId::AppMute(_))) {
                             pressed_zone = None;
                         }
-                    } else if feedback {
+                    } else if feedback && edge_hover.target() != Some(Edge::Volume) {
                         last_vol_hud_at = Some(Instant::now());
                     }
                     if switched || !active_drag_zone.is_some_and(|drag| drag.zone.id == HitZoneId::MasterVolumeBar) {
@@ -832,9 +840,10 @@ pub fn run_island_loop(
                 IslandEvent::BatteryUpdated(b) => {
                     battery = b;
                 }
-                IslandEvent::BrightnessUpdated(revision, br) => {
-                    if revision == brightness_revision {
+                IslandEvent::BrightnessUpdated(revision, ticket, br) => {
+                    if revision == brightness_revision && ticket == edge_brightness.ticket {
                         brightness = br;
+                        brightness_reply = Some(ticket);
                     }
                 }
                 IslandEvent::ClipboardUpdated(c) => {
@@ -1426,7 +1435,12 @@ pub fn run_island_loop(
         }
         let can_adjust = audio_control_ready(audio_route, presented_route, outputs.switching);
         let scrolls = bridge.pending_wheel.drain(..).map(|(point, delta)| {
-            (wheel_target(mode, tab, tools_sub, &hit_zones, point), delta, false)
+            let target = if mode != IslandMode::Expanded && edges_enabled {
+                edge_wheel(edge_hover.wheel_edge(&bridge.layout, point))
+            } else {
+                wheel_target(mode, tab, tools_sub, &hit_zones, point)
+            };
+            (target, delta, false)
         });
         for (target, delta, keyboard) in scrolls.chain(key_adjustments.into_iter().map(|(t, d)| (t, d, true))) {
             if active_drag_zone.is_some() || bridge.mouse_down
@@ -1452,13 +1466,21 @@ pub fn run_island_loop(
                 WheelTarget::Master => {
                     audio.master_volume = (audio.master_volume + steps as f32 * 0.05).clamp(0., 1.);
                     let _ = cmd_tx.send(IslandCommand::SetMasterVolume { route: audio_route, volume: audio.master_volume });
-                    last_vol_hud_at = Some(Instant::now());
+                    if edge_hover.target() != Some(Edge::Volume) {
+                        last_vol_hud_at = Some(Instant::now());
+                    }
                 }
                 WheelTarget::App(pid) => {
                     if let Some(app) = audio.sessions.iter_mut().find(|app| app.pid == pid) {
                         app.volume = (app.volume + steps as f32 * 0.05).clamp(0., 1.);
                         let _ = cmd_tx.send(IslandCommand::SetAppVolume { route: audio_route, pid, volume: app.volume });
                     }
+                }
+                WheelTarget::Brightness if mode != IslandMode::Expanded && !edge_brightness.ready() => {
+                    if let Some(cmd) = edge_brightness.start() {
+                        let _ = cmd_tx.send(cmd);
+                    }
+                    edge_brightness.queue(steps);
                 }
                 WheelTarget::Brightness if brightness.supported => {
                     let level = (i32::from(brightness.level) + steps * 5).clamp(0, 100) as u8;
@@ -2388,6 +2410,10 @@ pub fn run_island_loop(
         if is_parked || fullscreen_hidden || interrupted {
             quick_monitor = None;
             quick_hover = Default::default();
+            edge_hover = Default::default();
+            edge_brightness.leave();
+            edges_enabled = false;
+            presented_edge = None;
             bridge.hovered = false;
         }
         if is_parked || fullscreen_hidden || interrupted || mode != IslandMode::Expanded || tab != ExpandedTab::System || drop_ready {
@@ -2574,13 +2600,41 @@ pub fn run_island_loop(
 
         sp_drop.set_target(if should_show { 1.0 } else { 0.0 });
 
+        let can_hover = should_show && !is_parked && !fullscreen_hidden && !bridge.session.inactive()
+            && mode != IslandMode::Expanded && sp_expand.value < 0.05
+            && !drop_ready && suction.is_none() && notice.is_none() && !tray.popup_open() && !now_toast_active;
+        let allow_edges = can_hover && !quick_hover.is_open() && !tab_dodge_active;
+        let over_button = hit_zones.iter().rev().any(|z| {
+            z.id != HitZoneId::IslandBody && z.contains(lx_cur, ly_cur)
+        });
+        let edge = edge_hover.update(clock_now, &bridge.layout,
+            (allow_edges && bridge.hovered && !over_button && !lbutton_down_now).then_some([lx_cur, ly_cur]));
+        if edge_hover.target() != Some(Edge::Brightness) {
+            edge_brightness.leave();
+        } else if edge == Some(Edge::Brightness) && let Some(cmd) = edge_brightness.start() {
+            let _ = cmd_tx.send(cmd);
+        }
+        // Re-check hover after pumping input. A late read must not change
+        // brightness if the pointer left or the session was interrupted.
+        if brightness_reply == Some(edge_brightness.ticket)
+            && let Some(level) = edge_brightness.finish(brightness)
+            && let Some(cmd) = request_brightness(&mut brightness, &mut brightness_revision, level)
+        {
+            let _ = cmd_tx.send(cmd);
+            dirty = true;
+        }
+        dirty |= presented_edge != edge;
+        if !allow_edges {
+            dirty |= edge_motion.side.is_some();
+            edge_motion = Default::default();
+        } else {
+            animating |= edge_motion.step(edge, dt);
+        }
         let quick_open = quick_hover.update(clock_now,
-            should_show && !is_parked && !fullscreen_hidden && !bridge.session.inactive()
-            && mode != IslandMode::Expanded && sp_expand.value < 0.05 && !config.quick_tools.is_empty()
-            && !drop_ready && suction.is_none() && notice.is_none() && !vol_hud_on
-            && sp_vol_hud.value < 0.05 && !tray.popup_open() && !now_toast_active,
+            can_hover && !vol_hud_on && sp_vol_hud.value < 0.05
+                && !config.quick_tools.is_empty() && edge_hover.target().is_none(),
             bridge.hovered.then_some([lx_cur, ly_cur]), lbutton_down_now);
-        if quick_open && config.quick_tools.contains(&island_core::quick::Tool::Hardware) {
+        if edge_motion.side == Some(Edge::Hardware) || (quick_open && config.quick_tools.contains(&island_core::quick::Tool::Hardware)) {
             let lightweight = quick_monitor.get_or_insert_with(island_providers::hardware::Monitor::quick);
             dirty |= lightweight.poll();
         } else {
@@ -2589,7 +2643,7 @@ pub fn run_island_loop(
 
         // 10. Update Spring Targets
         let is_notch = config.shape_mode == ShapeMode::MacBookNotch;
-        let has_split = !now_toast_active && !quick_open && !vol_hud_on && notice.is_none() && !drop_ready && !is_notch && mode != IslandMode::Expanded && agents.has_live_activity();
+        let has_split = edge_motion.side.is_none() && !now_toast_active && !quick_open && !vol_hud_on && notice.is_none() && !drop_ready && !is_notch && mode != IslandMode::Expanded && agents.has_live_activity();
 
         let (t_w, t_h, t_r, t_top) = match mode {
             IslandMode::Expanded => (
@@ -2675,7 +2729,7 @@ pub fn run_island_loop(
             (222., 36., if is_notch { 12. } else { 18. })
         } else if notice.is_some() {
             (356.0, 75.0, if is_notch { 15.0 } else { 23.0 })
-        } else if (vol_hud_on || sp_vol_hud.value > 0.05) && mode != IslandMode::Expanded {
+        } else if edge_motion.side.is_none() && (vol_hud_on || sp_vol_hud.value > 0.05) && mode != IslandMode::Expanded {
             (if is_notch { 222.0 } else { 210.0 }, t_h, t_r)
         } else if now_toast_active && mode != IslandMode::Expanded {
             (302., t_h, t_r)
@@ -2817,6 +2871,7 @@ pub fn run_island_loop(
             bevel_px: config.glass_bevel_px,
             sub_center_x: sp_sub_x.value,
             sub_center_y: eff_top_y + eff_height.min(44.0) * 0.5,
+            sub_half_span: 0.,
             sub_radius: if drop_opacity > 0.2 { sp_sub_r.value.max(0.0) } else { 0.0 },
             metaball_k: 9.5,
             ceiling_meniscus_k: meniscus_k,
@@ -2824,6 +2879,10 @@ pub fn run_island_loop(
             reach_y: sp_reach_y.value,
         };
 
+        // Keep the detached preview out of the presented Win32 hit shape.
+        let mut body = next_layout;
+        if edge_motion.side.is_some() { body.sub_radius = 0.; }
+        let glass_layout = edge_motion.layout(&body);
         let accent_strength = if media.active {
             0.55
         } else if agents.pending_permission.is_some() {
@@ -2872,7 +2931,7 @@ pub fn run_island_loop(
             time_sec,
             dt_sec: dt,
             cursor_xy: bridge.cursor_xy,
-            layout: &next_layout,
+            layout: &glass_layout,
             config: &config,
             locale: &locale,
             media: &media,
@@ -2886,11 +2945,13 @@ pub fn run_island_loop(
             download_percent,
             settings, shortcut_error, weather,
             quick_open,
+            edge: edge_motion.side,
             quick_stats: quick_monitor.as_ref().map(|m| &m.stats),
             battery: &battery,
             idle_time: &clock.time,
             idle_date: &clock.date,
             brightness: &brightness,
+            brightness_pending: edge_brightness.pending,
             agents: &agents,
             shelf: &shelf.items,
             selected_files: &shelf.selected,
@@ -2920,7 +2981,7 @@ pub fn run_island_loop(
                 bridge.mouse_down && matches!(z, HitZoneId::QuickDrag(_) | HitZoneId::CameraShutter))) ,
             slider_motion,
             live_capture_active: false,
-            volume_hud_alpha: if mode != IslandMode::Expanded || allow_volume_footer { sp_vol_hud.value.clamp(0.0, 1.0) } else { 0.0 },
+            volume_hud_alpha: if edge_motion.side.is_none() && (mode != IslandMode::Expanded || allow_volume_footer) { sp_vol_hud.value.clamp(0.0, 1.0) } else { 0.0 },
         };
 
         let visible = drop_opacity > 0.01;
@@ -2993,8 +3054,10 @@ pub fn run_island_loop(
             if matches!(result, Ok(true)) {
                 messages.presented(visible && now_toast_active);
                 presented_notice = notice_key;
+                presented_edge = edge;
+                edges_enabled = allow_edges && !quick_open;
                 presented_route = audio_route;
-                bridge.layout = next_layout;
+                bridge.layout = body;
                 bridge.hit_visible = visible && !volume_only && drop_opacity * sp_yield.value > 0.15;
                 std::mem::swap(&mut hit_zones, &mut frame_zones);
                 frames.presented_at(Instant::now(), visible, active_motion);
@@ -3822,6 +3885,14 @@ fn audio_control_ready(current: u64, presented: u64, switching: bool) -> bool {
     current != 0 && current == presented && !switching
 }
 
+fn edge_wheel(edge: Option<Edge>) -> WheelTarget {
+    match edge {
+        Some(Edge::Brightness) => WheelTarget::Brightness,
+        Some(Edge::Hardware) => WheelTarget::None,
+        Some(Edge::Volume) | None => WheelTarget::Master,
+    }
+}
+
 fn wheel_target(mode: IslandMode, tab: ExpandedTab, tool: ToolsSubTab, zones: &[HitZone], [x,y]: [f32;2]) -> WheelTarget {
     if mode != IslandMode::Expanded { return WheelTarget::Master; }
     match tab {
@@ -3882,6 +3953,51 @@ impl SliderDrag {
                 }
             }
         }
+    }
+}
+
+// A wheel gesture can arrive before the slow monitor read. Keep its
+// clamped effect, including direction changes at 0/100, without a queue.
+#[derive(Default)]
+struct EdgeBrightness {
+    ticket: u64,
+    entered: bool,
+    pending: bool,
+    offset: i32,
+    low: i32,
+    high: i32,
+}
+
+impl EdgeBrightness {
+    fn ready(&self) -> bool { self.entered && !self.pending }
+
+    fn start(&mut self) -> Option<IslandCommand> {
+        if self.entered { return None; }
+        self.ticket += 1;
+        self.entered = true;
+        self.pending = true;
+        self.offset = 0;
+        self.low = 0;
+        self.high = 100;
+        Some(IslandCommand::RefreshBrightness(self.ticket))
+    }
+
+    fn queue(&mut self, steps: i32) {
+        let delta = steps * 5;
+        self.low = (self.low + delta).clamp(0, 100);
+        self.high = (self.high + delta).clamp(0, 100);
+        self.offset = (self.offset + delta).clamp(-100, 100);
+    }
+
+    fn finish(&mut self, state: BrightnessState) -> Option<u8> {
+        if !std::mem::take(&mut self.pending) || !state.supported { return None; }
+        let level = (i32::from(state.level) + self.offset).clamp(self.low, self.high) as u8;
+        (level != state.level).then_some(level)
+    }
+
+    fn leave(&mut self) {
+        self.entered = false;
+        self.pending = false;
     }
 }
 
@@ -4143,6 +4259,47 @@ mod frame_tests {
     }
 
     #[test]
+    fn brightness_wheel_waits_for_current_level_and_cancels_on_exit() {
+        use super::*;
+        let mut edge = EdgeBrightness::default();
+        for initial in 0..=100 {
+            for gesture in [&[1, 1, -1][..], &[-3, 2], &[22, -1], &[-23, 1]] {
+                let br = BrightnessState { supported: true, level: initial };
+                let old = edge.ticket;
+                assert!(edge.start().is_some());
+                assert_ne!(old, edge.ticket);
+                let mut expected = i32::from(initial);
+                for &steps in gesture {
+                    edge.queue(steps);
+                    expected = (expected + steps * 5).clamp(0, 100);
+                    assert!(edge.start().is_none());
+                }
+                assert_eq!(edge.finish(br).unwrap_or(initial), expected as u8);
+                assert!(edge.ready());
+                assert_eq!(edge.finish(br), None);
+                edge.leave();
+            }
+        }
+        edge.start();
+        edge.queue(-1);
+        assert_eq!(edge.finish(BrightnessState::default()), None);
+        edge.leave();
+        edge.start();
+        edge.queue(1);
+        edge.leave();
+        assert_eq!(edge.finish(BrightnessState { supported: true, level: 25 }), None);
+    }
+
+    #[test]
+    fn wheel_follows_edges_even_before_the_next_frame() {
+        use super::{edge_wheel, Edge::*, WheelTarget};
+        assert_eq!(edge_wheel(Some(Brightness)), WheelTarget::Brightness);
+        assert_eq!(edge_wheel(Some(Volume)), WheelTarget::Master);
+        assert_eq!(edge_wheel(Some(Hardware)), WheelTarget::None);
+        assert_eq!(edge_wheel(None), WheelTarget::Master);
+    }
+
+    #[test]
     fn wheel_targets_the_slider_under_the_pointer() {
         use super::*;
         let zones = [HitZoneId::MasterVolumeBar, HitZoneId::BrightnessBar, HitZoneId::AppVolumeBar(42)]
@@ -4369,6 +4526,30 @@ mod frame_tests {
                 scroll(x, y);
                 assert_eq!(bridge.pending_wheel, [([380., 20.], -120)]);
                 bridge.pending_wheel.clear();
+                let original = bridge.layout;
+                for (notch, width, height) in [(false,126.,26.), (false,194.,28.), (true,138.,28.), (true,212.,30.)] {
+                    use super::{EdgeHover, WheelTarget, edge_wheel};
+                    let top = if notch { 0. } else { 4. };
+                    bridge.layout = super::PillLayout {
+                        top_y: top, width, height, reach_x: 0., reach_y: 0.,
+                        notch_blend: if notch { 1. } else { 0. },
+                        corner_radius: if notch { 10. } else { height / 2. },
+                        ..original
+                    };
+                    let cx = bridge.layout.center_x;
+                    for (px, py, expected) in [
+                        (cx - width / 2. + 10., top + height / 2., WheelTarget::Brightness),
+                        (cx + width / 2. - 10., top + height / 2., WheelTarget::Master),
+                        (cx, top + height - 3., WheelTarget::None),
+                        (cx, top + height / 2., WheelTarget::Master),
+                    ] {
+                        scroll((px * dpi).round() as i32, (py * dpi).round() as i32);
+                        let (point, delta) = bridge.pending_wheel.pop().expect("inside island");
+                        assert_eq!(delta, -120);
+                        assert_eq!(edge_wheel(EdgeHover::default().wheel_edge(&bridge.layout, point)), expected);
+                    }
+                }
+                bridge.layout = original;
                 // Deliver a complete drag in a single pump batch. The up
                 // coordinate must win even when the last move was elsewhere.
                 let send = |message, x: f32, y: f32| {

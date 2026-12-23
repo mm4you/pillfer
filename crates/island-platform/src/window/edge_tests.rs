@@ -1,11 +1,12 @@
 //! Compare an extra lower-edge reveal with the shipped hover on identical paths.
 //! No desktop input or additional production hit area.
 use super::{Duration, Instant, Spring, TabGuard, WindowBridgeState};
-use island_core::quick::Hover;
+use island_core::quick::{Edge, EdgeHover, Hover};
 
 #[derive(Clone, Copy)]
 enum Path {
     Hold,
+    Centre,
     Cross,
     DragWindow,
     Tab(f32),
@@ -20,7 +21,7 @@ struct Results {
     tab_hits: usize,
 }
 
-fn replay(dpi: f32, hz: u32, notch: bool, playing: bool, path: Path, reveal: f32) -> (bool, bool) {
+fn replay(dpi: f32, hz: u32, notch: bool, playing: bool, path: Path, reveal: Option<f32>) -> (bool, bool) {
     let mut bridge = WindowBridgeState::new(dpi, 0, 0);
     bridge.hit_visible = true;
     let top = if notch { 0. } else { 4. };
@@ -45,6 +46,8 @@ fn replay(dpi: f32, hz: u32, notch: bool, playing: bool, path: Path, reveal: f32
     let mut height = Spring::new(h, 340., 27.);
     let mut guard = TabGuard::new();
     let mut bar = Hover::default();
+    let mut edges = EdgeHover::default();
+    let mut previewed = false;
     let start = Instant::now();
     let mut edge_since = None;
     let mut hit = false;
@@ -56,6 +59,7 @@ fn replay(dpi: f32, hz: u32, notch: bool, playing: bool, path: Path, reveal: f32
         let (x, y, down) = match path {
             Path::DragWindow => (cx, (top + 54. - t * 180.).max(bottom - 3.5), true),
             Path::Cross => (cx - 50. + 100. * t, bottom - 3.5, false),
+            Path::Centre => (cx, top + h * 0.5, false),
             Path::Hold => (cx, bottom - 3.5, false),
             // Approach the browser tab from above, then stop just outside
             // the normal hovered boundary. Sample the hit before the press.
@@ -85,13 +89,23 @@ fn replay(dpi: f32, hz: u32, notch: bool, playing: bool, path: Path, reveal: f32
         if matches!(path, Path::Tab(_)) && (0.250..0.280).contains(&t) {
             hit |= over;
         }
+        let now = start + Duration::from_secs_f32(t);
+        let peek = edges.update(now, &bridge.layout,
+            (reveal.is_none() && over && !down).then_some([x, y]));
+        if let Some(edge) = peek {
+            assert!(t >= 0.2);
+            assert!(matches!(path, Path::Hold | Path::Tab(_)));
+            assert_eq!(edge, Edge::Hardware);
+            previewed = true;
+        }
         if bar.update(
-            start + Duration::from_secs_f32(t),
-            true,
+            now,
+            edges.target().is_none(),
             over.then_some([x, y]),
             down,
         ) {
             assert!(t >= 0.280);
+            assert!(reveal.is_some() || matches!(path, Path::Centre));
             return (true, hit);
         }
         // Anchor the trigger strip to the normal (hovered) bottom. Moving
@@ -102,7 +116,7 @@ fn replay(dpi: f32, hz: u32, notch: bool, playing: bool, path: Path, reveal: f32
             edge_since.get_or_insert(t);
         }
         let extra = if edge_since.is_some_and(|since| t - since >= 0.140) {
-            reveal
+            reveal.unwrap_or(0.)
         } else {
             0.
         };
@@ -117,7 +131,30 @@ fn replay(dpi: f32, hz: u32, notch: bool, playing: bool, path: Path, reveal: f32
         width.step(dt);
         height.step(dt);
     }
-    (false, hit)
+    if reveal.is_none() && matches!(path, Path::Tab(_)) {
+        assert!(edges.target().is_none());
+    }
+    (previewed, hit)
+}
+
+#[test]
+fn bottom_preview_leaves_tabs_and_centre_accessible() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        for hz in [60, 120, 144] {
+            for notch in [false, true] {
+                for playing in [false, true] {
+                    let run = |path| replay(dpi, hz, notch, playing, path, None);
+                    assert!(run(Path::Centre).0);
+                    assert!(run(Path::Hold).0);
+                    assert!(!run(Path::Cross).0);
+                    assert!(!run(Path::DragWindow).0);
+                    for offset in [0.5, 1., 1.5, 2., 2.5, 3.] {
+                        assert!(!run(Path::Tab(offset)).1);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -128,7 +165,7 @@ fn compare_lower_edge_reveal_with_normal_hover() {
             for hz in [60, 120, 144] {
                 for notch in [false, true] {
                     for playing in [false, true] {
-                        let run = |path| replay(dpi, hz, notch, playing, path, reveal);
+                        let run = |path| replay(dpi, hz, notch, playing, path, Some(reveal));
                         results.holds += run(Path::Hold).0 as usize;
                         results.crosses += run(Path::Cross).0 as usize;
                         results.drags += run(Path::DragWindow).0 as usize;

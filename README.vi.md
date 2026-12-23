@@ -42,6 +42,7 @@ Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có th
 ## Dùng nhanh
 
 - Trên v0.2.14, bấm tên ứng dụng trong **Âm lượng** để tắt hoặc bật tiếng riêng. Nếu thu Đảo khi ảnh đang lưu, bấm **Mở ảnh** trên thông báo khi lưu xong.
+- **Giọt nước phụ** — Dừng ở mép trái để xem độ sáng, mép phải để xem âm lượng. Lăn chuột để chỉnh mỗi nấc 5 điểm phần trăm. Rê vào giữa mép dưới để xem CPU, GPU và RAM.
 - Rê chuột lên Đảo để xem CPU, GPU, RAM và mở thẳng Âm thanh, Camera, Clipboard hoặc Cài đặt. Vào **Cài đặt → Thanh tiện ích** để kéo đổi thứ tự, ghim hoặc bỏ ghim. Bỏ ghim tất cả để ẩn thanh.
 - Bấm **Alt + Space**, gõ `CPU`, `độ sáng`, `chụp ảnh` hoặc `cài đặt Pillfer`, rồi nhấn **Enter** để mở trực tiếp, kể cả khi đã bỏ ghim. Có thể bôi đen và sửa chữ như trong Ghi chú.
 - Khi Pillfer đang nhận bàn phím, dùng **Tab** hoặc **Shift + Tab** để di chuyển khung chọn. Nhấn **Enter** hoặc **phím cách** để bấm nút. Trong bảng Âm lượng, dùng phím mũi tên để chỉnh thanh đang chọn, mỗi nấc 5 điểm phần trăm. **Esc** hủy lượt sửa ghi chú hoặc đóng bảng.

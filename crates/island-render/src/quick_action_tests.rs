@@ -69,6 +69,10 @@ fn glass_pixels_match_hit_geometry() -> Result<()> {
             PillLayout { notch_blend: 0.31, sub_radius: 18., ..pill },
             PillLayout { top_y: 4.3, ceiling_meniscus_k: 17., notch_blend: 0.65, ..pill },
             PillLayout { width: 404., height: 248., corner_radius: 25., ..pill },
+            quick::Edge::Brightness.droplet(&pill, 0.72),
+            quick::Edge::Volume.droplet(&pill, 1.),
+            quick::Edge::Hardware.droplet(&pill, 0.72),
+            quick::Edge::Hardware.droplet(&pill, 1.),
         ];
         for layout in cases {
             glass.render(&device.d3d_ctx, device.backbuffer_rtv.as_ref().unwrap(),
@@ -251,12 +255,12 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     caffeine: Some(60), awake_seconds: Some(3532),
                     update_version: Some("v0.2.10"),
                     download_percent: None,
-                    quick_open: false, quick_stats: None,
+                    quick_open: false, quick_stats: None, edge: None,
                     settings: Default::default(), shortcut_error: false, weather: None,
                     battery: &Default::default(),
                     idle_time: "09:41",
                     idle_date: "21/12",
-                    brightness: &Default::default(),
+                    brightness: &Default::default(), brightness_pending: false,
                     agents: &Default::default(),
                     shelf: &[ShelfItem {
                         id: 1,
@@ -800,7 +804,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     let mut anchor = None;
                     for expected in [&[100,101,102][..], &[103,104,105], &[106]] {
                         let apps = UiSnapshot {
-                            audio: &many, outputs: &paged, brightness: &Default::default(),
+                            audio: &many, outputs: &paged, brightness: &Default::default(), brightness_pending: false,
                             layout: &PillLayout { height: base.height + 50. + OutputPanel::APP_FOOTER, ..base },
                             ..mixer
                         };
@@ -1005,6 +1009,31 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         render(&mut renderer, &idle, &mut zones)?;
                         if name == "charging" {
                             let stats = hardware::Stats {cpu:Some(23.),gpu:Some(8.),memory:Some((10,16)),..Default::default()};
+                            use island_core::quick::Edge;
+                            for (edge, supported, name) in [
+                                (Edge::Brightness, true, "edge-brightness"),
+                                (Edge::Brightness, false, "edge-unsupported"),
+                                (Edge::Brightness, false, "edge-reading"),
+                                (Edge::Volume, true, "edge-volume"),
+                                (Edge::Hardware, true, "edge-hardware"),
+                            ] {
+                                let peek = UiSnapshot {
+                                    edge: Some(edge), quick_stats: Some(&stats),
+                                    brightness: &BrightnessState { supported, level: 64 },
+                                    brightness_pending: name == "edge-reading",
+                                    layout: &edge.droplet(idle.layout, 1.),
+                                    ..idle
+                                };
+                                render(&mut renderer, &peek, &mut zones)?;
+                                assert!(zones.iter().all(|z| z.id == HitZoneId::IslandBody));
+                                preview(&mut renderer, &peek, &mut zones, name)?;
+                                if name == "edge-volume" || name == "edge-hardware" {
+                                    for (i, t) in [0.25, 0.5, 0.72, 0.84, 0.92].into_iter().enumerate() {
+                                        let mid = UiSnapshot { layout: &edge.droplet(idle.layout, t), ..peek };
+                                        preview(&mut renderer, &mid, &mut zones, &format!("{name}-{i}"))?;
+                                    }
+                                }
+                            }
                             let quick = UiSnapshot {quick_stats:Some(&stats),quick_open:true,
                                 layout:&PillLayout {width:412.,height:94.,corner_radius:if notch {15.} else {23.},..volume_layout},..idle};
                             render(&mut renderer,&quick,&mut zones)?;
@@ -1239,7 +1268,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
     }
     assert_eq!(renderer.capture_count(), 0);
     // Two shapes × two materials × four scales × two languages on WARP.
-    assert_eq!(presented, route_frames + 274 + if test_recovery || cycle_materials { 128 } else { 0 });
+    assert_eq!(presented, route_frames + 284 + if test_recovery || cycle_materials { 128 } else { 0 });
     eprintln!(
         "Overlay: {presented} frames through render_frame, {retries} retries in {:?}",
         start.elapsed()
@@ -1392,12 +1421,19 @@ fn preview(
             }
             staging.Unmap()?;
             let scale = device.dpi_scale;
+            let (x, w, h) = if let Some(edge) = snap.edge {
+                let end = edge.droplet(layout, 1.);
+                let half = end.sub_radius + end.sub_half_span;
+                let x = left.min(end.sub_center_x - half);
+                (x, (left + layout.width).max(end.sub_center_x + half) - x,
+                    layout.height.max(end.sub_center_y - top + end.sub_radius))
+            } else { (left, layout.width, layout.height) };
             let preview = image::imageops::crop_imm(
                 &frame,
-                (left * scale) as u32 - 8,
+                (x * scale) as u32 - 8,
                 (top * scale) as u32 - 8,
-                (layout.width * scale) as u32 + 16,
-                (layout.height * scale) as u32 + 16,
+                (w * scale) as u32 + 16,
+                (h * scale) as u32 + 16,
             );
             preview
                 .to_image()

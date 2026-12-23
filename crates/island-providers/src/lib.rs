@@ -91,7 +91,13 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>,
                         levels.send_modify(|_| {});
                     }
                     IslandCommand::SetBrightness(revision, lvl) => {
-                        levels.send_replace((revision, lvl));
+                        levels.send_modify(|value| {
+                            value.0 = revision;
+                            value.1 = lvl;
+                        });
+                    }
+                    IslandCommand::RefreshBrightness(ticket) => {
+                        levels.send_modify(|value| value.2 = ticket);
                     }
                     IslandCommand::CopyPhoto(photo, reply) => {
                         use island_core::booth::{FileAction, PhotoCopy};
@@ -185,7 +191,7 @@ fn route_commands(
             IslandCommand::AnswerPermission { .. } => {
                 let _ = agent_tx.send(cmd);
             }
-            IslandCommand::SetBrightness(..)
+            IslandCommand::RefreshBrightness(_) | IslandCommand::SetBrightness(..)
             | IslandCommand::CopyImage(_)
             | IslandCommand::CopyPhoto(..)
             | IslandCommand::Lookup(_, _)

@@ -21,6 +21,7 @@ pub struct PillLayout {
     pub sub_center_x: f32,
     pub sub_center_y: f32,
     pub sub_radius: f32,
+    pub sub_half_span: f32,
     pub metaball_k: f32,
     /// Top-bezel liquid meniscus bridge strength when dropping in/out (> 0 enables)
     pub ceiling_meniscus_k: f32,
@@ -43,6 +44,7 @@ impl Default for PillLayout {
             sub_center_x: STAGE_W * 0.5 + 90.0,
             sub_center_y: 26.0,
             sub_radius: 0.0,
+            sub_half_span: 0.0,
             metaball_k: 18.0,
             ceiling_meniscus_k: 0.0,
             reach_x: 0.0,
@@ -237,7 +239,7 @@ pub fn sdf_island(px: f32, py: f32, layout: &PillLayout) -> f32 {
     };
 
     let d_combined = if layout.sub_radius > 0.5 {
-        let dx = px - layout.sub_center_x;
+        let dx = ((px - layout.sub_center_x).abs() - layout.sub_half_span).max(0.);
         let dy = py - layout.sub_center_y;
         let d_sub = (dx * dx + dy * dy).sqrt() - layout.sub_radius;
         smin_poly(d_main, d_sub, layout.metaball_k)

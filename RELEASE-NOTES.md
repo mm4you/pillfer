@@ -1,4 +1,20 @@
-# Pillfer 0.2.14
+# Pillfer 0.2.15
+
+## Tiếng Việt
+
+- Rê vào mép trái để hiện giọt độ sáng, mép phải để hiện giọt âm lượng. Lăn chuột mỗi nấc 5 điểm phần trăm.
+- Giữa mép dưới hiện nhanh CPU, GPU và RAM. Giọt phụ tách ra và hòa vào Đảo bằng chuyển động lò xo và hình học chất lỏng, giữ nội dung chính.
+- Tăng tốc đọc độ sáng laptop bằng WMI trực tiếp. Giữ nấc cuộn trong lúc đọc, hủy nấc chờ khi rời mép.
+
+## English
+
+- Hover at the left or right edge to reveal brightness or volume. Scroll in 5-percentage-point steps.
+- Hover at the bottom centre for CPU, GPU and RAM. Spring-driven droplets separate from and merge back into the island, keeping the main content visible.
+- Faster native WMI brightness reads. Wheel adjustments wait for the current brightness and are cancelled when leaving the edge.
+
+Windows x64 preview. Physical brightness adjustment and hands-on desktop interaction still need verification.
+
+# Previous preview · Pillfer 0.2.14
 
 ## Tiếng Việt
 

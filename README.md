@@ -51,6 +51,7 @@ The trailer previews v0.2.13. Features may differ from the release you download.
 ### Using the preview
 
 - In v0.2.14, click an app name in Mixer to mute or unmute it. If you collapse the island while a photo is saving, click **Open photo** on the confirmation.
+- **Edge droplets** — Pause at the left edge for brightness or the right edge for volume. Scroll to adjust in 5-point steps. Hover over the bottom centre to check CPU, GPU and RAM usage.
 - Hover over the island to see CPU, GPU and memory usage. Open the mixer, camera, clipboard or settings in one click. Under **Settings → Quick tools**, drag rows to reorder or unpin all to hide the bar.
 - Press **Alt+Space**, type `CPU`, `brightness`, `webcam` or `Pillfer settings`, then press **Enter** to open the panel even if you unpinned it. You can select and edit text in the search field.
 - With Pillfer focused, use **Tab** or **Shift+Tab** to move the focus outline. Press **Enter** or **Space** to activate a button. In Mixer, use the arrow keys to adjust the selected slider in steps of five percentage points. **Esc** cancels a note edit or closes the panel.

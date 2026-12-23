@@ -11,7 +11,7 @@ cbuffer GlassParams : register(b0) {
     float4 lighting;   // (cursor_x, cursor_y, cursor_intensity, material_blend)
     float4 accent;     // (accent_r, accent_g, accent_b, accent_strength)
     float4 tint;
-    float4 drop_fx;    // ready, suction progress, reserved, reserved
+    float4 drop_fx;    // ready, suction progress, satellite half-span, reserved
     float4 extra;      // (opacity, time_sec, yield_fade, ceiling_meniscus_k)
 };
 
@@ -67,7 +67,9 @@ float sdfIslandUnclipped(float2 p) {
     }
 
     if (sub_pill.z > 0.5) {
-        float d_sub = length(p - sub_pill.xy) - sub_pill.z;
+        float2 local = abs(p - sub_pill.xy);
+        local.x = max(0., local.x - drop_fx.z);
+        float d_sub = length(local) - sub_pill.z;
         d_main = sminPoly(d_main, d_sub, sub_pill.w);
     }
     if (extra.w > 0.1) {

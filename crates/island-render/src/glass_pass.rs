@@ -137,7 +137,7 @@ impl GlassPass {
                 island_core::config::Theme::Frosted => [0.76, 0.85, 0.98, 0.24],
                 island_core::config::Theme::Amber => [0.9, 0.43, 0.08, 0.22],
             },
-            drop_fx,
+            drop_fx: [drop_fx[0], drop_fx[1], layout.sub_half_span, drop_fx[3]],
             extra: [opacity, time_sec, yield_fade, layout.ceiling_meniscus_k],
         };
 
