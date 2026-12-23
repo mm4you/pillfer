@@ -18,19 +18,21 @@
   <a href="README.vi.md">Tiếng Việt</a>
 </p>
 
-## Live Demo
+## Trailer & feature tour
 
-[![Watch the Pillfer trailer for Windows](docs/assets/demo-0.2.13/preview.png)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
+[![Pillfer product film — hover, work and personalize](docs/assets/demo-0.2.15/preview.png)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)
 
-**[Watch in landscape ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)** &nbsp; · &nbsp; **[Watch in portrait ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)** &nbsp; · &nbsp; 46 seconds · Full HD · 60 fps · Vietnamese captions
+**[Watch in landscape ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)** &nbsp; · &nbsp; **[Watch in portrait ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-9x16.mp4)** &nbsp; · &nbsp; 42 seconds · Full HD · 60 fps
 
-The trailer previews v0.2.13. Features may differ from the release you download. The trailer combines screen recordings with high-resolution views rendered by Pillfer. The camera uses a test image.
+Captured in v0.2.15 at native HiDPI and edited around real interactions. The hardware edge, notes and Camera samples use Pillfer's native renderer at 400% DPI.
 
-| Volume and brightness | Clipboard history |
+| Edge droplets | Quick tools |
 | --- | --- |
-| ![Microsoft Edge volume slider](docs/assets/demo-0.2.13/mixer.png) | ![Reuse copied text and images](docs/assets/demo-0.2.13/clipboard.png) |
-| **Focus timer** | **Four appearance presets** |
-| ![Countdown in progress](docs/assets/demo-0.2.13/timer.png) | ![Crystal, Midnight, Frosted and Amber](docs/assets/demo-0.2.13/themes.png) |
+| ![Hover at the left edge to see brightness](docs/assets/demo-0.2.15/edge.png) | ![Pinned quick tools with hardware statistics](docs/assets/demo-0.2.15/quick.png) |
+| **Audio mixer** | **Clipboard and QR** |
+| ![Audio output and brightness controls](docs/assets/demo-0.2.15/mixer.png) | ![Reuse clipboard content and share QR codes](docs/assets/demo-0.2.15/clipboard.png) |
+| **Focus** | **Appearance presets** |
+| ![Focus timer and stopwatch](docs/assets/demo-0.2.15/timer.png) | ![Four preset styles with consistent scaling](docs/assets/demo-0.2.15/themes.png) |
 
 ## Quick start
 
@@ -209,4 +211,4 @@ A subsequent Compact test compared the candidate before and after adding a [high
 
 Pillfer is released under the [MIT License](LICENSE) © 2026 [Nhựt Khang](https://github.com/mm4you).
 
-The trailer uses [Funky Triplets by Michael Ramir C.](https://mixkit.co/free-stock-music/funk/) under the [Mixkit music license](https://mixkit.co/license/modal/musicFree/).
+Music: “VOGUE” by Don Toliver featuring Tame Impala and FKA twigs. Public trailer use was confirmed by the project owner.

@@ -20,17 +20,19 @@
 
 ## Video giới thiệu
 
-[![Xem trailer Pillfer cho Windows](docs/assets/demo-0.2.13/preview.png)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)
+[![Trailer Pillfer — rê chuột, làm việc và tùy chỉnh](docs/assets/demo-0.2.15/preview.png)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)
 
-**[Xem bản ngang ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-16x9.mp4)** &nbsp; · &nbsp; **[Xem bản dọc ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.13/Pillfer-0.2.13-9x16.mp4)** &nbsp; · &nbsp; 46 giây · Full HD · 60 fps · Tiếng Việt
+**[Xem bản ngang ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)** &nbsp; · &nbsp; **[Xem bản dọc ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-9x16.mp4)** &nbsp; · &nbsp; 42 giây · Full HD · 60 fps
 
-Trailer giới thiệu bản xem trước v0.2.13. Một số tính năng có thể khác bản bạn tải. Video kết hợp cảnh quay màn hình với giao diện do Pillfer dựng ở độ phân giải cao. Camera dùng ảnh mẫu.
+Video sử dụng các thao tác thật trên Pillfer v0.2.15 quay ở HiDPI gốc. Giọt phần cứng, ghi chú và Camera có ảnh mẫu được vẽ bởi bộ dựng giao diện Pillfer tại DPI 400%.
 
-| Âm lượng và độ sáng | Lịch sử sao chép |
+| Giọt nước phụ ở mép Đảo | Thanh tiện ích |
 | --- | --- |
-| ![Chỉnh âm lượng Microsoft Edge](docs/assets/demo-0.2.13/mixer.png) | ![Dùng lại văn bản và ảnh đã chép](docs/assets/demo-0.2.13/clipboard.png) |
-| **Hẹn giờ tập trung** | **Bốn kiểu giao diện** |
-| ![Đồng hồ đếm ngược](docs/assets/demo-0.2.13/timer.png) | ![Pha lê, Đêm, Sương và Hổ phách](docs/assets/demo-0.2.13/themes.png) |
+| ![Rê mép trái để xem độ sáng](docs/assets/demo-0.2.15/edge.png) | ![Các công cụ ghim và chỉ số phần cứng](docs/assets/demo-0.2.15/quick.png) |
+| **Âm lượng** | **Clipboard và QR** |
+| ![Bộ trộn âm lượng, đầu ra và độ sáng](docs/assets/demo-0.2.15/mixer.png) | ![Lịch sử sao chép và mã QR](docs/assets/demo-0.2.15/clipboard.png) |
+| **Tập trung** | **Bốn chủ đề giao diện** |
+| ![Hẹn giờ tập trung và bấm giờ](docs/assets/demo-0.2.15/timer.png) | ![Pha lê, Đêm, Sương và Hổ phách cùng tỷ lệ](docs/assets/demo-0.2.15/themes.png) |
 
 ## Tải và mở lần đầu
 
@@ -155,4 +157,4 @@ cargo build --release
 
 Pillfer dùng [giấy phép MIT](LICENSE) © 2026 [Nhựt Khang](https://github.com/mm4you).
 
-Nhạc trong trailer là [Funky Triplets của Michael Ramir C.](https://mixkit.co/free-stock-music/funk/), theo [giấy phép âm nhạc của Mixkit](https://mixkit.co/license/modal/musicFree/).
+Nhạc trong trailer là “VOGUE” của Don Toliver, cùng Tame Impala và FKA twigs. Chủ dự án đã xác nhận quyền sử dụng cho trailer công khai.
