@@ -22,7 +22,7 @@
 
 [![Trailer Pillfer — rê chuột, làm việc và tùy chỉnh](docs/assets/demo-0.2.15/preview.png)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)
 
-**[Xem bản ngang ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)** &nbsp; · &nbsp; **[Xem bản dọc ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-9x16.mp4)** &nbsp; · &nbsp; 42 giây · Full HD · 60 fps
+**[Xem bản ngang ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)** &nbsp; · &nbsp; **[Xem bản dọc ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-9x16.mp4)** &nbsp; · &nbsp; 46 giây · Full HD · 60 fps
 
 Video sử dụng các thao tác thật trên Pillfer v0.2.15 quay ở HiDPI gốc. Giọt phần cứng, ghi chú và Camera có ảnh mẫu được vẽ bởi bộ dựng giao diện Pillfer tại DPI 400%.
 

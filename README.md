@@ -22,7 +22,7 @@
 
 [![Pillfer product film — hover, work and personalize](docs/assets/demo-0.2.15/preview.png)](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)
 
-**[Watch in landscape ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)** &nbsp; · &nbsp; **[Watch in portrait ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-9x16.mp4)** &nbsp; · &nbsp; 42 seconds · Full HD · 60 fps
+**[Watch in landscape ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-16x9.mp4)** &nbsp; · &nbsp; **[Watch in portrait ↗](https://raw.githubusercontent.com/mm4you/pillfer/main/docs/assets/demo-0.2.15/Pillfer-0.2.15-9x16.mp4)** &nbsp; · &nbsp; 46 seconds · Full HD · 60 fps
 
 Captured in v0.2.15 at native HiDPI and edited around real interactions. The hardware edge, notes and Camera samples use Pillfer's native renderer at 400% DPI.
 
