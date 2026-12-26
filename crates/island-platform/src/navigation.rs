@@ -10,6 +10,13 @@ use windows::Win32::{
 pub(crate) struct ReturnFocus(Option<(HWND, u32)>);
 
 impl ReturnFocus {
+    pub fn activate(&mut self, overlay: HWND) {
+        self.remember(overlay);
+        unsafe {
+            let _ = SetForegroundWindow(overlay);
+        }
+    }
+
     pub fn remember(&mut self, overlay: HWND) {
         let current = unsafe { GetForegroundWindow() };
         if current == overlay {

@@ -1,4 +1,24 @@
-# Pillfer 0.2.15
+# Pillfer 0.2.16
+
+## Tiếng Việt
+
+- Bộ trộn đọc lại độ sáng khi mở bảng hoặc đổi màn hình, giữ mức âm lượng vừa đặt và bỏ phản hồi thuộc đầu ra cũ.
+- Camera giữ ảnh tối đa hai phút sau khi rời bảng nếu lưu lỗi. Quay lại để chép ảnh hoặc thử lưu lại.
+- Kệ file và danh sách tiện ích ghim có thêm thao tác bàn phím. Nhấn Esc để đóng QR và trở về nút QR trong Kệ file.
+- Đổi Việt/Anh cập nhật cả thông báo đang hiện, gồm phản hồi Camera, chuyển loa và tiến độ cập nhật.
+- Kính lỏng bỏ khung chụp nền không hợp lệ hoặc thuộc màn hình trước, rồi dùng nền dự phòng khi cần.
+
+## English
+
+- Mixer refreshes brightness when it opens or changes displays, preserves the volume you set and ignores feedback from a previous output.
+- Camera keeps a photo for up to two minutes after you leave the panel if saving failed. Reopen Camera to copy the photo or retry the save.
+- Added keyboard controls to File Shelf and pinned tools. Press Esc to close a QR code and return to the QR button in File Shelf.
+- Switching between English and Vietnamese also updates visible messages, including Camera feedback, output changes and update progress.
+- Liquid Glass discards invalid capture frames or frames from a previous display and uses the fallback background when needed.
+
+Windows x64 preview with unsigned packages. Hands-on testing with a physical webcam, multiple displays and sustained GPU activity remains open.
+
+## Previous preview · Pillfer 0.2.15
 
 ## Tiếng Việt
 

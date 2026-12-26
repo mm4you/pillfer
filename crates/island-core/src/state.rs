@@ -219,13 +219,46 @@ impl Default for BrightnessState {
 
 #[derive(Debug, Clone)]
 pub struct ToastState {
-    pub title: String,
-    pub body: String,
+    pub title: ToastText,
+    pub body: ToastText,
     pub error: bool,
     pub remaining_sec: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToastText {
+    Literal(String),
+    Key(&'static str),
+    Template(&'static str, &'static str, String),
+}
+
+impl From<String> for ToastText {
+    fn from(text: String) -> Self {
+        Self::Literal(text)
+    }
+}
+
+impl From<&str> for ToastText {
+    fn from(text: &str) -> Self {
+        Self::Literal(text.to_owned())
+    }
+}
+
+impl ToastText {
+    pub fn resolve<'a>(&'a self, locale: &'a crate::i18n::Locale) -> std::borrow::Cow<'a, str> {
+        match self {
+            Self::Literal(text) => text.as_str().into(),
+            Self::Key(key) => locale.t(key).into(),
+            Self::Template(key, name, value) => locale.format(key, &[(name, value)]).into(),
+        }
+    }
+}
+
 impl ToastState {
+    pub fn label(&self, locale: &crate::i18n::Locale) -> String {
+        format!("{} · {}", self.title.resolve(locale), self.body.resolve(locale))
+    }
+
     pub fn tick(&mut self, elapsed: f32, paused: bool) -> bool {
         if !paused {
             self.remaining_sec = (self.remaining_sec - elapsed).max(0.);
@@ -237,7 +270,7 @@ impl ToastState {
 #[test]
 fn feedback_counts_only_visible_time() {
     let mut toast = ToastState {
-        title: String::new(), body: String::new(), error: true, remaining_sec: 3.,
+        title: "".into(), body: "".into(), error: true, remaining_sec: 3.,
     };
     assert!(toast.tick(1., false));
     assert!(toast.tick(7., true));
@@ -374,7 +407,7 @@ impl Default for AudioState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PrivacyState {
     pub mic_active: bool,
     pub cam_active: bool,
@@ -382,14 +415,14 @@ pub struct PrivacyState {
     pub cam_app: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtDeviceBattery {
     pub container: Option<u128>,
     pub name: String,
     pub percent: u8,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatteryState {
     pub has_battery: bool,
     pub percent: u8,

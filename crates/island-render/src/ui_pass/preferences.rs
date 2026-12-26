@@ -64,7 +64,8 @@ impl UiPass {
                     right,
                     bottom: y + row_h,
                 };
-                if over(z) {
+                let enabled = id != ToggleStartup || !snap.startup_pending;
+                if enabled && over(z) {
                     fill_round_rect(ctx, left + 1., y, right - 1., y + row_h, 8., ink(0.09));
                 }
                 if line {
@@ -151,7 +152,9 @@ impl UiPass {
                             if unavailable { color(1., 0.76, 0.57, a) } else { emphasis });
                     }
                 }
-                zones.push(z);
+                if enabled {
+                    zones.push(z);
+                }
             };
         let shape = t(if cfg.shape_mode == ShapeMode::FloatingPill {
             "pill"
@@ -254,7 +257,7 @@ impl UiPass {
                 row(
                     zones,
                     id,
-                    t(key),
+                    t(if id == ToggleStartup && snap.startup_pending { "startup_applying" } else { key }),
                     top + 56. + 25. * i as f32,
                     Value::Toggle(on),
                     true,

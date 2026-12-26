@@ -26,5 +26,5 @@ pub use state::{
     AgentKind, AgentSession, AgentState, AgentStatus, AppAudioSession, AudioState, BatteryState,
     BrightnessState, BtDeviceBattery, BuiltinCmd, ClipEntry, ClipImage, ClipPixels, ExpandedTab, IslandMode, LyricLine,
     MediaState, PaletteAction, PaletteEntry, PaletteState, PendingPermission, PomodoroState,
-    PrivacyState, ShelfItem, ToastState, ToolPage, ToolsSubTab,
+    PrivacyState, ShelfItem, ToastState, ToastText, ToolPage, ToolsSubTab,
 };

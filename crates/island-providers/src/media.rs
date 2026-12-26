@@ -479,7 +479,19 @@ fn live_thumbnail() -> anyhow::Result<()> {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
     }
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.join()?;
-    let (session, id) = pick_best_session(&manager).ok_or_else(|| anyhow::anyhow!("No session"))?;
+    let (session, id) = if let Ok(title) = std::env::var("PILLFER_TEST_ARTWORK_TITLE") {
+        let sessions = manager.GetSessions()?;
+        let session = (0..sessions.Size()?).filter_map(|i| sessions.GetAt(i).ok()).find(|session| {
+            session.TryGetMediaPropertiesAsync().ok()
+                .and_then(|action| action.join().ok())
+                .and_then(|properties| properties.Title().ok())
+                .is_some_and(|current| current.to_string() == title)
+        }).ok_or_else(|| anyhow::anyhow!("The requested test media session is missing"))?;
+        let id = session.SourceAppUserModelId()?.to_string();
+        (session, id)
+    } else {
+        pick_best_session(&manager).ok_or_else(|| anyhow::anyhow!("No session"))?
+    };
     let props = session.TryGetMediaPropertiesAsync()?.join()?;
     println!("Source {}", format_source_app(&id));
     let thumb = props.Thumbnail().map_err(|error| {

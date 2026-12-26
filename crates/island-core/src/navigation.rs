@@ -51,6 +51,16 @@ fn button(id: HitZoneId) -> bool {
             | PomodoroPreset(_)
             | ShelfAddFile
             | ShelfRemember
+            | ShelfRow(_)
+            | ShelfCopyFile(_)
+            | ShelfOpen(_)
+            | ShelfRemove(_)
+            | ShelfCopyPaths
+            | ShelfOpenFolder
+            | ShelfZip
+            | ShelfImage(_)
+            | ShelfQr
+            | ShelfClear
             | CloseQr
             | Hardware
             | HardwareNext

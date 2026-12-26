@@ -1,4 +1,4 @@
-# Hướng dẫn sử dụng Pillfer v0.2.15
+# Hướng dẫn sử dụng Pillfer v0.2.16
 
 Pillfer là Đảo tiện ích trên mép màn hình Windows 10/11 x64, giúp bạn điều khiển nhạc, âm thanh, độ sáng, quản lý tệp, ghi chú và dùng các công cụ nhanh.
 
@@ -111,10 +111,16 @@ Nếu tệp đã lưu bị chuyển, xóa hoặc thay nội dung, Pillfer cảnh
 
 - Kéo một hoặc nhiều tệp từ Explorer vào Đảo, đợi hiện **Thả để giữ** rồi thả chuột. Có thể dùng **Công cụ → Kệ file → Thêm file**.
 - Chọn các tệp bằng cách bấm tên, kéo ra ứng dụng đích hoặc chọn **Chép** rồi dán. Bấm huy hiệu số lượng trên Đảo để mở kệ. Nút Mở mở trực tiếp tệp, × bỏ một mục khỏi kệ. Lăn chuột hoặc mũi tên để chuyển trang.
-- **Chép đường dẫn** chép danh sách đường dẫn. **Mở thư mục** mở nơi chứa tệp. **Nén ZIP** tạo tệp ZIP cạnh tệp đầu tiên đã chọn rồi đưa vào kệ.
-- Với một ảnh PNG, JPG hoặc WebP, chọn **PNG**, **JPG 82%**, **WebP** hoặc **Thu 50%** để tạo bản giảm một nửa chiều dài và chiều rộng. Bản xuất lưu cạnh tệp gốc; JPG dùng nền trắng cho vùng trong suốt.
-- Chọn tệp rồi bấm **QR** để gửi qua mạng LAN. Điện thoại và PC cần cùng mạng đáng tin cậy. Liên kết truyền qua HTTP, hết hạn tối đa 5 phút, khi rời bảng hoặc đổi mạng.
+- **Chép đường dẫn** chép danh sách đường dẫn. Khi chỉ chọn một tệp, **Mở thư mục** mở nơi chứa tệp. **Nén ZIP** tạo tệp ZIP cạnh tệp đầu tiên đã chọn rồi đưa vào kệ.
+- Với một ảnh PNG, JPG hoặc WebP, chọn **PNG**, **JPG 82%** hoặc **WebP** để đổi định dạng. Chọn **Thu 50%** để xuất PNG với chiều rộng và chiều cao giảm một nửa. Bản xuất nằm cạnh tệp gốc. JPG dùng nền trắng cho phần trong suốt.
 - Bật **Ghi nhớ** để lưu đường dẫn kệ qua các lần mở Pillfer. Dọn kệ chỉ bỏ mục khỏi danh sách, file gốc vẫn còn. Kệ tối đa 12 mục.
+
+### Gửi một hoặc nhiều tệp sang điện thoại
+
+1. Kết nối điện thoại và PC vào cùng một mạng nội bộ tin cậy, chẳng hạn cùng mạng Wi-Fi.
+2. Với một tệp, chọn tệp đó trong **Kệ file**. Với nhiều tệp, chọn chúng rồi bấm **Nén ZIP**. Chờ ZIP xuất hiện trong kệ, sau đó chỉ chọn tệp ZIP.
+3. Bấm **QR**, quét mã bằng điện thoại rồi mở liên kết để tải. Liên kết truyền tệp qua HTTP.
+4. Giữ bảng QR mở đến khi tải xong. Liên kết hết hạn sau tối đa 5 phút hoặc khi bạn đóng bảng hay đổi mạng. Muốn gửi lại, mở mã QR mới từ tệp trong Kệ file.
 
 ### Clipboard
 
@@ -230,4 +236,13 @@ Khi có thông báo cập nhật, bạn có thể cài, chọn Để sau hoặc 
 | Nhạc không điều khiển được | Kiểm tra ứng dụng phát có hỗ trợ điều khiển media hệ thống Windows. |
 | Không tìm thấy ảnh đã lưu | Mở thư mục Ảnh/Pillfer hoặc vào lại Camera và chọn Mở ảnh nếu đường dẫn còn tồn tại. |
 
-Hướng dẫn này dành cho v0.2.15. Chuyển động giọt, các vùng thao tác và đường đọc độ sáng đã được kiểm tra tự động hoặc bằng mô phỏng. Trải nghiệm trực tiếp với webcam, ghi độ sáng vật lý và các tình huống nhiều màn hình vẫn cần kiểm chứng thêm.
+## 13. Thao tác cập nhật trong v0.2.16
+
+| Tình huống | Cách thao tác |
+| --- | --- |
+| Vừa mở **Âm lượng** | Khi thấy **Đang đọc độ sáng…**, chờ thanh độ sáng hiện trở lại. Bạn vẫn có thể chỉnh âm lượng tổng hoặc của từng ứng dụng. |
+| Lưu ảnh lỗi rồi thu Đảo | Mở lại **Camera** để xem ảnh và chọn **Chép ảnh** hoặc **Lưu lại**. Hai phút khôi phục tính từ lần đầu rời Camera với ảnh đó. |
+| Dùng Kệ file bằng bàn phím | Bấm mở bảng, dùng **Tab** hoặc **Shift + Tab** để đến dòng tệp hay nút thao tác. Dùng **Enter** hoặc **phím cách** để chọn tệp hoặc chạy lệnh. |
+| Đổi thứ tự tiện ích đã ghim bằng bàn phím | Mở **Cài đặt → Thanh tiện ích**. Nhấn **Tab** đến nút **Bỏ ghim** của mục cần chuyển, rồi dùng **↑** hoặc **↓** để đổi vị trí. |
+| Muốn đóng QR | Nhấn **Esc** để quay lại Kệ file hoặc Clipboard. Trong Kệ file, vùng chọn trở về nút **QR**. Bạn có thể thử lại từ bảng hiện tại nếu tạo mã lỗi. |
+| Bật hoặc tắt tự chạy | Đổi **Khởi động cùng Windows** trong Cài đặt chung hoặc menu khay. Chờ công tắc cập nhật sau khi Windows xác nhận. |

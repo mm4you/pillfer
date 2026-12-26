@@ -1,12 +1,13 @@
 # Run with Windows PowerShell 5.1. Creates one paused, muted local player.
 # No transport commands are sent to any other application.
 [CmdletBinding()]
-param([string]$MediaPath, [ValidateRange(0,256)][int]$ArtworkChanges = 0)
+param([string]$MediaPath, [ValidateRange(0,256)][int]$ArtworkChanges = 0, [switch]$ArtworkOnly)
 
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -ne 'Desktop') {
     throw 'Run powershell.exe -NoProfile -File scripts/test-windows.ps1'
 }
+if ($ArtworkOnly -and !$ArtworkChanges) { throw '-ArtworkOnly requires -ArtworkChanges.' }
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $managerType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType=WindowsRuntime]
 $propsType = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties, Windows.Media.Control, ContentType=WindowsRuntime]
@@ -32,6 +33,14 @@ function Assert-IdleMedia($manager) {
         if ($session.GetPlaybackInfo().PlaybackStatus -eq 'Playing') {
             throw 'Another application is playing media. Retry when playback is idle.'
         }
+    }
+}
+
+function Find-TestMedia($manager, [string]$title) {
+    foreach ($session in $manager.GetSessions()) {
+        try { $properties = Read-WinRTResult ($session.TryGetMediaPropertiesAsync()) $propsType }
+        catch { continue }
+        if ($properties.Title -eq $title) { return $properties }
     }
 }
 
@@ -66,12 +75,17 @@ function Measure-ArtworkChanges([string]$testExe, $updater, [string]$title, [int
     $log = "$run.log"
     $csv = "$run.csv"
     $saved = $env:PILLFER_TEST_ARTWORK_CHANGES
+    $savedTitle = $env:PILLFER_TEST_ARTWORK_TITLE
     try {
         $env:PILLFER_TEST_ARTWORK_CHANGES = "$changes"
+        $env:PILLFER_TEST_ARTWORK_TITLE = $title
         $process = Start-Process -FilePath $testExe -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError "$run.err" -ArgumentList @(
             '--exact', 'media::live_thumbnail', '--ignored', '--nocapture', '--test-threads=1'
         )
-    } finally { $env:PILLFER_TEST_ARTWORK_CHANGES = $saved }
+    } finally {
+        $env:PILLFER_TEST_ARTWORK_CHANGES = $saved
+        $env:PILLFER_TEST_ARTWORK_TITLE = $savedTitle
+    }
     $null = $process.Handle
     $next = 0
     $watch = [Diagnostics.Stopwatch]::StartNew()
@@ -90,7 +104,7 @@ function Measure-ArtworkChanges([string]$testExe, $updater, [string]$title, [int
             $writer.WriteLine("$($watch.ElapsedMilliseconds),$next,$ws,$private,$peakWorking")
             $line = Get-Content -LiteralPath $log -Tail 1
             if ($next -lt $changes -and $line -match "PILLFER_COVER_OK=$next$") {
-                Assert-IdleMedia $manager
+                if (!$ArtworkOnly) { Assert-IdleMedia $manager }
                 $updater.Thumbnail = $covers[$next % $covers.Count]
                 $next++
                 $updater.MusicProperties.Title = "$title-$next"
@@ -125,7 +139,7 @@ try {
         if (!$test) { throw 'No provider test executable' }
     }
     $manager = Read-WinRTResult ($managerType::RequestAsync()) $managerType
-    Assert-IdleMedia $manager
+    if (!$ArtworkOnly) { Assert-IdleMedia $manager }
     if (!$MediaPath) {
         $path = Join-Path ([IO.Path]::GetTempPath()) ("pillfer-" + [Guid]::NewGuid() + ".wav")
         $stream = [IO.File]::Open($path, 'CreateNew', 'Write', 'None')
@@ -156,18 +170,22 @@ try {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         Start-Sleep -Milliseconds 150
-        Assert-IdleMedia $manager
-        $current = $manager.GetCurrentSession()
-        if ($null -ne $current) {
-            $info = Read-WinRTResult ($current.TryGetMediaPropertiesAsync()) $propsType
-            if ($info.Title -eq $title -and $null -ne $info.Thumbnail -and
-                $player.PlaybackSession.PlaybackState -eq 'Paused') { break }
+        if ($ArtworkOnly) {
+            $info = Find-TestMedia $manager $title
+        } else {
+            Assert-IdleMedia $manager
+            $current = $manager.GetCurrentSession()
+            $info = if ($null -ne $current) { Read-WinRTResult ($current.TryGetMediaPropertiesAsync()) $propsType }
         }
-        if ($timer.Elapsed.TotalSeconds -ge 8) { throw 'Windows did not select the paused test session with artwork' }
+        if ($null -ne $info -and $info.Title -eq $title -and $null -ne $info.Thumbnail -and
+            $player.PlaybackSession.PlaybackState -eq 'Paused') { break }
+        if ($timer.Elapsed.TotalSeconds -ge 8) { throw 'Windows did not expose the paused test session with artwork' }
     } while ($true)
     Write-Output 'Confirmed a paused Windows media session with local artwork'
-    cargo test --workspace --offline --locked --no-fail-fast --quiet -- --include-ignored --test-threads=1 --nocapture
-    if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
+    if (!$ArtworkOnly) {
+        cargo test --workspace --offline --locked --no-fail-fast --quiet -- --include-ignored --test-threads=1 --nocapture
+        if ($LASTEXITCODE -ne 0) { throw 'Windows tests failed' }
+    }
     if ($ArtworkChanges) { Measure-ArtworkChanges $test.executable $updater $title $ArtworkChanges }
 } finally {
     try {

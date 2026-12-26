@@ -6,12 +6,12 @@ pub mod ui_pass;
 mod quick_action_tests;
 
 use anyhow::Result;
-use backdrop::{BackdropCaptureThread, BackdropGpuPipeline, SharedBackdropRect};
+use backdrop::{BackdropCaptureThread, BackdropGpuPipeline, SharedBackdropRect, magnifier_source};
 use dcomp::DCompContext;
 use glass_pass::GlassPass;
 use island_core::{HitZone, OVERSCAN_PX, STAGE_H, STAGE_W};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use ui_pass::{UiPass, UiSnapshot};
 use windows::Win32::Foundation::HWND;
 
@@ -55,12 +55,15 @@ impl Renderer {
         let dcomp = DCompContext::new(hwnd, phys_w, phys_h, dpi_scale)?;
 
         let backdrop_rect = SharedBackdropRect {
-            left: Arc::new(AtomicIsize::new((stage_screen_left - overscan_phys) as isize)),
-            top: Arc::new(AtomicIsize::new((stage_screen_top - overscan_phys) as isize)),
-            width: Arc::new(AtomicU32::new((phys_w as i32 + overscan_phys * 2) as u32)),
-            height: Arc::new(AtomicU32::new((phys_h as i32 + overscan_phys * 2) as u32)),
+            source: Arc::new(Mutex::new(magnifier_source(
+                stage_screen_left - overscan_phys,
+                stage_screen_top - overscan_phys,
+                phys_w as i32 + overscan_phys * 2,
+                phys_h as i32 + overscan_phys * 2,
+                [mon_w, mon_h],
+            ))),
             enabled: Arc::new(AtomicBool::new(live_capture_enabled)),
-            interval_ms: Arc::new(AtomicU32::new(0)),
+            ..Default::default()
         };
 
         let mut renderer = Self::from_context(dcomp, hwnd, backdrop_rect)?;
@@ -99,24 +102,20 @@ impl Renderer {
         stage_screen_left: i32,
         stage_screen_top: i32,
         dpi_scale: f32,
+        monitor_size: [i32; 2],
     ) {
         let phys_w = (STAGE_W * dpi_scale).round() as u32;
         let phys_h = (STAGE_H * dpi_scale).round() as u32;
         let overscan_phys = (OVERSCAN_PX * dpi_scale).round() as i32;
         // Apply only the latest requested display size inside the frame retry path.
         self.pending_size = Some((phys_w, phys_h, dpi_scale));
-        self.backdrop_rect
-            .left
-            .store((stage_screen_left - overscan_phys) as isize, Ordering::Relaxed);
-        self.backdrop_rect
-            .top
-            .store((stage_screen_top - overscan_phys) as isize, Ordering::Relaxed);
-        self.backdrop_rect
-            .width
-            .store((phys_w as i32 + overscan_phys * 2) as u32, Ordering::Relaxed);
-        self.backdrop_rect
-            .height
-            .store((phys_h as i32 + overscan_phys * 2) as u32, Ordering::Relaxed);
+        self.backdrop_capture.set_source(magnifier_source(
+            stage_screen_left - overscan_phys,
+            stage_screen_top - overscan_phys,
+            phys_w as i32 + overscan_phys * 2,
+            phys_h as i32 + overscan_phys * 2,
+            monitor_size,
+        ));
     }
 
     fn prepare_device(&mut self) -> Result<()> {

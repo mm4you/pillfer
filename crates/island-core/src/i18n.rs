@@ -146,6 +146,20 @@ mod tests {
     }
 
     #[test]
+    fn output_switch_details_follow_the_current_language() {
+        let dir = tempfile::tempdir().unwrap();
+        let en = Locale::from_dir("en", 0, dir.path());
+        let vi = Locale::from_dir("vi", 0, dir.path());
+        let selected = Ok("Studio Headphones".to_owned());
+        let failed = Err(());
+        let message = crate::audio_output::switch_message;
+        assert_eq!(message(&en, &selected), ("Switched to", "Studio Headphones"));
+        assert_eq!(message(&vi, &selected), ("Đã chuyển sang", "Studio Headphones"));
+        assert_eq!(message(&en, &failed), ("Cannot switch output", "Check the device and try again"));
+        assert_eq!(message(&vi, &failed), ("Không thể chuyển đầu ra", "Kiểm tra thiết bị rồi thử lại"));
+    }
+
+    #[test]
     fn literal_ui_keys_exist() {
         let en: Messages = toml::from_str(EN).unwrap();
         for source in [
@@ -158,6 +172,7 @@ mod tests {
             include_str!("../../island-render/src/ui_pass/notes.rs"),
             include_str!("../../island-platform/src/window.rs"),
             include_str!("../../island-platform/src/tray.rs"),
+            include_str!("audio_output.rs"),
         ] {
             // Guard direct text labels. Symbols and standard format names are language-neutral.
             for call in source.split("draw_text(").skip(1) {
@@ -168,7 +183,7 @@ mod tests {
                         "Move the label {label:?} to locales");
                 }
             }
-            for marker in [".t(\"", ".format(\""] {
+            for marker in [".t(\"", ".format(\"", "ToastText::Key(\"", "ToastText::Template(\""] {
                 for part in source.split(marker).skip(1) {
                     let key = part.split('"').next().unwrap();
                     assert!(en.contains_key(key), "Missing translation for {key}");

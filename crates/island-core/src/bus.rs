@@ -61,12 +61,13 @@ pub enum IslandCommand {
     MediaSeekMs(i64),
     SetAudioOutput(String),
     SetMasterVolume { route: u64, volume: f32 },
+    ReadMasterVolume { route: u64 },
     ToggleMasterMute { route: u64 },
     ToggleMic,
     SetMicMuted(bool),
     SetAppMute { route: u64, pid: u32, muted: bool },
     SetAppVolume { route: u64, pid: u32, volume: f32 },
-    RefreshBrightness(u64),
+    RefreshBrightness(u64, BrightnessDisplay),
     SetBrightness(u64, u8),
     CopyText(String),
     CopyImage(std::sync::Arc<crate::ClipImage>),
@@ -77,4 +78,11 @@ pub enum IslandCommand {
     RunOcrRect { x: i32, y: i32, w: i32, h: i32 },
     SetStartup(bool),
     AnswerPermission { request_id: String, allow: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrightnessDisplay {
+    pub handle: isize,
+    pub name: String,
+    pub only_display: bool,
 }

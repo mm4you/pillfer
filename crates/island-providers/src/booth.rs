@@ -33,6 +33,7 @@ pub struct Booth {
     camera: Option<Camera>,
     failed_while_closed: bool,
     recovery: Option<(Arc<Frame>, Instant)>,
+    recovered_until: Option<Instant>,
     save: Option<Receiver<Result<SavedPhoto>>>,
     copy: CopyState,
 }
@@ -158,8 +159,10 @@ impl Booth {
 
     pub fn recover(&mut self) {
         self.update_recovery(Instant::now());
-        if self.view.phase == Phase::Recoverable && let Some((frame, _)) = self.recovery.take() {
+        if self.view.phase == Phase::Recoverable && let Some((frame, deadline)) = self.recovery.take() {
             self.view.frame = Some(frame);
+            self.recovered_until = Some(deadline);
+            self.view.recovery_seconds = 0;
             self.view.phase = Phase::SaveFailed;
         }
     }
@@ -191,6 +194,7 @@ impl Booth {
             return;
         }
         self.recovery = None;
+        self.recovered_until = None;
         self.copy = CopyState::Idle;
         self.view.open_failed = false;
         self.view.frame = None;
@@ -250,13 +254,23 @@ impl Booth {
     }
 
     pub fn close(&mut self) {
+        self.close_at(Instant::now());
+    }
+
+    fn close_at(&mut self, now: Instant) {
         // Keep one reference only for a requested save. A normal preview,
         // a successful save and the live stream never survive closing.
+        let deadline = self.recovered_until.take().unwrap_or_else(|| now + Duration::from_secs(120));
         if matches!(self.view.phase, Phase::Saving | Phase::SaveFailed)
             && let Some(frame) = self.view.frame.take()
         {
-            self.recovery = Some((frame, Instant::now() + Duration::from_secs(120)));
+            if now < deadline {
+                self.recovery = Some((frame, deadline));
+            } else if self.view.phase == Phase::SaveFailed {
+                self.failed_while_closed = true;
+            }
         }
+        self.view.recovery_seconds = 0;
         self.copy = CopyState::Idle;
         self.camera = None;
         self.view.frame = None;
@@ -278,6 +292,7 @@ impl Booth {
                     self.save = None;
                     let phase = if let Ok(Ok(path)) = result {
                         self.recovery = None;
+                        self.recovered_until = None;
                         self.view.saved = Some(path);
                         Phase::Saved
                     } else if self.recovery.is_some() {
@@ -715,12 +730,14 @@ mod tests {
     }
 
     #[test]
-    fn windows_bitmap_reads_bgra_and_mirrors_without_a_camera() -> Result<()> {
+    fn windows_bitmap_converts_and_copies_frames_without_a_camera() -> Result<()> {
         use windows::{Graphics::Imaging::BitmapPixelFormat, Storage::Streams::DataWriter};
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         }
         let result = (|| -> Result<()> {
+            // Keep the bitmap cases in the same MTA. Recreating the MTA between
+            // cases can crash on a subsequent call to a cached WinRT factory.
             let writer = DataWriter::new()?;
             writer.WriteBytes(&[10, 20, 30, 255, 40, 50, 60, 255])?;
             let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
@@ -733,19 +750,7 @@ mod tests {
             let frame = read_frame(&bitmap, Filter::Original)?;
             bitmap.Close()?;
             assert_eq!(frame.rgba, [60, 50, 40, 255, 30, 20, 10, 255]);
-            Ok(())
-        })();
-        unsafe {
-            CoUninitialize();
-        }
-        result
-    }
 
-    #[test]
-    fn direct_and_fallback_match_at_camera_resolution() -> Result<()> {
-        use windows::{Graphics::Imaging::BitmapPixelFormat, Storage::Streams::DataWriter};
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
-        let result = (|| -> Result<()> {
             for (width, height) in [(1280, 720), (720, 1280)] {
                 let len: u32 = width * height * 4;
                 let writer = DataWriter::new()?;
@@ -1056,6 +1061,65 @@ mod tests {
         assert!(booth.view.frame.is_some() && booth.camera.is_none());
         booth.interrupt();
         assert!(booth.view.frame.is_none() && booth.recovery.is_none());
+    }
+
+    #[test]
+    fn reopening_failed_photo_does_not_extend_recovery_deadline() {
+        let mut booth = Booth::default();
+        let frame = Arc::new(Frame::from_bgra(1, 1, vec![42; 4], Filter::Original).unwrap());
+        booth.view.phase = Phase::SaveFailed;
+        booth.view.frame = Some(frame.clone());
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(120);
+        booth.close_at(start);
+
+        for remaining in [60, 1] {
+            assert!(booth.restore());
+            booth.recover();
+            assert!(Arc::ptr_eq(booth.view.frame.as_ref().unwrap(), &frame));
+            booth.close_at(deadline - Duration::from_secs(remaining));
+            assert_eq!(booth.recovery.as_ref().unwrap().1, deadline);
+        }
+
+        assert!(booth.restore());
+        booth.recover();
+        booth.close_at(deadline);
+        assert!(booth.recovery.is_none());
+        assert!(booth.view.frame.is_none());
+        assert_eq!(Arc::strong_count(&frame), 1);
+        booth.enter();
+        assert_eq!(booth.view.phase, Phase::SaveFailed);
+        assert!(booth.camera.is_none());
+    }
+
+    #[test]
+    fn closing_an_expired_retry_releases_the_view_while_save_finishes() {
+        for success in [false, true] {
+            let frame = Arc::new(Frame::from_bgra(1, 1, vec![42; 4], Filter::Original).unwrap());
+            let (saved, result) = bounded(1);
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let mut booth = Booth {
+                view: View { phase: Phase::Saving, frame: Some(frame.clone()), ..Default::default() },
+                recovered_until: Some(deadline),
+                save: Some(result),
+                ..Default::default()
+            };
+
+            booth.close_at(deadline);
+            assert!(booth.recovery.is_none());
+            assert_eq!(Arc::strong_count(&frame), 1);
+            assert!(booth.save.is_some());
+            assert!(booth.restore());
+            assert_eq!(booth.view.phase, Phase::Saving);
+            saved.send(if success {
+                Ok(SavedPhoto { path: "sample.png".into(), bytes: 0, sha256: [0; 32] })
+            } else {
+                Err(anyhow::anyhow!("disk full"))
+            }).unwrap();
+            assert!(booth.poll());
+            assert_eq!(booth.view.phase, if success { Phase::Saved } else { Phase::SaveFailed });
+            assert!(booth.view.frame.is_none() && booth.camera.is_none());
+        }
     }
 
     #[test]

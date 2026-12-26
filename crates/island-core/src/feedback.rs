@@ -76,6 +76,7 @@ impl Feedback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{ToastText, i18n::Locale};
     fn message(body: &str, error: bool) -> ToastState {
         ToastState {
             title: "Test".into(),
@@ -108,7 +109,7 @@ mod tests {
         q.push(message("on", false));
         q.push(message("off", false));
         for expected in ["failed", "off"] {
-            assert_eq!(q.current().unwrap().body, expected);
+            assert_eq!(q.current().unwrap().body, expected.into());
             q.presented(true);
             assert!(q.tick(2., false));
             assert!(!q.tick(5., false));
@@ -123,10 +124,56 @@ mod tests {
             q.push(message(body, true));
         }
         for expected in ["a", "c", "d"] {
-            assert_eq!(q.current().unwrap().body, expected);
+            assert_eq!(q.current().unwrap().body, expected.into());
             q.presented(true);
             assert!(q.tick(2., false));
         }
         assert!(q.current().is_none());
+    }
+
+    #[test]
+    fn visible_and_queued_feedback_use_the_current_locale() {
+        let vi = Locale::load("vi", 0);
+        let en = Locale::load("en", 0);
+        let mut q = Feedback::default();
+        let check_error = ToastState {
+            title: "Pillfer".into(),
+            body: ToastText::Key("update_check_failed"),
+            error: true,
+            remaining_sec: 4.,
+        };
+        q.push(check_error.clone());
+        q.push(ToastState {
+            title: ToastText::Key("update_install_failed"),
+            body: ToastText::Key("update_open_releases"),
+            error: true,
+            remaining_sec: 7.,
+        });
+        assert!(q.tick(0., false));
+        q.presented(true);
+        assert!(!q.tick(1., false));
+        for locale in [&vi, &en] {
+            let current = q.current().unwrap();
+            assert_eq!(current.label(locale), format!("Pillfer · {}", locale.t("update_check_failed")));
+            assert_eq!(current.remaining_sec, 3.);
+        }
+        q.push(check_error);
+        assert!(q.tick(3., false));
+        q.push(ToastState {
+            title: ToastText::Template("agent_completed", "name", "Codex".into()),
+            body: "Workspace A".into(),
+            error: false,
+            remaining_sec: 3.,
+        });
+        for locale in [&en, &vi] {
+            assert_eq!(q.current().unwrap().label(locale), format!("{} · {}",
+                locale.t("update_install_failed"), locale.t("update_open_releases")));
+        }
+        q.presented(true);
+        assert!(q.tick(7., false));
+        for locale in [&en, &vi] {
+            assert_eq!(q.current().unwrap().label(locale), format!("{} · Workspace A",
+                locale.format("agent_completed", &[("name", "Codex")])));
+        }
     }
 }

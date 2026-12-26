@@ -255,6 +255,28 @@ fn local_share_matches_qr_and_rejects_other_routes() -> Result<()> {
 }
 
 #[test]
+fn closing_the_share_stops_the_listener() -> Result<()> {
+    use std::net::{SocketAddr, TcpStream};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("shared.txt");
+    std::fs::write(&path, b"sample file")?;
+    let transfer = serve(Ipv4Addr::LOCALHOST, path, || true)?;
+    let address: SocketAddr = transfer.url.trim_start_matches("http://").split_once('/').unwrap().0.parse()?;
+    let connect = || TcpStream::connect_timeout(&address, Duration::from_millis(100));
+    assert!(connect().is_ok());
+    let finished = transfer.finished.clone();
+    drop(transfer);
+    assert!(finished.recv_timeout(Duration::from_secs(4)).unwrap_err().is_disconnected());
+    // tiny_http wakes its accept thread on drop and closes the socket there.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while connect().is_ok() {
+        assert!(Instant::now() < deadline, "share listener is still open");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+#[test]
 fn stopped_transfer_cannot_read_the_next_chunk() {
     use std::io::{ErrorKind, Read};
     let mut allowed = [true, false].into_iter();

@@ -170,6 +170,11 @@ impl UiPass {
         draw_text(ctx, snap.locale.t("quick_edit"), &self.font_tab,
             D2D_RECT_F { left: back.right, top, right: right - 85., bottom: back.bottom },
             white(1.));
+        if let Some(HitZoneId::QuickPin(tool)) = snap.keyboard_focus && pins.contains(&tool) {
+            draw_text(ctx, snap.locale.t("quick_reorder_keys"), &self.font_small_right,
+                D2D_RECT_F { left: right - 85., top, right, bottom: back.bottom },
+                white(0.72));
+        }
         let order = pins
             .iter()
             .copied()

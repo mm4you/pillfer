@@ -111,48 +111,33 @@ pub fn spawn_system_watcher(event_tx: Sender<IslandEvent>, activity: Receiver<Pr
     std::thread::Builder::new()
         .name("pillfer-system".into())
         .spawn(move || {
-            let mut last_mic = false;
-            let mut last_cam = false;
-            let mut last_pct = 255u8;
-            let mut last_chg = false;
-            let mut last_ac = false;
-            let mut last_bt_sig = String::new();
+            let mut last_privacy = PrivacyState::default();
+            let mut last_power = None;
             let mut cached_bt = Vec::new();
             let mut delay = 1200;
             let mut tick = 0u64;
 
             loop {
                 let priv_state = read_privacy_state();
-                if priv_state.mic_active != last_mic || priv_state.cam_active != last_cam {
-                    last_mic = priv_state.mic_active;
-                    last_cam = priv_state.cam_active;
+                if priv_state != last_privacy {
+                    last_privacy = priv_state.clone();
                     let _ = event_tx.send(IslandEvent::PrivacyUpdated(priv_state));
                 }
 
-                if tick % 20 == 0 {
-                    cached_bt = read_bluetooth_batteries();
-                }
-
                 if tick % 4 == 0 {
-                    let mut bat = read_battery_state();
-                    bat.bluetooth = cached_bt.clone();
-                    let bt_sig = format!(
-                        "{:?}",
-                        bat.bluetooth
-                            .iter()
-                            .map(|b| (b.container, &b.name, b.percent))
-                            .collect::<Vec<_>>()
-                    );
-                    if bat.percent != last_pct
-                        || bat.charging != last_chg
-                        || bat.on_ac != last_ac
-                        || bt_sig != last_bt_sig
-                    {
-                        last_pct = bat.percent;
-                        last_chg = bat.charging;
-                        last_ac = bat.on_ac;
-                        last_bt_sig = bt_sig;
-                        let _ = event_tx.send(IslandEvent::BatteryUpdated(bat));
+                    let bluetooth_changed = if tick % 20 == 0 {
+                        let devices = read_bluetooth_batteries();
+                        let changed = cached_bt != devices;
+                        cached_bt = devices;
+                        changed
+                    } else {
+                        false
+                    };
+                    let mut power = read_battery_state();
+                    if last_power.as_ref() != Some(&power) || bluetooth_changed {
+                        last_power = Some(power.clone());
+                        power.bluetooth.clone_from(&cached_bt);
+                        let _ = event_tx.send(IslandEvent::BatteryUpdated(power));
                     }
                 }
 

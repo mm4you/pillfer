@@ -21,6 +21,14 @@ pub struct Display {
 }
 
 impl Display {
+    pub fn brightness_target(&self, only_display: bool) -> island_core::bus::BrightnessDisplay {
+        island_core::bus::BrightnessDisplay {
+            handle: self.handle.0 as isize,
+            name: self.name.clone(),
+            only_display,
+        }
+    }
+
     pub fn scale(&self) -> f32 {
         let (mut x, mut y) = (96, 96);
         if unsafe { GetDpiForMonitor(self.handle, MDT_EFFECTIVE_DPI, &mut x, &mut y) }.is_ok()

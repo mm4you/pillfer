@@ -3,7 +3,7 @@ use island_core::{Config, OVERSCAN_PX, STAGE_H, STAGE_W};
 use std::ffi::c_void;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, RECT, WPARAM};
@@ -38,6 +38,19 @@ struct MagImageHeader {
     stride: u32,
     offset: u32,
     cb_size: usize,
+}
+
+impl MagImageHeader {
+    fn sampled_bytes(&self, width: usize, height: usize) -> Option<std::ops::Range<usize>> {
+        let stride = self.stride as usize;
+        if width == 0 || height == 0 || stride < (self.width as usize).checked_mul(4)? {
+            return None;
+        }
+        let start = self.offset as usize;
+        let last_row = (height - 1).checked_mul(stride)?;
+        let end = start.checked_add(last_row)?.checked_add(width.checked_mul(4)?)?;
+        (end <= self.cb_size && end <= isize::MAX as usize).then_some(start..end)
+    }
 }
 
 type FnMagInitialize = unsafe extern "system" fn() -> i32;
@@ -122,66 +135,87 @@ unsafe extern "system" fn on_mag_image(
     _clipped: RECT,
     _dirty: isize,
 ) -> i32 {
-    if srcdata.is_null() || srcheader.width == 0 || srcheader.height == 0 {
+    if srcdata.is_null() {
         return 1;
     }
     let _ = std::panic::catch_unwind(|| {
         let Ok(mut scratch) = mag_scratch().try_lock() else {
             return;
         };
-        let cw = srcheader.width.min(scratch.want_w).max(1) as usize;
-        let ch = srcheader.height.min(scratch.want_h).max(1) as usize;
-        let stride = srcheader.stride as usize;
-        let base = unsafe { (srcdata as *const u8).add(srcheader.offset as usize) };
-        let needed_bytes = (ch.saturating_sub(1)) * stride + cw * 4;
-        if srcheader.cb_size > 0 && srcheader.offset as usize + needed_bytes > srcheader.cb_size {
+        let width = srcheader.width.min(scratch.want_w) as usize;
+        let height = srcheader.height.min(scratch.want_h) as usize;
+        let Some(range) = srcheader.sampled_bytes(width, height) else {
             return;
-        }
-        let dst_w = BACKDROP_W as usize;
-        let dst_h = BACKDROP_H as usize;
-        if scratch.downsampled.len() != dst_w * dst_h * 4 {
-            scratch.downsampled.resize(dst_w * dst_h * 4, 255);
-        }
-        let sx = cw as f32 / dst_w as f32;
-        let sy = ch as f32 / dst_h as f32;
-        for y in 0..dst_h {
-            let y0 = ((y as f32 * sy) as usize).min(ch - 1);
-            let y1 = (((y + 1) as f32 * sy) as usize).clamp(y0 + 1, ch);
-            for x in 0..dst_w {
-                let x0 = ((x as f32 * sx) as usize).min(cw - 1);
-                let x1 = (((x + 1) as f32 * sx) as usize).clamp(x0 + 1, cw);
-                let (mut b, mut g, mut r, mut n) = (0u32, 0u32, 0u32, 0u32);
-                for yy in y0..y1 {
-                    let row = unsafe { base.add(yy * stride) };
-                    for xx in x0..x1 {
-                        let px = unsafe { std::slice::from_raw_parts(row.add(xx * 4), 4) };
-                        b += px[0] as u32;
-                        g += px[1] as u32;
-                        r += px[2] as u32;
-                        n += 1;
-                    }
-                }
-                let o = (y * dst_w + x) * 4;
-                let n = n.max(1);
-                scratch.downsampled[o] = (b / n) as u8;
-                scratch.downsampled[o + 1] = (g / n) as u8;
-                scratch.downsampled[o + 2] = (r / n) as u8;
-                scratch.downsampled[o + 3] = 255;
-            }
-        }
+        };
+        let stride = srcheader.stride as usize;
+        // Only expose initialized pixels. The callback's row padding can be uninitialized.
+        let row = |y| unsafe {
+            std::slice::from_raw_parts(srcdata.cast::<u8>().add(range.start + y * stride), width * 4)
+        };
+        downsample_capture(width, height, row, &mut scratch.downsampled);
         scratch.got = true;
     });
     1
 }
 
-#[derive(Clone)]
+fn downsample_capture<'a>(
+    width: usize,
+    height: usize,
+    row: impl Fn(usize) -> &'a [u8],
+    target: &mut Vec<u8>,
+) {
+    let dst_w = BACKDROP_W as usize;
+    let dst_h = BACKDROP_H as usize;
+    target.resize(dst_w * dst_h * 4, 255);
+    let sx = width as f32 / dst_w as f32;
+    let sy = height as f32 / dst_h as f32;
+    for y in 0..dst_h {
+        let y0 = ((y as f32 * sy) as usize).min(height - 1);
+        let y1 = (((y + 1) as f32 * sy) as usize).clamp(y0 + 1, height);
+        for x in 0..dst_w {
+            let x0 = ((x as f32 * sx) as usize).min(width - 1);
+            let x1 = (((x + 1) as f32 * sx) as usize).clamp(x0 + 1, width);
+            let (mut b, mut g, mut r, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for yy in y0..y1 {
+                    for pixel in row(yy)[x0 * 4..x1 * 4].chunks_exact(4) {
+                    b += u32::from(pixel[0]);
+                    g += u32::from(pixel[1]);
+                    r += u32::from(pixel[2]);
+                    n += 1;
+                }
+            }
+            let start = (y * dst_w + x) * 4;
+            target[start..start + 4].copy_from_slice(&[(b / n) as u8, (g / n) as u8, (r / n) as u8, 255]);
+        }
+    }
+}
+
+#[derive(Clone, Default)]
 pub struct SharedBackdropRect {
-    pub left: Arc<AtomicIsize>,
-    pub top: Arc<AtomicIsize>,
-    pub width: Arc<AtomicU32>,
-    pub height: Arc<AtomicU32>,
+    pub source: Arc<Mutex<Option<RECT>>>,
     pub enabled: Arc<AtomicBool>,
     pub interval_ms: Arc<AtomicU32>,
+}
+
+pub(crate) fn magnifier_source(
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    monitor: [i32; 2],
+) -> Option<RECT> {
+    // Smaller or stretched captures would misalign the sampled pixels with the glass.
+    if !(1..=monitor[0].min(3840)).contains(&width)
+        || !(1..=monitor[1].min(2160)).contains(&height)
+    {
+        return None;
+    }
+    Some(RECT {
+        left,
+        top,
+        right: left.checked_add(width)?,
+        bottom: top.checked_add(height)?,
+    })
 }
 
 #[derive(Default)]
@@ -356,7 +390,9 @@ impl BackdropCaptureThread {
 
                         let interval = rect_clone.interval_ms.load(Ordering::Acquire);
                         let now = Instant::now();
-                        let requested = interval != 0 && demand.active(pulse.load(Ordering::Acquire), now);
+                        let source = *rect_clone.source.lock().unwrap();
+                        let requested = interval != 0 && source.is_some()
+                            && demand.active(pulse.load(Ordering::Acquire), now);
                         // Short hide/show transitions can reuse the capture surfaces. While
                         // parked or on wallpaper for longer, release them on their owning thread.
                         if !host_hwnd.0.is_null() && capture_resources_expired(requested, last_grab, now) {
@@ -384,23 +420,22 @@ impl BackdropCaptureThread {
                         }
                         last_grab = Instant::now();
 
-                        let rw = rect_clone.width.load(Ordering::Relaxed).clamp(64, 3840) as i32;
-                        let rh = rect_clone.height.load(Ordering::Relaxed).clamp(64, 2160) as i32;
-                        let rl = rect_clone.left.load(Ordering::Relaxed) as i32;
-                        let rt = rect_clone.top.load(Ordering::Relaxed) as i32;
+                        let Some(src_rect) = source else { continue };
+                        let rw = src_rect.right - src_rect.left;
+                        let rh = src_rect.bottom - src_rect.top;
 
                         if mag_hwnd.0.is_null()
                             || !unsafe { IsWindow(Some(mag_hwnd)) }.as_bool()
-                            || rw > mag_w
-                            || rh > mag_h
+                            || rw != mag_w
+                            || rh != mag_h
                         {
                             if !host_hwnd.0.is_null() {
                                 unsafe {
                                     let _ = DestroyWindow(host_hwnd);
                                 }
                             }
-                            mag_w = mag_w.max((rw + 31) / 32 * 32);
-                            mag_h = mag_h.max((rh + 31) / 32 * 32);
+                            mag_w = rw;
+                            mag_h = rh;
 
                             let inst: HINSTANCE = unsafe { GetModuleHandleW(None) }
                                 .map(|m| HINSTANCE(m.0))
@@ -468,16 +503,11 @@ impl BackdropCaptureThread {
                             s.want_h = rh as u32;
                             s.got = false;
                         }
-                        let src_rect = RECT {
-                            left: rl,
-                            top: rt,
-                            right: rl + rw,
-                            bottom: rt + rh,
-                        };
                         let ok = unsafe { (api.mag_set_source)(mag_hwnd, src_rect) };
                         if ok != 0 {
                             let s = mag_scratch().lock().unwrap();
-                            if s.got {
+                            let current_source = rect_clone.source.lock().unwrap();
+                            if s.got && *current_source == Some(src_rect) {
                                 if let Ok(mut guard) = out_buf.lock() {
                                     if guard.1 != s.downsampled {
                                         guard.1.clone_from(&s.downsampled);
@@ -485,6 +515,7 @@ impl BackdropCaptureThread {
                                     }
                                     recent.store(true, Ordering::Release);
                                 }
+                                drop(current_source);
                                 if captures.fetch_add(1, Ordering::Relaxed) == 0 && retry {
                                     let _ = fs::remove_file(Self::disabled_file());
                                 }
@@ -515,6 +546,14 @@ impl BackdropCaptureThread {
         self.retry_guard = enabled && self.pending_hwnd.is_some() && !self.used_guard_retry;
     }
 
+    pub fn set_source(&self, source: Option<RECT>) {
+        let mut current = self.rect.source.lock().unwrap();
+        if *current != source {
+            *current = source;
+            self.recent_frame.store(false, Ordering::Release);
+        }
+    }
+
     fn wake(&self) {
         use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
         let id = self.thread_id.load(Ordering::Acquire);
@@ -524,7 +563,13 @@ impl BackdropCaptureThread {
     }
 
     pub fn set_interval(&mut self, ms: u32) {
-        let ms = if self.rect.enabled.load(Ordering::Acquire) { ms } else { 0 };
+        let ms = if ms > 0 && self.rect.enabled.load(Ordering::Acquire)
+            && self.rect.source.lock().unwrap().is_some()
+        {
+            ms
+        } else {
+            0
+        };
         if ms > 0 {
             self.pulse.fetch_add(1, Ordering::Release);
         }
@@ -589,20 +634,82 @@ fn stalled_ui_pauses_capture_until_next_request() {
 
 #[cfg(test)]
 #[test]
-fn inactive_capture_never_starts_the_magnifier() {
-    let rect = SharedBackdropRect {
-        left: Arc::new(AtomicIsize::new(0)),
-        top: Arc::new(AtomicIsize::new(0)),
-        width: Arc::new(AtomicU32::new(100)),
-        height: Arc::new(AtomicU32::new(100)),
-        enabled: Arc::new(AtomicBool::new(false)),
-        interval_ms: Arc::new(AtomicU32::new(0)),
+fn magnifier_samples_padded_rows_and_rejects_incomplete_buffers() {
+    let header = MagImageHeader {
+        width: 2,
+        height: 2,
+        format: GUID::zeroed(),
+        stride: 12,
+        offset: 4,
+        cb_size: 24,
     };
+    let bytes = [
+        99, 99, 99, 99,
+        10, 20, 30, 0, 40, 50, 60, 0, 99, 99, 99, 99,
+        70, 80, 90, 0, 100, 110, 120, 0,
+    ];
+    let sample = header.sampled_bytes(2, 2).unwrap();
+    assert_eq!(sample, 4..24);
+    let mut filtered = Vec::new();
+    let row = |y: usize| &bytes[sample.start + y * 12..sample.start + y * 12 + 8];
+    downsample_capture(2, 2, row, &mut filtered);
+    let at = |x, y| {
+        let index = (y * BACKDROP_W as usize + x) * 4;
+        &filtered[index..index + 4]
+    };
+    let right = BACKDROP_W as usize - 1;
+    let bottom = BACKDROP_H as usize - 1;
+    assert_eq!(at(0, 0), [10, 20, 30, 255]);
+    assert_eq!(at(right, 0), [40, 50, 60, 255]);
+    assert_eq!(at(0, bottom), [70, 80, 90, 255]);
+    assert_eq!(at(right, bottom), [100, 110, 120, 255]);
+    for invalid in [
+        MagImageHeader { stride: 7, ..header },
+        MagImageHeader { offset: 5, ..header },
+        MagImageHeader { cb_size: 23, ..header },
+        MagImageHeader { cb_size: 0, ..header },
+    ] {
+        assert!(invalid.sampled_bytes(2, 2).is_none());
+    }
+    assert!(header.sampled_bytes(0, 2).is_none());
+    assert!(header.sampled_bytes(2, 0).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn magnifier_rejects_a_capture_larger_than_the_selected_monitor() {
+    let source_at = |dpi: f32, monitor| {
+        let padding = (OVERSCAN_PX * dpi).round() as i32;
+        magnifier_source(
+            -1920,
+            -padding,
+            (STAGE_W * dpi).round() as i32 + padding * 2,
+            (STAGE_H * dpi).round() as i32 + padding * 2,
+            monitor,
+        )
+    };
+    let source = source_at(2.0, [1920, 1080]).unwrap();
+    assert_eq!((source.left, source.top, source.right - source.left), (-1920, -64, 1648));
+    assert!(source_at(2.4, [1920, 1080]).is_none());
+    assert!(source_at(2.4, [2560, 1440]).is_some());
+    assert!(source_at(1.0, [1920, 400]).is_none());
+    assert!(magnifier_source(0, 0, 1920, 1080, [1920, 1080]).is_some());
+    assert!(magnifier_source(i32::MAX, 0, 1, 1, [1920, 1080]).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn inactive_capture_never_starts_the_magnifier() {
+    let rect = SharedBackdropRect::default();
     let mut capture = BackdropCaptureThread::new(1, rect, Vec::new());
     capture.set_interval(25);
     assert_eq!(capture.rect.interval_ms.load(Ordering::Relaxed), 0);
     assert_eq!(capture.pending_hwnd, Some(1));
     capture.rect.enabled.store(true, Ordering::Relaxed);
+    capture.set_interval(25);
+    assert_eq!(capture.rect.interval_ms.load(Ordering::Relaxed), 0);
+    assert_eq!(capture.pending_hwnd, Some(1));
+    capture.set_source(magnifier_source(0, 0, 100, 100, [1920, 1080]));
     capture.set_interval(0);
     assert_eq!(capture.pending_hwnd, Some(1));
     assert_eq!(capture.thread_id.load(Ordering::Relaxed), 0);
@@ -854,14 +961,7 @@ impl BackdropGpuPipeline {
 fn software_backdrop_switches() -> Result<()> {
     use crate::dcomp::DCompContext;
     use windows::Win32::Graphics::Direct3D11::*;
-    let rect = SharedBackdropRect {
-        left: Default::default(),
-        top: Default::default(),
-        width: Default::default(),
-        height: Default::default(),
-        enabled: Default::default(),
-        interval_ms: Default::default(),
-    };
+    let rect = SharedBackdropRect::default();
     let solid = |v: u8| vec![v; (BACKDROP_W * BACKDROP_H * 4) as usize];
     let capture = BackdropCaptureThread::new(0, rect, solid(32));
     let check = |d: &DCompContext, gpu: &mut BackdropGpuPipeline, value: u8| -> Result<()> {
@@ -900,13 +1000,15 @@ fn software_backdrop_switches() -> Result<()> {
         *capture.wallpaper_bgra.lock().unwrap() = (3, solid(95));
         check(&d, &mut gpu, 95)?;
         *capture.latest_bgra.lock().unwrap() = (4, solid(183));
+        capture.set_source(magnifier_source(0, 0, 824, 404, [1920, 1080]));
         capture.thread_id.store(1, Ordering::Release);
         capture.recent_frame.store(true, Ordering::Release);
         capture.rect.enabled.store(true, Ordering::Release);
-        let result = check(&d, &mut gpu, 183);
-        capture.thread_id.store(0, Ordering::Release);
-        result?;
+        check(&d, &mut gpu, 183)?;
+        capture.set_source(magnifier_source(0, 0, 1978, 970, [1920, 1080]));
+        assert!(!capture.is_live_working());
         check(&d, &mut gpu, 95)?;
+        capture.thread_id.store(0, Ordering::Release);
     }
     let d = DCompContext::software(760, 340, 1.)?;
     let mut gpu = BackdropGpuPipeline::new(&d.d3d_device, &capture)?;

@@ -86,18 +86,14 @@ fn spawn_misc_worker(event_tx: Sender<IslandEvent>, rx: Receiver<IslandCommand>,
                             let _ = tx.send(IslandEvent::LookupResult(id, lookup::run(request).await));
                         });
                     }
-                    IslandCommand::SetActivity(ProviderActivity::Mixer) => {
-                        // Refresh on entry without replacing an outstanding drag target.
-                        levels.send_modify(|_| {});
-                    }
                     IslandCommand::SetBrightness(revision, lvl) => {
                         levels.send_modify(|value| {
-                            value.0 = revision;
-                            value.1 = lvl;
+                            value.revision = revision;
+                            value.level = Some(lvl);
                         });
                     }
-                    IslandCommand::RefreshBrightness(ticket) => {
-                        levels.send_modify(|value| value.2 = ticket);
+                    IslandCommand::RefreshBrightness(ticket, display) => {
+                        levels.send_modify(|value| value.refresh(ticket, display));
                     }
                     IslandCommand::CopyPhoto(photo, reply) => {
                         use island_core::booth::{FileAction, PhotoCopy};
@@ -166,9 +162,6 @@ fn route_commands(
     while let Ok(cmd) = rx.recv() {
         match &cmd {
             IslandCommand::SetActivity(activity) => {
-                if *activity == ProviderActivity::Mixer {
-                    let _ = misc_tx.send(cmd.clone());
-                }
                 let _ = fft_tx.send(*activity == ProviderActivity::Spectrum);
                 let _ = system_tx.send(*activity);
                 let _ = audio_tx.send(cmd);
@@ -181,6 +174,7 @@ fn route_commands(
             }
             IslandCommand::SetAudioOutput(_)
             | IslandCommand::SetMasterVolume { .. }
+            | IslandCommand::ReadMasterVolume { .. }
             | IslandCommand::SetMicMuted(_)
             | IslandCommand::ToggleMic
             | IslandCommand::ToggleMasterMute { .. }
@@ -191,7 +185,7 @@ fn route_commands(
             IslandCommand::AnswerPermission { .. } => {
                 let _ = agent_tx.send(cmd);
             }
-            IslandCommand::RefreshBrightness(_) | IslandCommand::SetBrightness(..)
+            IslandCommand::RefreshBrightness(..) | IslandCommand::SetBrightness(..)
             | IslandCommand::CopyImage(_)
             | IslandCommand::CopyPhoto(..)
             | IslandCommand::Lookup(_, _)

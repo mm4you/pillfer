@@ -1,5 +1,15 @@
 use crate::BtDeviceBattery;
 
+pub fn switch_message<'a>(
+    locale: &'a crate::i18n::Locale,
+    result: &'a Result<String, ()>,
+) -> (&'a str, &'a str) {
+    match result {
+        Ok(device) => (locale.t("audio_changed"), device),
+        Err(()) => (locale.t("audio_failed"), locale.t("audio_retry")),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputKind {
     Speakers,
@@ -51,7 +61,7 @@ pub struct OutputPanel {
     revision: u32,
     app_page: usize,
     pub switching: bool,
-    pub feedback: Option<(bool, String, f32)>,
+    pub feedback: Option<(Result<String, ()>, f32)>,
 }
 
 impl OutputPanel {

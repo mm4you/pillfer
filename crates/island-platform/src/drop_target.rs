@@ -43,6 +43,7 @@ pub struct Batch {
 #[derive(Default)]
 struct State {
     preview: Cell<Preview>,
+    incoming_count: Cell<u32>,
     rejected: Cell<bool>,
     exporting: Cell<bool>,
 }
@@ -160,7 +161,7 @@ impl IDropTarget_Impl for FileTarget_Impl {
     fn DragEnter(
         &self,
         data: Ref<IDataObject>,
-        _: MODIFIERKEYS_FLAGS,
+        keys: MODIFIERKEYS_FLAGS,
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
@@ -170,9 +171,16 @@ impl IDropTarget_Impl for FileTarget_Impl {
                 !self.state.exporting.get() && unsafe { obj.QueryGetData(&hdrop_format()) == S_OK }
             })
             .and_then(|obj| with_files(obj, |h| unsafe { DragQueryFileW(h, u32::MAX, None) }))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(island_core::shelf::CAPACITY as u32);
+        self.state.incoming_count.set(count);
+        self.state.rejected.set(count == 0);
+        self.DragOver(keys, pt, effect)
+    }
+
+    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        let count = self.state.incoming_count.get();
         let accept = respond(effect, count > 0);
-        self.state.rejected.set(!accept);
         self.state.preview.set(Preview {
             count: if accept { count } else { 0 },
             screen: [pt.x, pt.y],
@@ -180,16 +188,9 @@ impl IDropTarget_Impl for FileTarget_Impl {
         Ok(())
     }
 
-    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let mut preview = self.state.preview.get();
-        preview.screen = [pt.x, pt.y];
-        self.state.preview.set(preview);
-        respond(effect, preview.count > 0);
-        Ok(())
-    }
-
     fn DragLeave(&self) -> Result<()> {
         self.state.preview.set(Preview::default());
+        self.state.incoming_count.set(0);
         Ok(())
     }
 
@@ -200,8 +201,9 @@ impl IDropTarget_Impl for FileTarget_Impl {
         pt: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let preview = self.state.preview.take();
-        if respond(effect, preview.count > 0) {
+        self.state.preview.set(Preview::default());
+        let count = self.state.incoming_count.take();
+        if respond(effect, count > 0) {
             let paths = data
                 .as_ref()
                 .and_then(|obj| with_files(obj, read_paths))
@@ -370,10 +372,22 @@ mod tests {
             effect = DROPEFFECT_COPY;
             target.DragEnter(&data, MK_LBUTTON, pt, &mut effect)?;
             assert_eq!(state.preview.get().count, 2);
+            effect = DROPEFFECT_MOVE;
+            target.DragOver(MK_LBUTTON, pt, &mut effect)?;
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert_eq!(state.preview.get().count, 0);
+            effect = DROPEFFECT_COPY;
+            target.DragOver(MK_LBUTTON, pt, &mut effect)?;
+            assert_eq!(effect, DROPEFFECT_COPY);
+            assert_eq!(state.preview.get().count, 2);
             target.DragLeave()?;
             assert_eq!(state.preview.get().count, 0);
             assert!(rx.try_recv().is_err());
+            target.Drop(&data, MODIFIERKEYS_FLAGS(0), pt, &mut effect)?;
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(rx.try_recv().is_err());
 
+            effect = DROPEFFECT_COPY;
             target.DragEnter(&data, MK_LBUTTON, pt, &mut effect)?;
             target.DragOver(MK_LBUTTON, pt, &mut effect)?;
             target.Drop(&data, MODIFIERKEYS_FLAGS(0), pt, &mut effect)?;
@@ -394,6 +408,32 @@ mod tests {
                 DRAGDROP_S_DROP
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn shell_preview_uses_the_same_file_limit_as_the_drop() -> Result<()> {
+        use island_core::shelf::CAPACITY;
+
+        let _ole = Apartment::init()?;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let paths: Vec<_> = (0..CAPACITY + 2)
+            .map(|index| root.join(format!("Ảnh thử {index}.png")).display().to_string())
+            .collect();
+        let data = shell_data(&paths)?;
+        let state = Rc::new(State::default());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let target: IDropTarget = FileTarget { tx, state: state.clone() }.into();
+        let pt = POINTL { x: -150, y: 30 };
+        let mut effect = DROPEFFECT_COPY;
+        unsafe {
+            target.DragEnter(&data, MK_LBUTTON, pt, &mut effect)?;
+            assert_eq!(state.preview.get().count as usize, CAPACITY);
+            target.Drop(&data, MODIFIERKEYS_FLAGS(0), pt, &mut effect)?;
+        }
+        assert_eq!(effect, DROPEFFECT_COPY);
+        assert_eq!(rx.try_recv().unwrap().paths, paths[..CAPACITY]);
+        assert_eq!(state.preview.get().count, 0);
         Ok(())
     }
 }

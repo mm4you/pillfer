@@ -414,34 +414,40 @@ impl UpdateChecks {
         let progress = Arc::new(AtomicU8::new(0));
         let report = progress.clone();
         self.runtime.spawn(async move {
-            let result = async {
-                let exe = std::env::current_exe()?;
-                let dir = exe.parent().context("Application folder missing")?;
-                let progress = |percent| report.store(percent, Ordering::Relaxed);
-                if let Err(error) = tempfile::tempfile_in(dir) {
-                    if error.kind() != std::io::ErrorKind::PermissionDenied {
-                        return Err(error.into());
-                    }
-                    let size = update.setup_size.context("Installer unavailable")?;
-                    let bytes = update.download_asset(SETUP, size, progress).await?;
-                    ensure!(bytes.starts_with(b"MZ"), "Invalid installer");
-                    let mut file = tempfile::Builder::new().prefix("pillfer-setup-").suffix(".exe").tempfile()?;
-                    file.write_all(&bytes)?;
-                    file.as_file().sync_all()?;
-                    return Ok(UpdateAction::Setup(file.into_temp_path()));
-                }
-                let bytes = update.download_with(progress).await?;
-                ensure!(
-                    bytes.starts_with(b"MZ"),
-                    "Update is not a Windows executable"
-                );
-                tokio::task::spawn_blocking(move || replace_executable(&exe, &bytes)).await?.map(UpdateAction::Portable)
-            }
-            .await;
+            let result = match std::env::current_exe() {
+                Ok(exe) => prepare_install(exe, &update, |percent| report.store(percent, Ordering::Relaxed)).await,
+                Err(error) => Err(error.into()),
+            };
             let _ = tx.send(result);
         });
         UpdateInstall { progress, result }
     }
+}
+
+async fn prepare_install(
+    exe: PathBuf,
+    update: &Update,
+    progress: impl FnMut(u8),
+) -> Result<UpdateAction> {
+    let dir = exe.parent().context("Application folder missing")?;
+    if let Err(error) = tempfile::tempfile_in(dir) {
+        if error.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(error.into());
+        }
+        let size = update.setup_size.context("Installer unavailable")?;
+        let bytes = update.download_asset(SETUP, size, progress).await?;
+        ensure!(bytes.starts_with(b"MZ"), "Invalid installer");
+        let mut file = tempfile::Builder::new().prefix("pillfer-setup-").suffix(".exe").tempfile()?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        return Ok(UpdateAction::Setup(file.into_temp_path()));
+    }
+
+    let bytes = update.download_with(progress).await?;
+    ensure!(bytes.starts_with(b"MZ"), "Update is not a Windows executable");
+    tokio::task::spawn_blocking(move || replace_executable(&exe, &bytes))
+        .await?
+        .map(UpdateAction::Portable)
 }
 
 #[derive(Clone, Debug)]
@@ -705,7 +711,43 @@ mod tests {
             update.version,
             bytes.len()
         );
-        Ok(())
+        let dir = tempfile::tempdir()?;
+        let exe = dir.path().join("pillfer.exe");
+        fs::write(&exe, b"original")?;
+        // Deny adding files to this fixture only. Existing files remain readable.
+        let status = Command::new("icacls.exe")
+            .arg(dir.path())
+            .args(["/deny", "*S-1-1-0:(WD)"])
+            .status()?;
+        ensure!(status.success(), "Could not restrict the test directory");
+        let checked = async {
+            ensure!(
+                tempfile::tempfile_in(dir.path())
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied),
+                "Test directory still allows file creation"
+            );
+            let mut setup_progress = 0;
+            let mut monotonic = true;
+            let prepared = prepare_install(exe.clone(), &update, |percent| {
+                monotonic &= (setup_progress..=100).contains(&percent);
+                setup_progress = percent;
+            }).await?;
+            let UpdateAction::Setup(path) = prepared else {
+                anyhow::bail!("Expected the installer for a restricted directory");
+            };
+            let size = fs::metadata(&path)?.len();
+            ensure!(monotonic && setup_progress == 100, "Invalid installer progress");
+            ensure!(fs::read(&exe)? == b"original", "Fixture executable was modified");
+            ensure!(fs::read_dir(dir.path())?.count() == 1, "Unexpected file in the test directory");
+            eprintln!("Verified Pillfer v{} installer ({size} bytes) for a restricted directory", update.version);
+            Ok(())
+        }.await;
+        let status = Command::new("icacls.exe")
+            .arg(dir.path())
+            .args(["/remove:d", "*S-1-1-0"])
+            .status()?;
+        ensure!(status.success(), "Could not restore the test directory ACL");
+        checked
     }
 
     #[test]

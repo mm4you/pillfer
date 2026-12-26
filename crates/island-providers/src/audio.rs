@@ -230,6 +230,7 @@ pub fn spawn_audio_workers(
                             inventory_at = Instant::now();
                         }
                         IslandCommand::SetMasterVolume { route, .. }
+                        | IslandCommand::ReadMasterVolume { route }
                         | IslandCommand::ToggleMasterMute { route }
                         | IslandCommand::SetAppMute { route, .. }
                         | IslandCommand::SetAppVolume { route, .. } => {
@@ -414,6 +415,7 @@ fn apply_master(device: &IMMDevice, command: IslandCommand) -> windows_core::Res
                 ep.SetMasterVolumeLevelScalar(volume.clamp(0., 1.), &GUID::zeroed())?,
             IslandCommand::ToggleMasterMute { .. } =>
                 ep.SetMute(!ep.GetMute()?.as_bool(), &GUID::zeroed())?,
+            IslandCommand::ReadMasterVolume { .. } => {}
             _ => unreachable!(),
         }
         Ok((ep.GetMasterVolumeLevelScalar()?, ep.GetMute()?.as_bool()))
@@ -750,6 +752,7 @@ mod activity_tests {
             app(2, 0.1), app(2, 0.5), app(3, 0.3), app(2, 0.6),
             SetAppMute { route: 1, pid: 2, muted: true }, app(2, 0.4),
             SetMasterVolume { route: 1, volume: 0.1 }, SetMasterVolume { route: 1, volume: 0.9 }, ToggleMasterMute { route: 1 },
+            SetMasterVolume { route: 1, volume: 0.8 }, ReadMasterVolume { route: 1 },
             SetMasterVolume { route: 1, volume: 0.2 }, SetAudioOutput("other".into()), SetMasterVolume { route: 1, volume: 0.7 },
         ].into_iter();
         let batch: Vec<_> = audio_batch(&mut input).collect();
@@ -758,6 +761,7 @@ mod activity_tests {
             SetAppVolume { route: 1, pid: 2, volume: 0.6 },
             SetAppMute { route: 1, pid: 2, muted: true }, SetAppVolume { route: 1, pid: 2, volume: 0.4 },
             SetMasterVolume { route: 1, volume: 0.9 }, ToggleMasterMute { route: 1 },
+            SetMasterVolume { route: 1, volume: 0.8 }, ReadMasterVolume { route: 1 },
             SetMasterVolume { route: 1, volume: 0.2 }, SetAudioOutput(_), SetMasterVolume { route: 1, volume: 0.7 },
         ]));
         let mut drag = (1u16..=1000).map(|n| app(42, n as f32 / 1000.));
@@ -818,7 +822,9 @@ mod activity_tests {
             let old_route = monitor.route;
             assert!(monitor.sample(&devices, &wake)?.2);
             assert_eq!(monitor.route, old_route);
-            assert!(monitor.device_for(&devices, old_route).is_some());
+            let device = monitor.device_for(&devices, old_route).unwrap();
+            let (value, _) = apply_master(&device, IslandCommand::ReadMasterVolume { route: old_route })?;
+            assert!((0.0..=1.0).contains(&value));
             // Simulate the monitor losing its binding without touching the
             // Windows default. Reacquiring the same ID invalidates old input.
             monitor.unbind();

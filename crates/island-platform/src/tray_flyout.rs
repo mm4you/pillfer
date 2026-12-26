@@ -62,7 +62,7 @@ struct Menu {
     dirty: bool,
     close: bool,
     page: Page,
-    last_options: Option<([bool; 7], island_core::config::Theme, Option<u16>)>,
+    last_options: Option<([bool; 8], island_core::config::Theme, Option<u16>)>,
     choices: Vec<Choice>,
     action: Option<TrayAction>,
 }
@@ -179,9 +179,10 @@ impl Popup {
         locale: &Locale,
         displays: &[Display],
         awake: Option<u16>,
+        startup_pending: bool,
     ) -> Result<()> {
         let menu = &mut self.menu;
-        menu.refresh(cfg, locale, displays, awake);
+        menu.refresh(cfg, locale, displays, awake, startup_pending);
         if unsafe { GetForegroundWindow() } != self.hwnd {
             if menu.state.open == 0. {
                 anyhow::bail!("Tray popup could not acquire focus");
@@ -228,7 +229,7 @@ impl Menu {
         }
     }
 
-    fn refresh(&mut self, cfg: &Config, locale: &Locale, displays: &[Display], awake: Option<u16>) {
+    fn refresh(&mut self, cfg: &Config, locale: &Locale, displays: &[Display], awake: Option<u16>, startup_pending: bool) {
         let signature = (
             [
                 cfg.live_notifications,
@@ -238,6 +239,7 @@ impl Menu {
                 cfg.pin_hotkey,
                 cfg.mic_hotkey,
                 cfg.notes_hotkey,
+                startup_pending,
             ],
             cfg.theme,
             awake,
@@ -246,8 +248,8 @@ impl Menu {
             && (self.choices.is_empty() || self.last_options != Some(signature))
         {
             self.last_options = Some(signature);
-            let (rows, choices) = self.page.options(cfg, locale, displays, awake);
-            if self.state.options != rows {
+            let (rows, choices) = self.page.options(cfg, locale, displays, awake, startup_pending);
+            if self.state.options != rows || self.choices != choices {
                 self.state.options = rows;
                 self.choices = choices;
                 self.dirty = true;
@@ -383,7 +385,7 @@ impl Menu {
                             | ToggleMicHotkey
                     );
                 }
-                None => {}
+                Some(Choice::Unavailable) | None => {}
             }
             return;
         }
@@ -440,6 +442,7 @@ enum Page {
 enum Choice {
     Go(Page),
     Run(TrayAction),
+    Unavailable,
 }
 
 impl Page {
@@ -457,6 +460,7 @@ impl Page {
         locale: &Locale,
         displays: &[Display],
         awake: Option<u16>,
+        startup_pending: bool,
     ) -> (Vec<OptionRow>, Vec<Choice>) {
         use Choice::{Go, Run};
         let mut rows = Vec::new();
@@ -509,9 +513,9 @@ impl Page {
                     Some(cfg.live_notifications),
                 );
                 add(
-                    t("tray_start"),
+                    t(if startup_pending { "startup_applying" } else { "tray_start" }),
                     '\u{E7E8}',
-                    Run(ToggleStartup),
+                    if startup_pending { Choice::Unavailable } else { Run(ToggleStartup) },
                     Some(cfg.run_at_startup),
                 );
                 add(t("update_label"), '\u{E895}', Go(Self::Updates), None);
@@ -650,7 +654,7 @@ fn options_are_reachable_and_fit_the_flyout() {
         let mut queue = vec![Page::More];
         let mut actions = Vec::new();
         while let Some(page) = queue.pop() {
-            let (rows, choices) = page.options(&cfg, &locale, &[], Some(30));
+            let (rows, choices) = page.options(&cfg, &locale, &[], Some(30), false);
             assert!(rows.len() <= KEYS.len());
             assert_eq!(choices[0], Choice::Go(page.parent()));
             for choice in choices.into_iter().skip(1) {
@@ -660,6 +664,7 @@ fn options_are_reachable_and_fit_the_flyout() {
                         queue.push(p);
                     }
                     Choice::Run(action) => actions.push(action),
+                    Choice::Unavailable => panic!("unexpected disabled row"),
                 }
             }
         }
@@ -686,6 +691,14 @@ fn options_are_reachable_and_fit_the_flyout() {
         }
         for theme in island_core::config::Theme::ALL {
             assert!(actions.contains(&Theme(theme)));
+        }
+        for confirmed in [false, true] {
+            let cfg = Config { run_at_startup: confirmed, ..Config::default() };
+            let (rows, choices) = Page::More.options(&cfg, &locale, &[], None, true);
+            let row = choices.iter().position(|choice| *choice == Choice::Unavailable).unwrap();
+            assert_eq!(rows[row].label, locale.t("startup_applying"));
+            assert_eq!(rows[row].checked, Some(confirmed));
+            assert!(!choices.contains(&Choice::Run(ToggleStartup)));
         }
     }
 }
@@ -784,7 +797,7 @@ mod interaction_tests {
                         let mut m = menu(dpi, light, code == "vi", 1.);
                         m.state.light = light;
                         let mut show = |m: &mut Menu| -> Result<()> {
-                            m.refresh(&cfg, &locale, &[], None);
+                            m.refresh(&cfg, &locale, &[], None, false);
                             let start = Instant::now();
                             while !panel.draw(&cfg, &locale, &m.state)? {
                                 anyhow::ensure!(
@@ -854,7 +867,7 @@ mod interaction_tests {
                 }
                 assert_eq!(m.page, Page::More);
                 assert!(!m.close && m.action.is_none());
-                m.refresh(&cfg, &locale, &[], None);
+                m.refresh(&cfg, &locale, &[], None, false);
                 m.presented = Some(1.);
                 let held = MSG {
                     lParam: LPARAM(1 << 30),
@@ -866,11 +879,11 @@ mod interaction_tests {
                     m.input(&key(k), &cfg);
                 }
                 assert_eq!(m.page, Page::Language);
-                m.refresh(&cfg, &locale, &[], None);
+                m.refresh(&cfg, &locale, &[], None, false);
                 m.presented = Some(1.);
                 m.input(&key(37), &cfg);
                 assert_eq!((m.page, m.state.row), (Page::More, Some(5)));
-                m.refresh(&cfg, &locale, &[], None);
+                m.refresh(&cfg, &locale, &[], None, false);
                 m.presented = Some(1.);
                 m.input(&key(27), &cfg);
                 assert_eq!((m.page, m.state.row), (Page::Main, Some(9)));
@@ -918,13 +931,13 @@ mod interaction_tests {
                     }
                     assert_eq!(m.page, Page::More);
                     assert!(!m.close && m.action.is_none());
-                    m.refresh(&cfg, &locale, &[], None);
+                    m.refresh(&cfg, &locale, &[], None, false);
                     m.presented = Some(open);
                     for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
                         m.input(&mouse(&m, msg, 5, 60.), &cfg);
                     }
                     assert_eq!(m.page, Page::Language);
-                    m.refresh(&cfg, &locale, &[], None);
+                    m.refresh(&cfg, &locale, &[], None, false);
                     m.presented = Some(open);
                     for msg in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
                         m.input(&mouse(&m, msg, 2, 60.), &cfg);

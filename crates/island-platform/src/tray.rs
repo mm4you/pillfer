@@ -44,6 +44,7 @@ pub struct TrayController {
     popup: Option<crate::tray_flyout::Popup>,
     items: TrayItems,
     caffeine: Option<u16>,
+    startup_pending: bool,
 }
 
 #[derive(Default)]
@@ -220,7 +221,7 @@ impl TrayController {
             .with_tooltip("Pillfer")
             .with_icon(build_pill_icon()?)
             .build()?;
-        let controller = Self { tray, items, popup: None, caffeine: None };
+        let controller = Self { tray, items, popup: None, caffeine: None, startup_pending: false };
         controller.sync_labels(cfg, displays);
         Ok(controller)
     }
@@ -238,6 +239,9 @@ impl TrayController {
     pub fn sync_labels(&self, cfg: &Config, displays: &[Display]) {
         use TrayAction::*;
         for (item, action) in &self.items.checks {
+            if *action == ToggleStartup {
+                item.set_enabled(!self.startup_pending);
+            }
             item.set_checked(match *action {
                 Theme(value) => cfg.theme == value,
                 Shape(value) => cfg.shape_mode == value,
@@ -270,6 +274,18 @@ impl TrayController {
         }
     }
 
+    pub fn startup_pending(&self) -> bool { self.startup_pending }
+
+    pub fn set_startup_pending(&mut self, pending: bool, confirmed: bool) {
+        self.startup_pending = pending;
+        for (item, action) in &self.items.checks {
+            if *action == TrayAction::ToggleStartup {
+                item.set_checked(confirmed);
+                item.set_enabled(!pending);
+            }
+        }
+    }
+
     pub fn input(&mut self, msg: &windows::Win32::UI::WindowsAndMessaging::MSG, cfg: &Config) -> bool {
         self.popup.as_mut().is_some_and(|popup| popup.input(msg, cfg))
     }
@@ -287,7 +303,8 @@ impl TrayController {
         let popup = self.popup.as_mut()?;
         let action = popup.take_action();
         // Repaint after the caller applies the action to the configuration.
-        let fallback = action.is_none() && !popup.closing() && popup.tick(cfg, locale, displays, self.caffeine).is_err();
+        let fallback = action.is_none() && !popup.closing()
+            && popup.tick(cfg, locale, displays, self.caffeine, self.startup_pending).is_err();
         if fallback || popup.closing() {
             self.popup = None;
             if fallback { self.tray.show_menu(); }

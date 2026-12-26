@@ -130,23 +130,16 @@ fn report_material_memory(name: &str, samples: &[[usize; 2]]) {
 
 fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
     use super::{Renderer, SharedBackdropRect};
-    let rect = SharedBackdropRect {
-        left: Default::default(),
-        top: Default::default(),
-        width: Default::default(),
-        height: Default::default(),
-        enabled: Default::default(),
-        interval_ms: Default::default(),
-    };
+    let rect = SharedBackdropRect::default();
     let mut renderer = Renderer::from_context(device, Default::default(), rect)?;
     assert!(renderer.backdrop_gpu.is_none());
     if test_recovery {
         // Holding a real buffer reference makes DXGI reject ResizeBuffers.
         let held = renderer.dcomp.backbuffer_rtv.clone().unwrap();
-        renderer.update_stage_screen_rect(0, 0, 1.);
+        renderer.update_stage_screen_rect(0, 0, 1., [1920, 1080]);
         assert!(renderer.prepare_device().is_err());
         drop(held);
-        renderer.update_stage_screen_rect(0, 0, 1.25);
+        renderer.update_stage_screen_rect(0, 0, 1.25, [1920, 1080]);
         renderer.prepare_device()?;
         assert!(renderer.dcomp.backbuffer_rtv.is_some());
         assert!(renderer.dcomp.d2d_target.is_some());
@@ -261,6 +254,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     idle_time: "09:41",
                     idle_date: "21/12",
                     brightness: &Default::default(), brightness_pending: false,
+                    startup_pending: false,
                     agents: &Default::default(),
                     shelf: &[ShelfItem {
                         id: 1,
@@ -358,6 +352,10 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     check_controls(&zones,general.layout,&rows,300.,24.);
                     check_keyboard(&zones,&rows);
                     preview(&mut renderer,&general,&mut zones,"settings-general")?;
+                    let updating_startup = UiSnapshot { startup_pending: true, ..general };
+                    render(&mut renderer, &updating_startup, &mut zones)?;
+                    assert!(zones.iter().all(|z| z.id != HitZoneId::ToggleStartup));
+                    check_keyboard(&zones, &[HitZoneId::CycleLanguage, HitZoneId::FollowCursor]);
                     let unavailable = UiSnapshot {
                         config: &Config { alternate_palette: true, palette_unavailable: true, ..config.clone() },
                         ..general
@@ -385,14 +383,20 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                             preview(&mut renderer, &timed, &mut zones, &format!("settings-timer-{language}"))?;
                         }
                     }
-                    let editor = UiSnapshot {settings:SettingsPage::Pins, layout: &PillLayout { height: 281., ..layout }, ..preferences};
+                    let editor = UiSnapshot {
+                        settings: SettingsPage::Pins,
+                        keyboard_focus: Some(HitZoneId::QuickPin(quick::Tool::Audio)),
+                        layout: &PillLayout { height: 281., ..layout },
+                        ..preferences
+                    };
                     render(&mut renderer, &editor, &mut zones)?;
                     check_controls(&zones,editor.layout,&quick::Tool::ALL.map(HitZoneId::QuickPin),60.,20.);
+                    check_keyboard(&zones, &quick::Tool::ALL.map(HitZoneId::QuickPin));
                     check_controls(&zones,editor.layout,&quick::Tool::DEFAULTS.map(HitZoneId::QuickDrag),130.,30.);
                     if muted { preview(&mut renderer,&editor,&mut zones,"quick-editor")?; }
                     let error = island_core::ToastState {
-                        title: snap.locale.t("quick_bar").into(),
-                        body: snap.locale.t("quick_save_error").into(),
+                        title: ToastText::Key("quick_bar"),
+                        body: ToastText::Key("quick_save_error"),
                         error: true, remaining_sec: 3.,
                     };
                     let feedback = UiSnapshot { toast: Some(&error), layout: &PillLayout {
@@ -430,6 +434,11 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         HitZoneId::ToolsSubFocus, HitZoneId::ToolsCamera, HitZoneId::TriggerOcr,
                     ], 45., 21.);
                     check_controls(&zones, &layout, &[HitZoneId::ShelfCopyPaths, HitZoneId::ShelfOpenFolder, HitZoneId::ShelfZip], 62., 18.);
+                    check_keyboard(&zones, &[
+                        HitZoneId::ShelfRow(1), HitZoneId::ShelfCopyFile(1), HitZoneId::ShelfOpen(1),
+                        HitZoneId::ShelfRemove(1), HitZoneId::ShelfCopyPaths, HitZoneId::ShelfOpenFolder,
+                        HitZoneId::ShelfZip, HitZoneId::ShelfQr, HitZoneId::ShelfClear,
+                    ]);
                     let mut sample_image = snap.shelf[0].clone();
                     sample_image.path = "Picture.PNG".into();
                     let export = UiSnapshot {
@@ -440,6 +449,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     render(&mut renderer, &export, &mut zones)?;
                     use island_core::shelf::ImageAction::*;
                     check_controls(&zones, export.layout, &[Png, Jpeg, WebP, HalfSize].map(HitZoneId::ShelfImage), 60., 18.);
+                    check_keyboard(&zones, &[Png, Jpeg, WebP, HalfSize].map(HitZoneId::ShelfImage));
                     if !notch && !muted {
                         preview(&mut renderer, &export, &mut zones, "image-export")?;
                     }
@@ -452,6 +462,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     let qr_snap = UiSnapshot { qr: Some(&qr_view), ..shelf_snap };
                     render(&mut renderer, &qr_snap, &mut zones)?;
                     check_controls(&zones, &layout, &[HitZoneId::CloseQr], 60., 20.);
+                    check_keyboard(&zones, &[HitZoneId::CloseQr]);
                     assert!(zones.iter().all(|zone| zone.id != HitZoneId::ShelfQr));
                     // Color bars substitute for webcam frames. No camera permission is required.
                     use island_core::booth::{Filter, Frame, Phase, View};
@@ -597,8 +608,8 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                 if !expanded {
                     let toast = island_core::ToastState {
                         error: true, remaining_sec: 3.,
-                        title: snap.locale.t("quick_bar").into(),
-                        body: snap.locale.t("quick_save_error").into(),
+                        title: ToastText::Key("quick_bar"),
+                        body: ToastText::Key("quick_save_error"),
                     };
                     let compact_feedback = UiSnapshot {
                         toast: Some(&toast), caffeine: Some(30), mic_muted: Some(true),
@@ -626,7 +637,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         let controls = [TabMedia, TabTools, TabMixer, TabSystem, CollapseButton,
                             ToolsSubShelf, ToolsSubClips, ToolsSubNotes, ToolsSubFocus, ToolsCamera, TriggerOcr];
                         for dpi in [1., 1.5, 2., original_dpi] {
-                            renderer.update_stage_screen_rect(0, 0, dpi);
+                            renderer.update_stage_screen_rect(0, 0, dpi, [1920, 1080]);
                             for language in ["en", "vi"] {
                                 let locale = island_core::i18n::Locale::load(language, 0);
                                 let localized = UiSnapshot { locale: &locale, keyboard_focus: Some(ToolsCamera), ..note_snap };
@@ -780,6 +791,11 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         HitZoneId::MasterVolumeBar, HitZoneId::BrightnessBar, HitZoneId::AppVolumeBar(42)]);
                     assert!(!zones.iter().any(|z| z.id == HitZoneId::TabAgents));
                     check_panel_animation(&mut renderer, &mixer, &zones, &mut render)?;
+                    let reading = UiSnapshot { brightness_pending: true, ..mixer };
+                    let mut pending = Vec::new();
+                    render(&mut renderer, &reading, &mut pending)?;
+                    assert!(pending.iter().all(|z| z.id != HitZoneId::BrightnessBar));
+                    check_keyboard(&pending, &[HitZoneId::MasterVolumeBar, HitZoneId::AppVolumeBar(42)]);
                     let short = UiSnapshot {
                         expand_t: 0.71,
                         layout: &PillLayout { height: 122., ..*mixer.layout },
@@ -863,11 +879,16 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     next[0].is_default = false;
                     next[1].is_default = true;
                     switched.update(next);
-                    switched.feedback = Some((true, format!("{} · Studio Headphones", vi.t("audio_changed")), 2.6));
+                    switched.feedback = Some((Ok("Studio Headphones".into()), 2.6));
                     let switched_snap = UiSnapshot { outputs: &switched, ..mixer };
                     render(&mut renderer, &switched_snap, &mut zones)?;
                     assert!(zones.iter().any(|z| z.id == HitZoneId::ChooseOutput(1, switched.revision())));
                     preview(&mut renderer, &switched_snap, &mut zones, "outputs-headphones")?;
+                    let en = island_core::i18n::Locale::load("en", 0);
+                    let switched_english = UiSnapshot { locale: &en, ..switched_snap };
+                    renderer.clear_text_cache();
+                    render(&mut renderer, &switched_english, &mut zones)?;
+                    assert!(zones.iter().any(|z| z.id == HitZoneId::ChooseOutput(1, switched.revision())));
                     let mut wireless = OutputPanel::default();
                     for (index, (name, kind)) in [("Studio Air", OutputKind::Bluetooth), ("HDMI 2", OutputKind::Display), ("USB DAC", OutputKind::Other)].into_iter().enumerate() {
                         wireless.devices.push(AudioOutput { name: name.into(), kind, id: index.to_string(), container: None, is_default: index == 0 });
@@ -1176,15 +1197,8 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     let name = if muted { "focus-obsidian" } else { "focus-glass" };
                     preview(&mut renderer, &focus_preview, &mut zones, name)?;
                     let vi = island_core::i18n::Locale::load("vi", 0);
-                    let notice = island_core::notification::Notice {
-                        id: 93,
-                        app_id: island_core::notification::PILLFER_UPDATE_APP_ID.into(),
-                        app: "Pillfer".into(),
-                        title: vi.t("update_current").into(),
-                        body: String::new(),
-                        meeting_url: None,
-                        created_ticks: 0,
-                    };
+                    use island_core::notification::{Notice, UpdateNotice};
+                    let notice = Notice::pillfer_update(UpdateNotice::Current, String::new());
                     let notice_layout = PillLayout {
                         width: 356., height: 75., top_y: 12., ..layout
                     };
@@ -1197,10 +1211,11 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     };
                     render(&mut renderer, &notice_snap, &mut zones)?;
                     assert!(renderer.ui_pass.update_logo.is_some());
-                    assert!(zones.iter().any(|zone| zone.id == HitZoneId::DismissNotification(93)));
+                    assert!(zones.iter().any(|zone| zone.id == HitZoneId::DismissNotification(notice.id)));
                     let name = if muted { "update-obsidian" } else { "update-glass" };
                     preview(&mut renderer, &notice_snap, &mut zones, name)?;
                     let message = island_core::notification::Notice {
+                        id: 93, update: None,
                         app_id: "sample".into(), app: "Lịch".into(), title: "Họp nhóm · 09:30".into(),
                         body: "Mở liên kết họp".into(), ..notice.clone()
                     };
@@ -1214,7 +1229,7 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     let long_snap = UiSnapshot { notice: Some(&long), ..message_snap };
                     render(&mut renderer, &long_snap, &mut zones)?;
                     assert!(renderer.has_scrolling_text());
-                    let photo = island_core::notification::Notice::photo_saved(&vi);
+                    let photo = island_core::notification::Notice::photo_saved();
                     let photo_layout = PillLayout { width: 222., height: 36., corner_radius: 18., ..notice_layout };
                     let saved = UiSnapshot { notice: Some(&photo), layout: &photo_layout, ..notice_snap };
                     render(&mut renderer, &saved, &mut zones)?;
@@ -1225,6 +1240,12 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                     assert_eq!(at(photo_layout.center_x + photo_layout.width * 0.5 - 18., cy),
                         HitZoneId::DismissNotification(photo.id));
                     preview(&mut renderer, &saved, &mut zones, "camera-saved-notice")?;
+                    let en = island_core::i18n::Locale::load("en", 0);
+                    let saved_english = UiSnapshot { locale: &en, ..saved };
+                    renderer.clear_text_cache();
+                    render(&mut renderer, &saved_english, &mut zones)?;
+                    assert!(zones.iter().any(|z| z.id == HitZoneId::OpenNotification(photo.id)));
+                    preview(&mut renderer, &saved_english, &mut zones, "camera-saved-notice-en")?;
                     let footer_layout = PillLayout {
                         height: time_layout.height + crate::ui_pass::UPDATE_FOOTER_HEIGHT,
                         top_y: 12.0,
@@ -1237,11 +1258,35 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
                         ..clock_snap
                     };
                     render(&mut renderer, &footer_snap, &mut zones)?;
-                    let close = zones.iter().find(|zone| zone.id == HitZoneId::DismissNotification(93)).unwrap();
+                    let close = zones.iter().find(|zone| zone.id == HitZoneId::DismissNotification(notice.id)).unwrap();
                     let watch = zones.iter().find(|zone| zone.id == HitZoneId::WatchToggle).unwrap();
                     assert!(close.top > watch.bottom);
                     let name = if muted { "update-expanded-obsidian" } else { "update-expanded-glass" };
                     preview(&mut renderer, &footer_snap, &mut zones, name)?;
+                    renderer.clear_text_cache();
+                    for localized in [
+                        UiSnapshot { locale: &en, ..notice_snap },
+                        UiSnapshot { locale: &en, ..footer_snap },
+                    ] {
+                        render(&mut renderer, &localized, &mut zones)?;
+                        assert!(zones.iter().any(|zone| zone.id == HitZoneId::DismissNotification(notice.id)));
+                    }
+                    let error = ToastState {
+                        title: ToastText::Key("update_install_failed"),
+                        body: ToastText::Key("update_open_releases"),
+                        error: true,
+                        remaining_sec: 7.,
+                    };
+                    for locale in [&vi, &en] {
+                        renderer.clear_text_cache();
+                        for localized in [
+                            UiSnapshot { toast: Some(&error), notice: None, locale, ..notice_snap },
+                            UiSnapshot { toast: Some(&error), expanded_update: None, locale, ..footer_snap },
+                        ] {
+                            render(&mut renderer, &localized, &mut zones)?;
+                            assert!(zones.iter().all(|zone| zone.id != HitZoneId::DismissNotification(notice.id)));
+                        }
+                    }
                 }
                 let art_media = MediaState {
                     active: true,
@@ -1267,8 +1312,9 @@ fn check_frames(device: DCompContext, test_recovery: bool) -> Result<()> {
         }
     }
     assert_eq!(renderer.capture_count(), 0);
-    // Two shapes × two materials × four scales × two languages on WARP.
-    assert_eq!(presented, route_frames + 284 + if test_recovery || cycle_materials { 128 } else { 0 });
+    // Include frames that switch the current language and suppress a stale brightness slider.
+    // The extra WARP matrix is two shapes × two materials × four scales × two languages.
+    assert_eq!(presented, route_frames + 306 + if test_recovery || cycle_materials { 128 } else { 0 });
     eprintln!(
         "Overlay: {presented} frames through render_frame, {retries} retries in {:?}",
         start.elapsed()

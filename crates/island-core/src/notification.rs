@@ -7,10 +7,20 @@ pub struct Notice {
     pub body: String,
     pub meeting_url: Option<String>,
     pub created_ticks: i64,
+    pub update: Option<UpdateNotice>,
 }
 
-pub const PILLFER_UPDATE_APP_ID: &str = "pillfer-update";
+pub const UPDATE_NOTICE_ID: u32 = u32::MAX;
 pub const PHOTO_NOTICE_ID: u32 = u32::MAX - 1;
+
+#[derive(Debug, Clone)]
+pub enum UpdateNotice {
+    Checking,
+    Current,
+    Available(String),
+    Downloading,
+    Staged,
+}
 
 impl Notice {
     pub fn is_saved_photo(&self) -> bool {
@@ -18,20 +28,49 @@ impl Notice {
             && self.meeting_url.is_none() && self.created_ticks == 0
     }
 
-    pub fn photo_saved(locale: &crate::i18n::Locale) -> Self {
+    pub fn photo_saved() -> Self {
         Self {
             id: PHOTO_NOTICE_ID,
             app_id: String::new(),
-            app: locale.t("camera").into(),
-            title: locale.t("photo_saved_short").into(),
-            body: locale.t("photo_open").into(),
+            app: String::new(),
+            title: String::new(),
+            body: String::new(),
             meeting_url: None,
             created_ticks: 0,
+            update: None,
+        }
+    }
+
+    pub fn pillfer_update(update: UpdateNotice, release_summary: String) -> Self {
+        Self {
+            id: UPDATE_NOTICE_ID,
+            app_id: String::new(),
+            app: "Pillfer".into(),
+            title: String::new(),
+            body: release_summary,
+            meeting_url: None,
+            created_ticks: 0,
+            update: Some(update),
         }
     }
 
     pub fn is_pillfer_update(&self) -> bool {
-        self.app_id == PILLFER_UPDATE_APP_ID
+        self.update.is_some()
+    }
+
+    pub fn update_text<'a>(&'a self, locale: &'a crate::i18n::Locale) -> (std::borrow::Cow<'a, str>, &'a str) {
+        let key = match &self.update {
+            Some(UpdateNotice::Checking) => "update_checking",
+            Some(UpdateNotice::Current) => "update_current",
+            Some(UpdateNotice::Downloading) => "update_downloading",
+            Some(UpdateNotice::Staged) => "update_staged",
+            Some(UpdateNotice::Available(tag)) => {
+                let body = if self.body.is_empty() { locale.t("update_install_hint") } else { &self.body };
+                return (format!("{} {tag}", locale.t("update_available")).into(), body);
+            }
+            None => return (self.title.as_str().into(), &self.body),
+        };
+        (locale.t(key).into(), &self.body)
     }
 }
 
@@ -117,6 +156,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn active_update_relocalizes_without_restarting_its_timer() {
+        let vi = crate::i18n::Locale::load("vi", 0);
+        let en = crate::i18n::Locale::load("en", 0);
+        let mut banner = Banner::default();
+        for (status, key) in [
+            (UpdateNotice::Checking, "update_checking"),
+            (UpdateNotice::Current, "update_current"),
+            (UpdateNotice::Downloading, "update_downloading"),
+            (UpdateNotice::Staged, "update_staged"),
+        ] {
+            banner.push(Notice::pillfer_update(status, String::new()));
+            banner.tick(1.0, false);
+            let id = banner.display_key();
+            let active = banner.active.as_ref().unwrap();
+            assert_eq!(active.update_text(&vi), (vi.t(key).into(), ""));
+            assert_eq!(active.update_text(&en), (en.t(key).into(), ""));
+            assert_eq!(banner.display_key(), id);
+            assert_eq!(banner.remaining, 3.0);
+        }
+        let tag = "v0.3.0";
+        let notice = Notice::pillfer_update(UpdateNotice::Available(tag.into()), String::new());
+        for locale in [&vi, &en] {
+            let (title, body) = notice.update_text(locale);
+            assert_eq!(title, format!("{} {tag}", locale.t("update_available")));
+            assert_eq!(body, locale.t("update_install_hint"));
+        }
+        let title = "Release summary";
+        let notice = Notice::pillfer_update(UpdateNotice::Available(tag.into()), title.into());
+        assert_eq!(notice.update_text(&vi).1, title);
+        assert_eq!(notice.update_text(&en).1, title);
+    }
+
+    #[test]
     fn mute_overrides_allow_by_id_or_display_name() {
         let allow = vec!["Teams".to_owned()];
         assert!(accepts(&allow, &[], " Teams ", "id"));
@@ -137,6 +209,7 @@ mod tests {
                 body: String::new(),
                 meeting_url: None,
                 created_ticks: 0,
+                update: None,
             });
         }
         banner.tick(3.9, false);

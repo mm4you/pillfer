@@ -85,6 +85,7 @@ pub struct UiSnapshot<'a> {
     pub battery: &'a BatteryState,
     pub brightness: &'a BrightnessState,
     pub brightness_pending: bool,
+    pub startup_pending: bool,
     pub agents: &'a AgentState,
     pub shelf: &'a [ShelfItem],
     pub selected_files: &'a [u64],
@@ -335,17 +336,18 @@ impl UiPass {
             unsafe { ctx.DrawBitmap(logo, Some(&rect), opacity, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None); }
         }
         let text_x = if self.update_logo.is_some() { x + 96.0 } else { x };
-        let has_body = !notice.body.is_empty();
+        let (title, body) = notice.update_text(snap.locale);
+        let has_body = !body.is_empty();
         let text_y = cy - if has_body { 25.0 } else { 17.0 };
         let section = format!("{} · v{}", snap.locale.t("update_label"), env!("CARGO_PKG_VERSION"));
         draw_text(ctx, &section, &self.font_small,
             D2D_RECT_F { left: text_x, top: text_y, right: end, bottom: text_y + 16.0 },
             color(1.0, 1.0, 1.0, 0.63 * opacity));
-        draw_text(ctx, &notice.title, &self.font_title,
+        draw_text(ctx, &title, &self.font_title,
             D2D_RECT_F { left: text_x, top: text_y + 16.0, right: end, bottom: text_y + 36.0 },
             color(1.0, 1.0, 1.0, 0.96 * opacity));
         if has_body {
-            draw_marquee_text(ctx, &notice.body, &self.font_small,
+            draw_marquee_text(ctx, body, &self.font_small,
                 D2D_RECT_F { left: text_x, top: text_y + 36.0, right: end, bottom: text_y + 54.0 },
                 snap.notice_elapsed, color(1.0, 1.0, 1.0, 0.72 * opacity), false);
         }
@@ -516,13 +518,13 @@ impl UiPass {
                 if photo {
                     self.glyph(ctx, Glyph::Camera, left + 21., cy, opacity);
                     let action = right - 36.;
-                    draw_text(ctx, &notice.title, &self.font_compact_title,
+                    draw_text(ctx, snap.locale.t("photo_saved_short"), &self.font_compact_title,
                         D2D_RECT_F { left: left + 36., top, right: action - 80., bottom }, neutral(opacity));
                     let over = snap.cursor_xy[0] >= left && snap.cursor_xy[0] < action
                         && (snap.cursor_xy[1] - cy).abs() < 18.;
                     fill_round_rect(ctx, action - 72., cy - 12., action, cy + 12., 12.,
                         neutral(if over { 0.22 } else { 0.12 } * opacity));
-                    draw_text(ctx, &notice.body, &self.font_small_center,
+                    draw_text(ctx, snap.locale.t("photo_open"), &self.font_small_center,
                         D2D_RECT_F { left: action - 72., top, right: action, bottom }, neutral(opacity));
                 } else if notice.is_pillfer_update() {
                     self.draw_update_text(ctx, snap, notice, x, cy, end, opacity);
@@ -568,7 +570,7 @@ impl UiPass {
             if !toast.error || !self.glyph(ctx,Glyph::TriangleAlert,left+17.,cy,compact_a) {
                 fill_circle(ctx,left+17.,cy,3.,ink);
             }
-            draw_marquee_text(ctx,&format!("{} · {}",toast.title,toast.body),&self.font_compact_title,
+            draw_marquee_text(ctx, &toast.label(snap.locale), &self.font_compact_title,
                 D2D_RECT_F { left:left+30.,top,right:right-12.,bottom },snap.toast_elapsed,ink,false);
         } else if compact_a > 0.02 && snap.suction.is_none() {
             if snap.quick_open {
@@ -685,7 +687,7 @@ impl UiPass {
                 if toast.error { self.glyph(ctx,Glyph::TriangleAlert,left+26.,panel_bottom+8.,expand_a); }
                 let ink = if toast.error { color(1., 0.72, 0.54, expand_a) }
                     else { neutral(expand_a) };
-                draw_marquee_text(ctx, &format!("{} · {}", toast.title, toast.body),
+                draw_marquee_text(ctx, &toast.label(snap.locale),
                     &self.font_compact_title, D2D_RECT_F {
                         left: left + 35., top: panel_bottom - 4., right: right - 35., bottom: bottom - 6.,
                     }, snap.toast_elapsed, ink, !toast.error);
@@ -1445,19 +1447,22 @@ impl UiPass {
 
         let outputs = snap.outputs;
         let count = outputs.devices.len();
-        let feedback = outputs.feedback.as_ref().filter(|(_, _, end)| snap.time_sec < *end);
+        let feedback = outputs.feedback.as_ref().filter(|(_, end)| snap.time_sec < *end);
+        let localized_feedback;
         let heading = if outputs.switching {
             snap.locale.t("audio_switching")
-        } else if let Some((_, message, _)) = feedback {
-            message
+        } else if let Some((result, _)) = feedback {
+            let (title, body) = island_core::audio_output::switch_message(snap.locale, result);
+            localized_feedback = format!("{title} · {body}");
+            &localized_feedback
         } else if count == 0 {
             snap.locale.t("audio_none")
         } else {
             snap.locale.t("audio_output")
         };
         let tint = match feedback {
-            Some((false, _, _)) => color(1.0, 0.62, 0.50, alpha),
-            Some((true, _, _)) => color(0.50, 1.0, 0.78, alpha),
+            Some((Err(()), _)) => color(1.0, 0.62, 0.50, alpha),
+            Some((Ok(_), _)) => color(0.50, 1.0, 0.78, alpha),
             None => neutral(0.78 * alpha),
         };
         draw_text(ctx, heading, &self.font_small, D2D_RECT_F {
@@ -1592,7 +1597,7 @@ impl UiPass {
             },
             neutral(0.94 * alpha),
         );
-        if snap.brightness.supported {
+        if snap.brightness.supported && !snap.brightness_pending {
             let b_frac = (snap.brightness.level as f32 / 100.0).clamp(0.0, 1.0);
             let b_lbl = snap.locale.percent(snap.brightness.level);
             self.draw_jelly_slider(ctx, snap, HitZoneId::BrightnessBar, bar_l, bar_r,
@@ -1601,7 +1606,8 @@ impl UiPass {
                 left: bar_r + 4.0, top: by, right, bottom: by + 18.0,
             }, color(1.0, 1.0, 1.0, 0.62 * alpha));
         } else {
-            draw_text(ctx, snap.locale.t("brightness_unavailable"), &self.font_small_right,
+            let key = if snap.brightness_pending { "brightness_reading" } else { "brightness_unavailable" };
+            draw_text(ctx, snap.locale.t(key), &self.font_small_right,
                 D2D_RECT_F { left: left + 76., top: by, right, bottom: by + 18. },
                 color(1., 1., 1., 0.62 * alpha));
         }
@@ -3286,6 +3292,8 @@ mod layout_tests {
         };
         for code in ["en", "vi"] {
             let locale = island_core::i18n::Locale::load(code, 0);
+            measure(locale.t("photo_saved_short"), &ui.font_compact_title, 70.)?;
+            measure(locale.t("photo_open"), &ui.font_small_center, 72.)?;
             for (key, width) in [
                 ("media", 72.0), ("now_playing", 72.0), ("media_paused", 72.0), ("tools", 54.0), ("mixer", 63.0),
                 ("agents", 50.0), ("quick_settings", 63.0),

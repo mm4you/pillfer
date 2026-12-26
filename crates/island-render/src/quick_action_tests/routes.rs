@@ -19,7 +19,7 @@ pub(super) fn measure_quick_routes(
         ..Default::default()
     };
     for dpi in [1., 1.5, 2., original] {
-        renderer.update_stage_screen_rect(0, 0, dpi);
+        renderer.update_stage_screen_rect(0, 0, dpi, [1920, 1080]);
         let pixel = |v: f32| (v * dpi).round() / dpi;
         for lang in ["vi", "en"] {
             let locale = i18n::Locale::load(lang, 0);
